@@ -74,7 +74,9 @@ ZERO='0000000000000000000000000000000000000000'
 # (git ls-remote at push time), never cached origin/* tracking refs, which go
 # stale after a remote rewind. Any listing failure rejects the push.
 remote_name="${1:-origin}"
-if ! live_refs=$(git ls-remote "$remote_name" 2>/dev/null); then
+# Query the actual push destination ($2), which can differ from the fetch URL.
+push_url="${2:-$remote_name}"
+if ! live_refs=$(git ls-remote "$push_url" 2>/dev/null); then
   printf '\n\033[31m✗ pre-push: could not list refs on %s; refusing to push unchecked commits\033[0m\n' "$remote_name" >&2
   exit 1
 fi
