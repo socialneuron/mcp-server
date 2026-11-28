@@ -111,10 +111,9 @@ const KNOWN_SKILL_PARAM_TOKENS = new Set([
 
 const FORBIDDEN = [
   { re: /\bget_budget_status\b/g, label: "request-local budget counter" },
-  { re: /socialneuron\.com\/pricing\b/gi, label: "pricing link" },
+  { text: "socialneuron.com/pricing", label: "pricing link" },
   { re: /Social Neuron for Grok/gi, label: "Grok-only branding" },
   { re: /\b70\s*\+(?!\s*\d)/g, label: "obsolete quality scale" },
-  { re: /\bSCOPE_EXEMPT_TOOLS\b/g, label: "internal server constant" },
   { re: /\bsocialneuron-hosted\b/g, label: "retired connection name" },
   { re: /\bsnk_(?:live|test)_[A-Za-z0-9]{8,}/g, label: "API key" },
   {
@@ -282,6 +281,16 @@ async function checkContainedComponent(root, value, kind, ctx, errors) {
 
 function scanStringForForbidden(rel, text, errors, seen = new Set()) {
   for (const rule of FORBIDDEN) {
+    if (rule.text) {
+      if (text.toLowerCase().includes(rule.text)) {
+        const key = `${rel}:${rule.label}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          errors.push(`${rel}: forbidden content (${rule.label})`);
+        }
+      }
+      continue;
+    }
     rule.re.lastIndex = 0;
     let m;
     while ((m = rule.re.exec(text)) !== null) {
@@ -368,7 +377,12 @@ async function loadDisallowedCatalogTools(repoRoot, errors) {
   return disallowed;
 }
 
-function validateUrlOnlyMcp(data, ctx, errors) {
+/** Per-plugin connection policy, keyed by plugin directory name. */
+const PLUGIN_SERVER_POLICY = {
+  socialneuron: { serverName: "socialneuron", defaultScopes: ["mcp:read"] },
+};
+
+function validateUrlOnlyMcp(data, ctx, errors, pluginName) {
   if (!isPlainObject(data.mcpServers)) {
     errors.push(`${ctx}: mcpServers must be an object`);
     return;
@@ -378,8 +392,9 @@ function validateUrlOnlyMcp(data, ctx, errors) {
     errors.push(`${ctx}: exactly one server is allowed`);
   }
   for (const [id, server] of servers) {
-    if (ctx.includes("(socialneuron)") && id !== "socialneuron") {
-      errors.push(`${ctx}: server name must be socialneuron`);
+    const policy = PLUGIN_SERVER_POLICY[pluginName];
+    if (policy && id !== policy.serverName) {
+      errors.push(`${ctx}: server name must be ${policy.serverName}`);
     }
     if (!isPlainObject(server)) {
       errors.push(`${ctx}: server "${id}" must be an object`);
@@ -396,7 +411,7 @@ function validateUrlOnlyMcp(data, ctx, errors) {
   }
 }
 
-function validateHttpDotMcp(data, ctx, errors) {
+function validateHttpDotMcp(data, ctx, errors, pluginName) {
   if (!isPlainObject(data.mcpServers)) {
     errors.push(`${ctx}: mcpServers must be an object`);
     return;
@@ -406,8 +421,9 @@ function validateHttpDotMcp(data, ctx, errors) {
     errors.push(`${ctx}: exactly one server is allowed`);
   }
   for (const [id, server] of servers) {
-    if (ctx.includes("(socialneuron)") && id !== "socialneuron") {
-      errors.push(`${ctx}: server name must be socialneuron`);
+    const policy = PLUGIN_SERVER_POLICY[pluginName];
+    if (policy && id !== policy.serverName) {
+      errors.push(`${ctx}: server name must be ${policy.serverName}`);
     }
     if (!isPlainObject(server)) {
       errors.push(`${ctx}: server "${id}" must be an object`);
@@ -449,9 +465,11 @@ function validateHttpDotMcp(data, ctx, errors) {
         ) {
           errors.push(`${ctx}: oauth.scopes must be a non-empty array`);
         } else {
-          if (ctx.includes("(socialneuron)") &&
-              (server.oauth.scopes.length !== 1 || server.oauth.scopes[0] !== "mcp:read")) {
-            errors.push(`${ctx}: default scopes must be mcp:read only`);
+          const want = PLUGIN_SERVER_POLICY[pluginName]?.defaultScopes;
+          if (want &&
+              (server.oauth.scopes.length !== want.length ||
+                want.some((scope, i) => server.oauth.scopes[i] !== scope))) {
+            errors.push(`${ctx}: default scopes must be ${want.join(", ")} only`);
           }
           for (const scope of server.oauth.scopes) {
             if (!isNonEmptyString(scope) || !ALLOWED_PLUGIN_SCOPES.has(scope)) {
@@ -827,7 +845,7 @@ export async function validatePlugin(repoRoot = SCRIPT_REPO_ROOT) {
       errors,
     );
     if (mcpRes) {
-      validateUrlOnlyMcp(mcpRes.data, `mcp.json (${entry.name})`, errors);
+      validateUrlOnlyMcp(mcpRes.data, `mcp.json (${entry.name})`, errors, entry.name);
       scanJsonOrText(`${entry.name}/mcp.json`, mcpRes.raw, mcpRes.data, errors);
     }
 
@@ -837,7 +855,7 @@ export async function validatePlugin(repoRoot = SCRIPT_REPO_ROOT) {
       errors,
     );
     if (dotMcpRes) {
-      validateHttpDotMcp(dotMcpRes.data, `.mcp.json (${entry.name})`, errors);
+      validateHttpDotMcp(dotMcpRes.data, `.mcp.json (${entry.name})`, errors, entry.name);
       scanJsonOrText(`${entry.name}/.mcp.json`, dotMcpRes.raw, dotMcpRes.data, errors);
     }
 

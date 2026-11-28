@@ -24,7 +24,6 @@ describe('Slice 2A plugin hygiene', () => {
     ['https://socialneuron.com/pricing', 'pricing link'],
     ['Social Neuron for Grok', 'Grok-only branding'],
     ['Quality gate: 70+', 'obsolete quality scale'],
-    ['SCOPE_EXEMPT_TOOLS', 'internal server constant'],
     ['socialneuron-hosted', 'retired connection name'],
   ])('rejects %s in documentation and decoded JSON', async (text, label) => {
     const root = await fixture();

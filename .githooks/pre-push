@@ -70,6 +70,24 @@ fi
 # Special hash meaning "the zero ref" (branch creation/deletion).
 ZERO='0000000000000000000000000000000000000000'
 
+# Commits already on the remote are excluded using the remote's LIVE refs
+# (git ls-remote at push time), never cached origin/* tracking refs, which go
+# stale after a remote rewind. Any listing failure rejects the push.
+remote_name="${1:-origin}"
+if ! live_refs=$(git ls-remote "$remote_name" 2>/dev/null); then
+  printf '\n\033[31m✗ pre-push: could not list refs on %s; refusing to push unchecked commits\033[0m\n' "$remote_name" >&2
+  exit 1
+fi
+exclude_args=()
+while read -r sha _ref; do
+  [ -n "$sha" ] || continue
+  # Only objects present locally can be excluded; a missing one just means
+  # more commits are checked, never fewer.
+  if git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    exclude_args+=("$sha")
+  fi
+done <<< "$live_refs"
+
 # Read refs being pushed from stdin.
 # Format per line: <local_ref> <local_sha> <remote_ref> <remote_sha>
 while read -r local_ref local_sha remote_ref remote_sha; do
@@ -78,12 +96,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
 
-  if [ "$remote_sha" = "$ZERO" ]; then
-    # New branch — check everything unique to this ref vs main.
-    commits=$(git rev-list "$local_sha" --not --remotes=origin 2>/dev/null | head -50 || true)
-  else
-    # Existing branch — check only new commits.
-    commits=$(git rev-list "$remote_sha..$local_sha" 2>/dev/null || true)
+  # New or existing branch: check every commit not reachable from a live
+  # remote ref (a merge from main must not re-check main's history).
+  if ! commits=$(git rev-list "$local_sha" --not ${exclude_args[@]+"${exclude_args[@]}"} --); then
+    printf '\n\033[31m✗ pre-push: could not list commits for %s; refusing to push\033[0m\n' "$local_ref" >&2
+    exit 1
   fi
 
   for sha in $commits; do
