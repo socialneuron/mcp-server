@@ -285,9 +285,9 @@ See the [examples repo](https://github.com/socialneuron/examples) for prompt-dri
 - Brand-aligned content generation
 - Comment engagement automation
 
-## Grok plugin
+## Plugin
 
-A Social Neuron plugin for Grok Build lives in [`plugins/socialneuron/`](./plugins/socialneuron/). It uses the hosted server with browser sign-in and adds skills; its connection is named `socialneuron-hosted`, so it can be set up alongside this npm server. It is versioned separately from the npm package.
+A Social Neuron plugin for Claude Code, Cursor, Codex and Grok Build lives in [`plugins/socialneuron/`](./plugins/socialneuron/). It uses the hosted server with browser sign-in and adds skills; its connection is named `socialneuron`, the same name as this npm server, so set up one or the other in a host (see the plugin README). It is versioned separately from the npm package.
 
 ## Links
 

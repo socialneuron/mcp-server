@@ -14,7 +14,8 @@
  * - Strict realpath containment on plugin source and all referenced assets/components (no `..` / symlinks)
  * - No hooks directories/fields and no executable script extensions inside `plugins/<name>/`
  * - Non-empty `skills/` directory; every `SKILL.md` validates frontmatter name, string description (30-1024), <=200 body lines
- * - Every backticked snake_case token in skills/rules/README exists in `tools.lock.json` and is NOT `localOnly`/`internal`
+ * - Backticked tokens resolve to locked tools, documented parameters, or explicit hosted-only tools;
+ *   localOnly/internal tools remain forbidden
  * - Decoded-JSON + raw-text secret/privacy/mailbox/pricing scans (`hello@socialneuron.com` only, no Gmail)
  * - Works from any working directory via `import.meta.url` root resolution when `repoRoot` is omitted
  */
@@ -46,12 +47,17 @@ const ALLOWED_PLUGIN_SCOPES = new Set([
   "mcp:distribute",
   "mcp:comments",
 ]);
+// Hosted readiness endpoint required by the plugin brief; absent from this public
+// stdio snapshot. Keep this exception explicit rather than treating it as a parameter.
+const HOSTED_ONLY_PLUGIN_TOOLS = new Set(["get_account_status"]);
 const KNOWN_NON_HOSTED_TOOLS = new Set([
   "capture_screenshot",
   "capture_app_page",
 ]);
 // Documented parameter/field/enum names legitimately backticked inside SKILL.md / rules / README.md.
 const KNOWN_SKILL_PARAM_TOKENS = new Set([
+  "available_only",
+  "policy_block",
   "account_id",
   "account_ids",
   "ai_disclosure_delegated",
@@ -104,6 +110,12 @@ const KNOWN_SKILL_PARAM_TOKENS = new Set([
 ]);
 
 const FORBIDDEN = [
+  { re: /\bget_budget_status\b/g, label: "request-local budget counter" },
+  { re: /socialneuron\.com\/pricing\b/gi, label: "pricing link" },
+  { re: /Social Neuron for Grok/gi, label: "Grok-only branding" },
+  { re: /\b70\s*\+(?!\s*\d)/g, label: "obsolete quality scale" },
+  { re: /\bSCOPE_EXEMPT_TOOLS\b/g, label: "internal server constant" },
+  { re: /\bsocialneuron-hosted\b/g, label: "retired connection name" },
   { re: /\bsnk_(?:live|test)_[A-Za-z0-9]{8,}/g, label: "API key" },
   {
     re: /\bsno_(?:access|refresh)_[A-Za-z0-9_-]{6,}/g,
@@ -366,6 +378,9 @@ function validateUrlOnlyMcp(data, ctx, errors) {
     errors.push(`${ctx}: exactly one server is allowed`);
   }
   for (const [id, server] of servers) {
+    if (ctx.includes("(socialneuron)") && id !== "socialneuron") {
+      errors.push(`${ctx}: server name must be socialneuron`);
+    }
     if (!isPlainObject(server)) {
       errors.push(`${ctx}: server "${id}" must be an object`);
       continue;
@@ -391,6 +406,9 @@ function validateHttpDotMcp(data, ctx, errors) {
     errors.push(`${ctx}: exactly one server is allowed`);
   }
   for (const [id, server] of servers) {
+    if (ctx.includes("(socialneuron)") && id !== "socialneuron") {
+      errors.push(`${ctx}: server name must be socialneuron`);
+    }
     if (!isPlainObject(server)) {
       errors.push(`${ctx}: server "${id}" must be an object`);
       continue;
@@ -431,6 +449,10 @@ function validateHttpDotMcp(data, ctx, errors) {
         ) {
           errors.push(`${ctx}: oauth.scopes must be a non-empty array`);
         } else {
+          if (ctx.includes("(socialneuron)") &&
+              (server.oauth.scopes.length !== 1 || server.oauth.scopes[0] !== "mcp:read")) {
+            errors.push(`${ctx}: default scopes must be mcp:read only`);
+          }
           for (const scope of server.oauth.scopes) {
             if (!isNonEmptyString(scope) || !ALLOWED_PLUGIN_SCOPES.has(scope)) {
               errors.push(
@@ -714,6 +736,9 @@ export async function validatePlugin(repoRoot = SCRIPT_REPO_ROOT) {
       );
       if (!mRes) continue;
       const m = mRes.data;
+      if (!spec.requireGrok && Array.isArray(m.keywords) && m.keywords.includes("grok-bot")) {
+        errors.push(`${spec.ctx}: grok-bot is reserved for Grok`);
+      }
       scanJsonOrText(`${entry.name}/${spec.relFile}`, mRes.raw, m, errors);
 
       if (!isNonEmptyString(m.name) || !PLUGIN_NAME_RE.test(m.name)) {
@@ -923,7 +948,7 @@ export async function validatePlugin(repoRoot = SCRIPT_REPO_ROOT) {
       }
       if (/\/(?:rules\/[^/]+\.mdc|README\.md|skills\/[^/]+\/SKILL\.md)$/.test(walked.path)) {
         for (const [, tool] of text.matchAll(TOOL_TOKEN_RE)) {
-          if (!toolNames.has(tool) && !KNOWN_SKILL_PARAM_TOKENS.has(tool)) {
+          if (!toolNames.has(tool) && !HOSTED_ONLY_PLUGIN_TOOLS.has(tool) && !KNOWN_SKILL_PARAM_TOKENS.has(tool)) {
             errors.push(`${r}: unknown tool \`${tool}\``);
           } else if (disallowedTools.has(tool)) {
             errors.push(`${r}: localOnly/internal tool \`${tool}\` is disallowed in hosted plugin docs/skills`);

@@ -1,7 +1,7 @@
 {
   "name": "socialneuron",
   "version": "2.1.6",
-  "description": "Plan, create, schedule and review TikTok, Instagram, YouTube and X content through the Social Neuron MCP server — brand-locked, quality-gated, with confirmation before every publish.",
+  "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities; every publish requires confirmation.",
   "author": {
     "name": "Cosmo Codex Ltd",
     "email": "hello@socialneuron.com",
@@ -19,8 +19,7 @@
     "content",
     "scheduling",
     "analytics",
-    "mcp",
-    "grok-bot"
+    "mcp"
   ],
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
@@ -29,8 +28,11 @@
     "developerName": "Cosmo Codex Ltd",
     "category": "Business & Operations",
     "shortDescription": "Plan, make & schedule posts",
-    "longDescription": "Plan, create, schedule and review TikTok, Instagram, YouTube and X content through the Social Neuron MCP server — brand-locked, quality-gated, with confirmation before every publish.",
-    "capabilities": ["Read", "Write"],
+    "longDescription": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities; every publish requires confirmation.",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
     "defaultPrompt": [
       "Show my connected social accounts and plan this week's TikTok carousels with Social Neuron"
     ],

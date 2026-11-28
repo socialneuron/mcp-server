@@ -2,7 +2,7 @@
   "name": "socialneuron",
   "displayName": "Social Neuron",
   "version": "2.1.6",
-  "description": "Plan, create, schedule and review TikTok, Instagram, YouTube and X content through the Social Neuron MCP server — brand-locked, quality-gated, with confirmation before every publish.",
+  "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities; every publish requires confirmation.",
   "author": {
     "name": "Cosmo Codex Ltd",
     "email": "hello@socialneuron.com",
@@ -20,8 +20,7 @@
     "content",
     "scheduling",
     "analytics",
-    "mcp",
-    "grok-bot"
+    "mcp"
   ],
   "mcpServers": "./.mcp.json"
 }

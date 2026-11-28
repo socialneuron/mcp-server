@@ -430,7 +430,7 @@ describe("Multi-client Social Neuron plugin contract", () => {
     const root = await fixture(async (r) => {
       const file = join(r, "plugins/socialneuron/.mcp.json");
       const m = JSON.parse(await readFile(file, "utf8"));
-      m.mcpServers["socialneuron-hosted"].oauth.scopes.push("mcp:internal");
+      m.mcpServers["socialneuron"].oauth.scopes.push("mcp:internal");
       await writeFile(file, JSON.stringify(m));
     });
     roots.push(root);
