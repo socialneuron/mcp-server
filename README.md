@@ -289,7 +289,7 @@ See the [examples repo](https://github.com/socialneuron/examples) for prompt-dri
 
 This npm package is one of several ways to connect. The [Social Neuron organization page](https://github.com/socialneuron) keeps the current table for Grok Build, ChatGPT, Claude, Cursor and local MCP clients, with the status of each listing.
 
-The Grok Build plugin lives in this repository at [`plugins/socialneuron/`](./plugins/socialneuron/). It uses the hosted server with browser sign-in and adds skills. Its connection is named `socialneuron-hosted`, so it can be set up alongside this npm server, and it is versioned separately from the npm package. Free MIT plugin; requires a Social Neuron account. Generation uses your plan's credits.
+The Social Neuron plugin for Claude Code, Cursor, Codex and Grok Build lives in this repository at [`plugins/socialneuron/`](./plugins/socialneuron/). It uses the hosted server with browser sign-in and adds skills. Its connection is named `socialneuron`, the same name as this npm server, so set up one or the other in a host (see the plugin README). It is versioned separately from the npm package. Free MIT plugin; requires a Social Neuron account. Generation uses your account's credits.
 
 ## Links
 
