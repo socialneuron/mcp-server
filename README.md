@@ -94,7 +94,7 @@ Ask Claude things like:
 
 ## Tool Categories
 
-The npm package exposes **93 public tools** per transport. The separately versioned hosted service exposes **92 public tools**, including hosted-only `get_account_status`. Hosted HTTP includes the Content Calendar and Analytics Pulse MCP Apps; npm stdio includes 2 local screen-capture tools instead. The live hosted count is published by the [server card](https://mcp.socialneuron.com/.well-known/mcp/server-card.json). The npm package supports Node 20.20+ and Node 22.22+ under its declared engine ranges. The hosted service runs its separate 3.0.0 contract; its version is recorded alongside its reviewed tool inventory in `server.json.hosted`.
+The npm package exposes **93 public tools** per transport. The separately versioned hosted service exposes **93 public tools**, including hosted-only tools such as `get_account_status`. Four hosted upload-session tools (`request_upload_session`, `create_upload_url`, `complete_upload_session`, `wait_for_upload`) are listed on the server card but are allowlist-only: they work only for accounts that have been enabled for uploads, and other accounts receive a disabled response. Hosted HTTP includes the Content Calendar and Analytics Pulse MCP Apps; npm stdio includes 2 local screen-capture tools instead. The live hosted count is published by the [server card](https://mcp.socialneuron.com/.well-known/mcp/server-card.json). The npm package supports Node 20.20+ and Node 22.22+ under its declared engine ranges. The hosted service runs its separate 3.0.0 contract; its version is recorded alongside its reviewed tool inventory in `server.json.hosted`.
 
 These tools are available to AI agents (Claude, Cursor, etc.) via the MCP protocol.
 
@@ -285,9 +285,11 @@ See the [examples repo](https://github.com/socialneuron/examples) for prompt-dri
 - Brand-aligned content generation
 - Comment engagement automation
 
-## Plugin
+## Use Social Neuron in your assistant
 
-A Social Neuron plugin for Claude Code, Cursor, Codex and Grok Build lives in [`plugins/socialneuron/`](./plugins/socialneuron/). It uses the hosted server with browser sign-in and adds skills; its connection is named `socialneuron`, the same name as this npm server, so set up one or the other in a host (see the plugin README). It is versioned separately from the npm package.
+This npm package is one of several ways to connect. The [Social Neuron organization page](https://github.com/socialneuron) keeps the current table for Grok Build, ChatGPT, Claude, Cursor and local MCP clients, with the status of each listing.
+
+The Social Neuron plugin for Claude Code, Cursor, Codex and Grok Build lives in this repository at [`plugins/socialneuron/`](./plugins/socialneuron/). It uses the hosted server with browser sign-in and adds skills. Its connection is named `socialneuron`, the same name as this npm server, so set up one or the other in a host (see the plugin README). It is versioned separately from the npm package. Free MIT plugin; requires a Social Neuron account. Generation uses your account's credits.
 
 ## Links
 
