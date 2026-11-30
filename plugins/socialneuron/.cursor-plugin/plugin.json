@@ -1,0 +1,26 @@
+{
+  "name": "socialneuron",
+  "displayName": "Social Neuron",
+  "version": "2.1.6",
+  "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities; every publish requires confirmation.",
+  "author": {
+    "name": "Cosmo Codex Ltd",
+    "email": "hello@socialneuron.com",
+    "url": "https://socialneuron.com"
+  },
+  "homepage": "https://socialneuron.com/for-developers",
+  "repository": "https://github.com/socialneuron/mcp-server",
+  "license": "MIT",
+  "keywords": [
+    "social-media",
+    "tiktok",
+    "instagram",
+    "youtube",
+    "x",
+    "content",
+    "scheduling",
+    "analytics",
+    "mcp"
+  ],
+  "logo": "assets/logo.png"
+}

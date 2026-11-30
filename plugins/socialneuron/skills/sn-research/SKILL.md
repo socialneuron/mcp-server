@@ -10,6 +10,10 @@ Question → scope → trend signals → own results → supplied sources → ci
 
 This skill only reads. It never generates, saves or posts.
 
+## Connection capabilities
+
+Start with `get_account_status` to inspect granted scopes, capabilities, available project IDs, credits and connected platforms. On the curated `anthropic-directory` profile, use `search_tools` with `available_only: true`, then verify the tool is actually exposed by the active connection; discovery can describe tools the profile hides. Use only exposed tools. If readiness itself is unavailable on an older server, explain that limitation; use an existing verified profile/project for reads, or guide first-brand setup in the app when identity cannot be established. If image, carousel, pipeline or remote skill tools are absent, draft text in the conversation or use user-supplied media and the local plugin instructions. Do not assume a remote skill preview exists. This skill only reads: if a research tool is absent, say which evidence is missing instead of substituting another source.
+
 ## Ground rules
 
 - Keep three kinds of evidence apart and label each: **trend signals** (what is popular now), **own results** (this brand's past posts), **supplied facts** (text the person pasted or owns). Hypotheses are a fourth label.
