@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { classifyError, withSnErrorHandling } from './error-handling.js';
 
 describe('classifyError', () => {
@@ -7,6 +8,20 @@ describe('classifyError', () => {
     expect(result.errorType).toBe('AUTH');
     expect(result.retryable).toBe(false);
     expect(result.hint).toContain('login');
+  });
+
+  it('auth hints name no plan tier and point at the pricing page', () => {
+    const { hint } = classifyError(new Error('Unauthorized'));
+    expect(hint).toContain('https://socialneuron.com/pricing');
+    expect(hint).not.toMatch(/\b(Free|Starter|Pro|Team|Agency)\b/);
+  });
+
+  it('access-requirement copy in the CLI and server names no plan tier', () => {
+    // The banner and auth error are plain strings, so read them where they live.
+    for (const file of ['../index.ts', '../lib/supabase.ts', './error-handling.ts']) {
+      const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+      expect(source, file).not.toMatch(/Requires a paid plan \(\w+\+?\)/);
+    }
   });
 
   it('classifies "No authentication" as AUTH', () => {

@@ -10,6 +10,8 @@
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { TOOL_SCOPES } from '../auth/scopes.js';
+import { logStartupInfo } from './startup-log.js';
+import type { ToolProfile } from './tool-profile.js';
 
 // ── Title generation ────────────────────────────────────────────────
 
@@ -97,15 +99,23 @@ const OVERRIDES: Record<string, Partial<AnnotationHints>> = {
   update_platform_voice: { destructiveHint: true, idempotentHint: true },
   update_content_plan: { destructiveHint: true, idempotentHint: true },
   respond_plan_approval: { destructiveHint: true, idempotentHint: true },
-  update_autopilot_config: { destructiveHint: true, idempotentHint: true },
-  // Creates a standing, recurring automation (is_active defaults true,
-  // approval_mode 'auto' is legal) — more consequential than a one-shot run,
-  // so clients must not treat it as a safe non-destructive action.
+  update_autopilot_config: { destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  // An active autopilot publishes to external platforms on its own schedule
   create_autopilot_config: { destructiveHint: true, openWorldHint: true },
   run_content_pipeline: { destructiveHint: true, openWorldHint: true },
   auto_approve_plan: { destructiveHint: true, idempotentHint: true },
   execute_recipe: { destructiveHint: true, openWorldHint: true },
-  run_skill: { destructiveHint: true },
+  // Preview only: builds a step plan and a dashboard link, executes nothing
+  preview_skill: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  run_skill: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  // Public comments and replies are irreversible sends on a third-party platform
+  post_comment: { destructiveHint: true },
+  reply_to_comment: { destructiveHint: true },
 
   // Read-only tools in non-read scopes (must also clear destructiveHint from scope default)
   list_comments: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -125,10 +135,30 @@ const OVERRIDES: Record<string, Partial<AnnotationHints>> = {
   // This only creates a short-lived OAuth deep link; it does not connect the
   // external account until the user completes the browser flow.
   start_platform_connection: { destructiveHint: false },
+  complete_upload_session: { idempotentHint: true },
 
+  // These tools submit generation jobs to an independently controlled provider.
+  generate_image: { openWorldHint: true },
+  generate_video: { openWorldHint: true },
+  generate_music: { openWorldHint: true },
+
+  // Fetches caller-supplied external media URLs
+  upload_media: { openWorldHint: true },
   // Extraction reads external URLs
   extract_url_content: { openWorldHint: true },
-  extract_brand: { openWorldHint: true },
+  // Also starts a visual-extraction job that overwrites the stored rendered brand
+  extract_brand: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  // Fetch caller-supplied or arbitrary destinations (web pages, trend feeds, media URLs)
+  fetch_trends: { openWorldHint: true },
+  plan_content_week: { openWorldHint: true },
+  render_hyperframes: { openWorldHint: true },
+  render_template_video: { openWorldHint: true },
+  render_demo_video: { openWorldHint: true },
 
   // Pipeline: read-only tools
   check_pipeline_readiness: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -164,24 +194,33 @@ export function buildToolSecuritySchemes(toolName: string): ToolSecurityScheme[]
 }
 
 /** Build the complete annotations map for all registered tools. */
-export function buildAnnotationsMap(): Map<string, ToolAnnotation> {
+export function buildAnnotationsMap(profile: ToolProfile = 'full'): Map<string, ToolAnnotation> {
   const map = new Map<string, ToolAnnotation>();
 
   for (const [toolName, scope] of Object.entries(TOOL_SCOPES)) {
     const defaults = SCOPE_DEFAULTS[scope];
+    const overrides =
+      toolName === 'plan_content_week' && profile === 'openai-review'
+        ? { ...OVERRIDES[toolName], openWorldHint: false }
+        : (OVERRIDES[toolName] ?? {});
+
     if (!defaults) {
-      // Unknown scope — conservative defaults
+      // Unknown/unmapped scope (e.g. mcp:internal, which is deliberately a
+      // mixed bag of read AND write tools with no single safe default — see
+      // scopes.ts) — conservative fallback UNLESS a per-tool override says
+      // otherwise. Adversarial review 2026-07-23: this branch used to
+      // `continue` before ever consulting OVERRIDES, so a per-tool override
+      // for an unknown-scope tool was silently dead code.
       map.set(toolName, {
         title: toTitle(toolName),
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: true,
+        readOnlyHint: overrides.readOnlyHint ?? false,
+        destructiveHint: overrides.destructiveHint ?? true,
+        idempotentHint: overrides.idempotentHint ?? false,
+        openWorldHint: overrides.openWorldHint ?? true,
       });
       continue;
     }
 
-    const overrides = OVERRIDES[toolName] ?? {};
     map.set(toolName, {
       title: toTitle(toolName),
       readOnlyHint: overrides.readOnlyHint ?? defaults.readOnlyHint,
@@ -204,8 +243,8 @@ export function buildAnnotationsMap(): Map<string, ToolAnnotation> {
  * post-registration, avoiding fragile arg-splicing on the 6-overload
  * server.tool() method.
  */
-export function applyAnnotations(server: McpServer): void {
-  const annotations = buildAnnotationsMap();
+export function applyAnnotations(server: McpServer, profile: ToolProfile = 'full'): void {
+  const annotations = buildAnnotationsMap(profile);
 
   // Access the internal tool registry (plain object since MCP SDK 1.27+)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -236,8 +275,7 @@ export function applyAnnotations(server: McpServer): void {
     }
   }
 
-  // MUST be console.error (stderr), NOT console.log. In stdio transport, process.stdout
-  // is the JSON-RPC channel the MCP client parses from process spawn; any stdout write
-  // here corrupts the stream (pydantic "Invalid JSON" / tools-list registers 0 tools).
-  console.error(`[annotations] Applied annotations to ${applied}/${entries.length} tools`);
+  // Success is informational — stdout in HTTP mode, stderr only in stdio
+  // transport where stdout is the JSON-RPC channel (an internal tracking item, #2435).
+  logStartupInfo(`[annotations] Applied annotations to ${applied}/${entries.length} tools`);
 }

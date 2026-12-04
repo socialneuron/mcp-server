@@ -1,11 +1,25 @@
+import { toolError } from '../lib/tool-error.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { sanitizeError } from '../lib/sanitize-error.js';
-import { getDefaultProjectId, resolveProjectStrict } from '../lib/supabase.js';
+import { withNextStep } from '../lib/tool-error.js';
+
+const SAVE_PLAN_NEXT_STEP =
+  'if this plan came from plan_content_week it is already stored as a draft under its plan_id. Check with get_content_plan, and change it with update_content_plan instead of saving it again.';
+
+/** A missing plan, with where a valid plan_id comes from. */
+export function planNotFoundMessage(planId: string): string {
+  return withNextStep(
+    `No content plan found for plan_id=${planId}. It does not exist or belongs to another brand`,
+    'use the plan_id returned by plan_content_week or save_content_plan, or list_plan_approvals to see plans awaiting approval.'
+  );
+}
+import { resolveProjectStrict } from '../lib/supabase.js';
 import { validateUrlForSSRF } from '../lib/ssrf.js';
 import { extractUrlContent } from '../lib/urlExtraction.js';
+import type { ToolProfile } from '../lib/tool-profile.js';
 import type {
   ContentPlan,
   ContentPlanPost,
@@ -43,6 +57,11 @@ function formatPlanAsText(plan: ContentPlan): string {
   lines.push(`Platforms: ${plan.platforms.join(', ')}`);
   lines.push(`Posts: ${plan.posts.length} | Estimated credits: ~${plan.estimated_credits}`);
   if (plan.plan_id) lines.push(`Plan ID: ${plan.plan_id}`);
+  if (plan.source_url && plan.context_used?.source_used === false) {
+    lines.push(
+      `Source URL not used: ${plan.context_used.source_error ?? 'no content could be extracted from it.'}`
+    );
+  }
   if (plan.insights_applied?.has_historical_data) {
     lines.push('');
     lines.push('What the AI learned from your data:');
@@ -89,15 +108,22 @@ function formatPlanAsText(plan: ContentPlan): string {
   return lines.join('\n');
 }
 
-export function registerPlanningTools(server: McpServer): void {
+export function registerPlanningTools(server: McpServer, profile: ToolProfile = 'full'): void {
   server.tool(
     'plan_content_week',
-    'Generate a full content plan with platform-specific drafts, hooks, angles, and optimal schedule times. Pass a topic or source_url — brand context and performance insights auto-load via project_id. Output feeds directly into quality_check_plan then schedule_content_plan. Costs ~5-15 credits depending on post count.',
+    `Generate a full content plan with platform-specific drafts, hooks, angles, and optimal schedule times. Pass a topic${profile === 'openai-review' ? '' : ' or source_url'} — brand context and performance insights auto-load via project_id. Output feeds directly into quality_check_plan then schedule_content_plan. Costs ~5-15 credits depending on post count.`,
     {
       topic: z.string().describe('Main topic or content theme'),
-      source_url: z.string().optional().describe(
-          'URL to extract content from (article or product page; YouTube URLs are not supported)'
-        ),
+      ...(profile === 'openai-review'
+        ? {}
+        : {
+            source_url: z
+              .string()
+              .optional()
+              .describe(
+                "Article or product page URL to extract source material from. YouTube links are not supported; put the video's key points in topic instead."
+              ),
+          }),
       platforms: z
         .array(
           z.enum([
@@ -127,7 +153,7 @@ export function registerPlanningTools(server: McpServer): void {
     },
     async ({
       topic,
-      source_url,
+      source_url: suppliedSourceUrl,
       platforms,
       posts_per_day,
       days,
@@ -136,6 +162,8 @@ export function registerPlanningTools(server: McpServer): void {
       project_id,
       response_format,
     }) => {
+      // Ignore undeclared input even when a caller bypasses schema parsing.
+      const source_url = profile === 'openai-review' ? undefined : suppliedSourceUrl;
       const planId = randomUUID();
       const resolvedStartDate = start_date ?? tomorrowIsoDate();
       const endDate = addDaysToIsoDate(resolvedStartDate, days - 1);
@@ -156,17 +184,17 @@ export function registerPlanningTools(server: McpServer): void {
       const resolvedProjectId = projectResolution.projectId;
 
       try {
-        // Step 1: Extract source content (non-fatal)
+        // Step 1: Extract source content (non-fatal). sourceError records why a
+        // source_url contributed nothing, so the result never implies it was used.
         let sourceContext = '';
+        let sourceError: string | undefined;
         if (source_url) {
           try {
             const ssrf = await validateUrlForSSRF(source_url);
             if (ssrf.isValid) {
               // Shared extraction contract (lib/urlExtraction.ts) — same path
-              // extract_url_content uses. Previously this sent the wrong request
-              // shape and read the wrong response keys against a {success,data}
-              // envelope → silently empty source context.
-              const { content } = await extractUrlContent(source_url);
+              // extract_url_content uses, including its refusal of YouTube links.
+              const { content, error } = await extractUrlContent(source_url);
               if (content) {
                 const parts = [
                   content.title,
@@ -178,9 +206,15 @@ export function registerPlanningTools(server: McpServer): void {
                 ].filter(Boolean);
                 sourceContext = parts.join('\n\n');
               }
+              if (!sourceContext) {
+                sourceError = error ?? 'No content could be extracted from source_url.';
+              }
+            } else {
+              sourceError = `URL blocked: ${ssrf.error}`;
             }
-          } catch {
+          } catch (err) {
             // Non-fatal — continue without source context
+            sourceError = sanitizeError(err);
           }
         }
 
@@ -350,7 +384,7 @@ export function registerPlanningTools(server: McpServer): void {
           day: Number(p.day ?? 1),
           date: String(p.date ?? resolvedStartDate),
           platform: String(p.platform ?? '') as Platform,
-          content_type: (p.content_type ?? 'caption') as ContentPlanPost['content_type'],
+          content_type: String(p.content_type ?? 'caption') as ContentPlanPost['content_type'],
           caption: String(p.caption ?? ''),
           title: p.title ? String(p.title) : undefined,
           hashtags: Array.isArray(p.hashtags) ? p.hashtags.map(String) : undefined,
@@ -397,6 +431,12 @@ export function registerPlanningTools(server: McpServer): void {
             ideation_context: toRecord(ideationContext),
             loop_summary: toRecord(loopSummary),
             project_id: resolvedProjectId,
+            ...(source_url
+              ? {
+                  source_used: Boolean(sourceContext),
+                  ...(sourceError ? { source_error: sourceError } : {}),
+                }
+              : {}),
           },
           insights_applied: insightsApplied,
         };
@@ -472,22 +512,23 @@ export function registerPlanningTools(server: McpServer): void {
     async ({ plan, project_id, status, response_format }) => {
       try {
         const normalizedStatus = status ?? 'draft';
-        const resolvedProjectId =
-          project_id ||
-          (typeof plan.project_id === 'string' ? plan.project_id : null) ||
-          (await getDefaultProjectId());
-
-        if (!resolvedProjectId) {
+        const explicitProjectId =
+          project_id || (typeof plan.project_id === 'string' ? plan.project_id : undefined);
+        const projectResolution = await resolveProjectStrict(explicitProjectId);
+        if (!projectResolution.projectId) {
           return {
             content: [
               {
                 type: 'text' as const,
-                text: 'No project_id provided and no default project found.',
+                text:
+                  projectResolution.error ??
+                  'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
               },
             ],
             isError: true,
           };
         }
+        const resolvedProjectId = projectResolution.projectId;
 
         const planId =
           typeof plan.plan_id === 'string' && plan.plan_id ? plan.plan_id : randomUUID();
@@ -514,7 +555,18 @@ export function registerPlanningTools(server: McpServer): void {
         );
 
         if (error) {
-          throw new Error(error);
+          // `error` is already the sanitized, relayable string from
+          // callEdgeFunction. Throwing it into the catch below would collapse a
+          // refusal such as "PLAN_NOT_DRAFT: ..." to "An unexpected error occurred".
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: withNextStep(`Failed to save content plan: ${error}`, SAVE_PLAN_NEXT_STEP),
+              },
+            ],
+            isError: true,
+          };
         }
 
         const result = {
@@ -539,7 +591,12 @@ export function registerPlanningTools(server: McpServer): void {
       } catch (err) {
         const message = sanitizeError(err);
         return {
-          content: [{ type: 'text' as const, text: `Failed to save content plan: ${message}` }],
+          content: [
+            {
+              type: 'text' as const,
+              text: withNextStep(`Failed to save content plan: ${message}`, SAVE_PLAN_NEXT_STEP),
+            },
+          ],
           isError: true,
         };
       }
@@ -550,10 +607,19 @@ export function registerPlanningTools(server: McpServer): void {
     'get_content_plan',
     'Load a persisted content plan by its UUID — returns the full plan including all posts, scheduling status, and approval state. Use to inspect a plan before update_content_plan or schedule_content_plan. plan_id comes from save_content_plan, plan_content_week (when persisted), or list_plan_approvals. For just the approval state, list_plan_approvals is cheaper.',
     {
+      project_id: z.string().uuid().optional(),
       plan_id: z.string().uuid().describe('Persisted content plan ID'),
       response_format: z.enum(['text', 'json']).default('json'),
     },
-    async ({ plan_id, response_format }) => {
+    async ({ plan_id, project_id, response_format }) => {
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
+        return toolError(
+          'validation_error',
+          projectResolution.error ?? 'An explicit project_id is required.'
+        );
+      }
+      const resolvedProjectId = projectResolution.projectId;
       const { data: result, error } = await callEdgeFunction<{
         success: boolean;
         plan: {
@@ -565,14 +631,22 @@ export function registerPlanningTools(server: McpServer): void {
           created_at: string;
           updated_at: string;
         } | null;
-      }>('mcp-data', { action: 'get-content-plan', plan_id }, { timeoutMs: 10_000 });
+      }>(
+        'mcp-data',
+        { action: 'get-content-plan', projectId: resolvedProjectId, plan_id },
+        { timeoutMs: 10_000 }
+      );
 
       if (error) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: `Failed to load content plan: ${error}`,
+              // Only the plan lookup's own not-found answers: another "… not
+              // found" (a brand profile, a project) must not read as a bad plan_id.
+              text: /^Not found \(HTTP 404\)|\bplan not found\b/i.test(error)
+                ? planNotFoundMessage(plan_id)
+                : `Failed to load content plan: ${error}`,
             },
           ],
           isError: true,
@@ -582,9 +656,7 @@ export function registerPlanningTools(server: McpServer): void {
       const data = result?.plan;
       if (!data) {
         return {
-          content: [
-            { type: 'text' as const, text: `No content plan found for plan_id=${plan_id}` },
-          ],
+          content: [{ type: 'text' as const, text: planNotFoundMessage(plan_id) }],
           isError: true,
         };
       }
@@ -619,8 +691,9 @@ export function registerPlanningTools(server: McpServer): void {
 
   server.tool(
     'update_content_plan',
-    'Edit individual posts in a persisted content plan — change caption, title, hashtags, hook, or angle. Use after get_content_plan when the user wants to revise drafts before scheduling. Each post_updates entry must include post_id from the loaded plan; only the fields you pass get updated, others stay as-is. Does NOT trigger publishing — call schedule_content_plan separately when ready.',
+    'Edit individual posts in a persisted content plan — change caption, title, hashtags, hook, or angle. For revising drafts in a plan loaded with get_content_plan, before scheduling. Each post_updates entry must include post_id from the loaded plan; only the fields you pass get updated, others stay as-is. Does NOT trigger publishing; scheduling is a separate step (schedule_content_plan).',
     {
+      project_id: z.string().uuid().optional(),
       plan_id: z.string().uuid(),
       post_updates: z
         .array(
@@ -641,7 +714,15 @@ export function registerPlanningTools(server: McpServer): void {
         .min(1),
       response_format: z.enum(['text', 'json']).default('json'),
     },
-    async ({ plan_id, post_updates, response_format }) => {
+    async ({ plan_id, project_id, post_updates, response_format }) => {
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
+        return toolError(
+          'validation_error',
+          projectResolution.error ?? 'An explicit project_id is required.'
+        );
+      }
+      const resolvedProjectId = projectResolution.projectId;
       const { data: result, error } = await callEdgeFunction<{
         success: boolean;
         plan_id: string;
@@ -654,6 +735,7 @@ export function registerPlanningTools(server: McpServer): void {
         'mcp-data',
         {
           action: 'update-content-plan',
+          projectId: resolvedProjectId,
           plan_id,
           post_updates,
         },
@@ -674,9 +756,7 @@ export function registerPlanningTools(server: McpServer): void {
 
       if (!result?.success) {
         return {
-          content: [
-            { type: 'text' as const, text: `No content plan found for plan_id=${plan_id}` },
-          ],
+          content: [{ type: 'text' as const, text: planNotFoundMessage(plan_id) }],
           isError: true,
         };
       }
@@ -717,17 +797,30 @@ export function registerPlanningTools(server: McpServer): void {
     'submit_content_plan_for_approval',
     'Create pending approval items for each post in a plan and mark plan status as in_review.',
     {
+      project_id: z.string().uuid().optional(),
       plan_id: z.string().uuid(),
       response_format: z.enum(['text', 'json']).default('json'),
     },
-    async ({ plan_id, response_format }) => {
+    async ({ plan_id, project_id, response_format }) => {
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
+        return toolError(
+          'validation_error',
+          projectResolution.error ?? 'An explicit project_id is required.'
+        );
+      }
+      const resolvedProjectId = projectResolution.projectId;
       const { data: result, error } = await callEdgeFunction<{
         success: boolean;
         plan_id: string;
         approvals_created: number;
         status: string;
         error?: string;
-      }>('mcp-data', { action: 'submit-plan-approval', plan_id }, { timeoutMs: 15_000 });
+      }>(
+        'mcp-data',
+        { action: 'submit-plan-approval', projectId: resolvedProjectId, plan_id },
+        { timeoutMs: 15_000 }
+      );
 
       if (error) {
         return {

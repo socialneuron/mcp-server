@@ -57,8 +57,15 @@ function aggregateByPlatform(
  * Compute percentage change, handling zero-division.
  */
 function pctChange(current: number, previous: number): number {
-  if (previous === 0) return current > 0 ? 100 : 0;
+  // No earlier value means there is nothing to compare against. Reporting that
+  // as a 100% rise told new accounts their first posts were a spike to repeat.
+  if (previous === 0) return 0;
   return ((current - previous) / previous) * 100;
+}
+
+/** True when the earlier period holds no posts at all, so no change can be measured. */
+export function hasNoBaseline(previousData: MetricDataPoint[]): boolean {
+  return previousData.every(d => d.posts === 0);
 }
 
 /**

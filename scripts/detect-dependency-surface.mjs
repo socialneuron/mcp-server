@@ -20,6 +20,8 @@ const packageFiles = new Set([
   'packages/sdk/package.json',
   'apps/content-calendar/package.json',
   'apps/analytics-pulse/package.json',
+  'apps/upload-session/package.json',
+  'apps/media-preview/package.json',
 ]);
 
 const lockfiles = new Set([
@@ -27,6 +29,8 @@ const lockfiles = new Set([
   'packages/sdk/package-lock.json',
   'apps/content-calendar/package-lock.json',
   'apps/analytics-pulse/package-lock.json',
+  'apps/upload-session/package-lock.json',
+  'apps/media-preview/package-lock.json',
 ]);
 
 // Release workflow edits can change how dependencies are installed, checked,

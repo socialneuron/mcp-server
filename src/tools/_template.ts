@@ -11,7 +11,7 @@
  *      or costs credits (mcp:write / mcp:distribute / mcp:analytics / etc).
  *   3. Write tests alongside the file: _template.test.ts → myfeature.test.ts.
  *
- * Conventions (from mcp-server/CLAUDE.md + existing tools):
+ * Conventions (from existing tools):
  *   - Call Edge Functions via callEdgeFunction(), never direct fetch().
  *   - Wrap structured responses in asEnvelope() so _meta.version + timestamp
  *     are consistent across every tool.
@@ -24,7 +24,7 @@
  *     NEVER throw — MCP clients swallow exceptions.
  *   - Hide internal tools with _meta.internal: true (future convention).
  *   - Deprecation: _meta.deprecated: true + replace `description` with the
- *     migration hint (see the deprecation policy deprecation policy).
+ *     migration hint (see ADR-0031 deprecation policy).
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';

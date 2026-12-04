@@ -1,0 +1,28 @@
+{
+  "name": "@socialneuron/upload-session-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "vite",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "1.7.4"
+  },
+  "devDependencies": {
+    "@types/node": "26.1.1",
+    "typescript": "^7.0.2",
+    "vite": "8.1.6",
+    "esbuild": "0.28.1"
+  },
+  "overrides": {
+    "hono": "4.13.18",
+    "esbuild": "0.28.1",
+    "@hono/node-server": "2.1.6",
+    "cross-spawn": "7.1.2",
+    "proxy-addr": "2.0.8",
+    "source-map-js": "1.2.2"
+  }
+}

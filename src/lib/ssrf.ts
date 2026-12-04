@@ -1,7 +1,7 @@
 /**
  * SSRF Protection for the MCP Server (Node.js)
  *
- * Ported from the backend's shared ssrfProtection.ts module
+ * Kept behaviourally aligned with the hosted URL-validation boundary.
  *
  * Validates URLs to prevent Server-Side Request Forgery attacks by blocking:
  * - Private IP ranges (RFC 1918)
@@ -14,6 +14,28 @@
  */
 
 import { promises as dnsPromises } from 'node:dns';
+
+// Shared pure-classifier contract. These tables and the exported classifiers
+// below are held in lockstep with the platform's other SSRF guards by an
+// upstream parity test; transport-level validation APIs remain runtime-specific.
+export const BLOCKED_IPV4_RANGES: Array<{ cidr: string; label: string }> = [
+  { cidr: '0.0.0.0/8', label: 'this-network' },
+  { cidr: '10.0.0.0/8', label: 'rfc1918' },
+  { cidr: '100.64.0.0/10', label: 'cgnat-rfc6598' },
+  { cidr: '127.0.0.0/8', label: 'loopback' },
+  { cidr: '169.254.0.0/16', label: 'link-local' },
+  { cidr: '172.16.0.0/12', label: 'rfc1918' },
+  { cidr: '192.168.0.0/16', label: 'rfc1918' },
+  { cidr: '224.0.0.0/4', label: 'multicast' },
+  { cidr: '240.0.0.0/4', label: 'reserved' },
+];
+
+export const BLOCKED_IPV6_PREFIXES: Array<{ prefix: string; label: string }> = [
+  { prefix: '::1/128', label: 'loopback' },
+  { prefix: '::/128', label: 'unspecified' },
+  { prefix: 'fe80::/10', label: 'link-local' },
+  { prefix: 'fc00::/7', label: 'unique-local' },
+];
 
 // Private and reserved IP ranges that should be blocked
 const BLOCKED_IP_PATTERNS: RegExp[] = [
@@ -28,22 +50,19 @@ const BLOCKED_IP_PATTERNS: RegExp[] = [
   /^169\.254\./,
   // Cloud metadata endpoint (AWS, GCP, Azure)
   /^169\.254\.169\.254$/,
-  // IPv4 broadcast
-  /^255\./,
   // Shared address space (RFC 6598)
   /^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\./,
+  // Multicast and reserved ranges, including broadcast
+  /^(22[4-9]|23[0-9])\./,
+  /^(24[0-9]|25[0-5])\./,
 ];
 
 const BLOCKED_IPV6_PATTERNS: RegExp[] = [
   /^::1$/i, // loopback
   /^::$/i, // unspecified
   /^fe[89ab][0-9a-f]:/i, // link-local fe80::/10
-  // unique local fc00::/7. The first hextet (0xfc00-0xfdff) always renders as
-  // 4 hex chars — leading nibble 0xf is never stripped — so a 3-char pattern
-  // (`fc[0-9a-f]:`) never matches a real ULA address (e.g. fd00:ec2::254).
-  /^f[cd][0-9a-f]{2}:/i,
-  /^::ffff:127\./i, // IPv4-mapped localhost
-  /^::ffff:(0|10|127|169\.254|172\.(1[6-9]|2[0-9]|3[0-1])|192\.168)\./i, // IPv4-mapped private
+  /^fc/i, // unique local fc00::/7
+  /^fd/i, // unique local fc00::/7
 ];
 
 // Hostnames that should be blocked
@@ -75,38 +94,41 @@ export interface SSRFValidationResult {
   resolvedIP?: string;
 }
 
-/**
- * Expand an IPv4-mapped IPv6 address to its dot-decimal IPv4 form, or null if
- * the address is not IPv4-mapped.
- *
- * The WHATWG URL parser canonicalizes the embedded IPv4 literal to hextets:
- * `http://[::ffff:169.254.169.254]/` has hostname `[::ffff:a9fe:a9fe]`. Patterns
- * written against the dot-decimal spelling therefore never match what
- * `new URL().hostname` actually yields, so cloud metadata and RFC 1918 ranges
- * reached the fetch. Expanding here lets the full IPv4 blocklist apply to both
- * spellings instead of duplicating every range as a hex pattern.
- */
-function expandIPv4Mapped(ip: string): string | null {
-  const dotted = /^::ffff:((?:\d{1,3}\.){3}\d{1,3})$/i.exec(ip);
-  if (dotted) return dotted[1];
-
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
-  if (hex) {
-    const high = parseInt(hex[1], 16);
-    const low = parseInt(hex[2], 16);
-    return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+export function isPrivateIPv4(ip: string): boolean {
+  const rawParts = ip.split('.');
+  if (rawParts.length !== 4 || rawParts.some(part => !/^\d{1,3}$/.test(part))) {
+    return true;
   }
-  return null;
+  const parts = rawParts.map(part => parseInt(part, 10));
+  if (parts.some(part => part > 255)) return true;
+  const normalized = parts.join('.');
+  return BLOCKED_IP_PATTERNS.some(pattern => pattern.test(normalized));
+}
+
+function decodeIPv4MappedTail(mapped: string): string | null {
+  if (mapped.includes('.')) {
+    return /^(\d{1,3}\.){3}\d{1,3}$/.test(mapped) ? mapped : null;
+  }
+  const match = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (!match) return null;
+  const high = parseInt(match[1], 16);
+  const low = parseInt(match[2], 16);
+  return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+}
+
+export function isPrivateIPv6(ip: string): boolean {
+  const normalized = ip.toLowerCase();
+  if (BLOCKED_IPV6_PATTERNS.some(pattern => pattern.test(normalized))) return true;
+  if (normalized.startsWith('::ffff:')) {
+    const mapped = decodeIPv4MappedTail(normalized.slice(7));
+    if (mapped) return isPrivateIPv4(mapped);
+  }
+  return false;
 }
 
 function isBlockedIP(ip: string): boolean {
   const normalized = ip.replace(/^\[/, '').replace(/\]$/, '');
-  if (normalized.includes(':')) {
-    const mapped = expandIPv4Mapped(normalized);
-    if (mapped) return BLOCKED_IP_PATTERNS.some(pattern => pattern.test(mapped));
-    return BLOCKED_IPV6_PATTERNS.some(pattern => pattern.test(normalized));
-  }
-  return BLOCKED_IP_PATTERNS.some(pattern => pattern.test(normalized));
+  return normalized.includes(':') ? isPrivateIPv6(normalized) : isPrivateIPv4(normalized);
 }
 
 function isBlockedHostname(hostname: string): boolean {

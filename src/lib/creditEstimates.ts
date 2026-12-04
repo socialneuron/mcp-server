@@ -15,6 +15,9 @@
 // exceed this table. Image values are flat per-image. Both tables cover exactly
 // the models the corresponding tool schema admits — a model added to a tool enum
 // must be added here in the same change.
+//
+// `flux-kontext` (10 credits) is deliberately omitted because the MCP
+// `generate_image` tool schema does not admit it.
 export const VIDEO_CREDIT_ESTIMATES: Record<string, number> = {
   'seedance-2-fast': 264,
   'kling-3': 100,
@@ -22,7 +25,7 @@ export const VIDEO_CREDIT_ESTIMATES: Record<string, number> = {
   'veo3-fast': 65,
   'kling-3-pro': 135,
   'seedance-2': 328,
-  // PROVISIONAL — re-pinned after the first measured provider job
+  // PROVISIONAL — re-pin after the first measured provider job
   'seedance-2.5': 504,
   'veo3-quality': 1000,
   'wan-2.6': 105,
@@ -82,7 +85,7 @@ const SEEDANCE_REQUEST_PRICING: Record<
 > = {
   'seedance-2': { rates: [19, 41, 102], max: 15, floor: 80 },
   'seedance-2-fast': { rates: [11, 33, 57], max: 15, floor: 40 },
-  // PROVISIONAL — re-pinned after the first measured provider job
+  // PROVISIONAL — re-pin after the first measured provider job
   'seedance-2.5': { rates: [30, 63, 157], max: 30, floor: 80 },
 };
 

@@ -42,6 +42,98 @@ describe('usage tools', () => {
       expect(text).toContain('schedule_post: 5 calls, 25 credits');
     });
 
+    it('reports gross, refunded and zero net credits for a failed TTS job in text', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          totalCalls: 1,
+          totalCredits: 10,
+          totalRefunded: 10,
+          totalNet: 0,
+          tools: [
+            {
+              tool_name: 'kie-tts-generate',
+              call_count: 1,
+              credits_total: 10,
+              refunded_total: 10,
+              net_total: 0,
+            },
+          ],
+        },
+        error: null,
+      });
+
+      const result = await server.getHandler('get_mcp_usage')!({});
+      expect(result.content[0].text).toContain('Total Credits: 10 (gross)');
+      expect(result.content[0].text).toContain('Total Refunded: 10');
+      expect(result.content[0].text).toContain('Total Net: 0');
+      expect(result.content[0].text).toContain(
+        'kie-tts-generate: 1 calls, 10 credits (gross), 10 refunded, 0 net'
+      );
+    });
+
+    it('preserves gross, refunded and zero net credits in JSON', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          totalCalls: 1,
+          totalCredits: 10,
+          totalRefunded: 10,
+          totalNet: 0,
+          tools: [
+            {
+              tool_name: 'kie-tts-generate',
+              call_count: 1,
+              credits_total: 10,
+              refunded_total: 10,
+              net_total: 0,
+            },
+          ],
+        },
+        error: null,
+      });
+
+      const result = await server.getHandler('get_mcp_usage')!({ response_format: 'json' });
+      expect(JSON.parse(result.content[0].text).data).toEqual({
+        totalCalls: 1,
+        totalCredits: 10,
+        totalRefunded: 10,
+        totalNet: 0,
+        tools: [
+          {
+            tool_name: 'kie-tts-generate',
+            call_count: 1,
+            credits_total: 10,
+            refunded_total: 10,
+            net_total: 0,
+          },
+        ],
+      });
+    });
+
+    it('omits unavailable refund and net fields from older RPC responses', async () => {
+      const fixture = {
+        data: {
+          success: true,
+          totalCalls: 1,
+          totalCredits: 10,
+          tools: [{ tool_name: 'kie-tts-generate', call_count: 1, credits_total: 10 }],
+        },
+        error: null,
+      };
+      mockCallEdge.mockResolvedValueOnce(fixture).mockResolvedValueOnce(fixture);
+
+      const handler = server.getHandler('get_mcp_usage')!;
+      const jsonResult = await handler({ response_format: 'json' });
+      expect(JSON.parse(jsonResult.content[0].text).data).toEqual({
+        totalCalls: 1,
+        totalCredits: 10,
+        tools: [{ tool_name: 'kie-tts-generate', call_count: 1, credits_total: 10 }],
+      });
+      const textResult = await handler({});
+      expect(textResult.content[0].text).not.toMatch(/refunded|net/i);
+    });
+
     it('handles empty usage with no rows', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: { success: true, totalCalls: 0, totalCredits: 0, tools: [] },

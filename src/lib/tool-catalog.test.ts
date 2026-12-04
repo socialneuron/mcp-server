@@ -29,12 +29,6 @@ describe('tool-catalog', () => {
     }
   });
 
-  it('catalogs generate_music as a content write tool discoverable by "music"', () => {
-    const entry = TOOL_CATALOG.find(t => t.name === 'generate_music');
-    expect(entry).toMatchObject({ module: 'content', scope: 'mcp:write' });
-    expect(searchTools('music').some(t => t.name === 'generate_music')).toBe(true);
-  });
-
   it('getToolsByModule returns correct tools', () => {
     const ideation = getToolsByModule('ideation');
     expect(ideation.length).toBeGreaterThanOrEqual(2);
@@ -66,6 +60,56 @@ describe('tool-catalog', () => {
     const lower = searchTools('brand');
     const upper = searchTools('BRAND');
     expect(lower).toEqual(upper);
+  });
+
+  it('searchTools returns ranked results for a natural-language query (#2608)', () => {
+    // Previously a literal whole-string substring match → 0 results.
+    const results = searchTools('make a week of instagram content and schedule it');
+    expect(results.length).toBeGreaterThan(0);
+    // Assert RANK, not mere presence. The old assertion ("some result mentions
+    // schedul") stayed green with the relevant tool at position 34, so a
+    // ranking regression could not fail this test.
+    const top5 = results.slice(0, 5).map(t => t.name);
+    expect(top5).toContain('schedule_content_plan');
+  });
+
+  it('searchTools caps the tokenized path so discovery stays cheap (#2608)', () => {
+    const results = searchTools('make a week of instagram content and schedule it');
+    expect(results.length).toBeLessThanOrEqual(25);
+  });
+
+  it('searchTools does not return one arbitrary tool for a bare question (#2608)', () => {
+    // 'what' used to survive tokenization and matched exactly one description,
+    // so the opening question an agent asks returned a single misleading tool.
+    const results = searchTools('what can you do');
+    expect(results.length).not.toBe(1);
+  });
+
+  it('searchTools ranks week/day vocabulary, not treated as stopwords (#2608)', () => {
+    const results = searchTools('plan my content for the week');
+    expect(results.slice(0, 5).map(t => t.name)).toContain('plan_content_week');
+  });
+
+  it('searchTools single-word query still matches (schedule)', () => {
+    const results = searchTools('schedule');
+    expect(results.length).toBeGreaterThanOrEqual(1);
+    expect(results.some(t => t.name.includes('schedule'))).toBe(true);
+  });
+
+  it('searchTools returns [] for an empty or whitespace query', () => {
+    expect(searchTools('')).toEqual([]);
+    expect(searchTools('   ')).toEqual([]);
+  });
+
+  it('searchTools ranks a name match above a description-only match', () => {
+    const results = searchTools('brand');
+    // every returned tool must match the term somewhere
+    expect(
+      results.every(t => t.name.includes('brand') || t.description.toLowerCase().includes('brand'))
+    ).toBe(true);
+    // a tool with "brand" in its name should sort ahead of any description-only match
+    const firstNameMatch = results.findIndex(t => t.name.includes('brand'));
+    expect(firstNameMatch).toBe(0);
   });
 
   it('getModules returns unique module names', () => {

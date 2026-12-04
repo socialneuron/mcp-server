@@ -30,12 +30,22 @@ import type {
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import {
   InvalidClientMetadataError,
+  InvalidGrantError,
+  InvalidRequestError,
+  InvalidScopeError,
+  InvalidTargetError,
+  ServerError,
   TooManyRequestsError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { createTokenVerifier, evictFromCache } from './token-verifier.js';
 import { getSupabaseClient } from './supabase.js';
 import { sanitizeError } from './sanitize-error.js';
 import { getAllScopes } from '../auth/scopes.js';
+import {
+  isSecretEncryptionEnabled,
+  encryptClientSecret,
+  decryptClientSecret,
+} from './secret-encryption.js';
 
 // ── Allowed redirect URIs ───────────────────────────────────────────
 
@@ -54,6 +64,13 @@ const ALLOWED_REDIRECT_URIS = new Set([
   'https://www.smithery.ai/callback',
   'https://glama.ai/callback',
   'https://mcp.so/callback',
+  // Cursor (incl. Grok Bot) native client. Private-use URI scheme per RFC 8252
+  // §7.1; code interception by another app claiming the scheme is mitigated by
+  // PKCE, which the mcp-auth EF requires at token exchange. Exact match only.
+  'cursor://anysphere.cursor-mcp/oauth/callback',
+  // Cursor cloud agents (Grok Bot's hosted runtime) HTTPS callback — same
+  // first-party-domain risk class as the ChatGPT entries. Exact match only.
+  'https://www.cursor.com/agents/mcp/oauth/callback',
 ]);
 
 const ALLOWED_LOOPBACK_CALLBACK_PATHS = new Set([
@@ -211,8 +228,9 @@ function assertCanonicalPublicScopes(scopes: unknown): asserts scopes is string[
 
 // ── Supabase-backed client store with in-memory fallback ─────────────
 //
-// Persisted to public.mcp_oauth_clients so DCR
-// registrations survive redeploys. Previously this was an
+// Persisted to public.mcp_oauth_clients (migration:
+// supabase/migrations/20260425220000_mcp_oauth_clients.sql) so DCR
+// registrations survive Railway redeploys. Previously this was an
 // in-memory Map and every redeploy invalidated all client_ids,
 // surfacing as "Authorization with the MCP server failed" in claude.ai
 // after every deploy.
@@ -235,12 +253,41 @@ interface OAuthClientRow {
   redirect_uris: string[];
   client_name: string | null;
   metadata: Record<string, unknown>;
+  // #2842 envelope-encryption columns (EXPAND migration
+  // 20260911150000_mcp_oauth_clients_secret_enc.sql). Optional: absent on
+  // rows selected before this migration ran, and legacy client mocks in
+  // tests that construct a row literal without them.
+  client_secret_enc?: string | null;
+  client_secret_key_id?: string | null;
 }
 
-function rowToClient(row: OAuthClientRow): OAuthClientInformationFull {
+/**
+ * Returns null to mean "treat as client-not-found" — used only when
+ * client_secret_enc is present, decryption fails (wrong/rotated key), and
+ * there is no plaintext fallback. Minting a client with a wrong secret would
+ * let every auth attempt fail with a confusing invalid_client instead of a
+ * clean "client not found"; getClient maps this to `undefined`, same as a
+ * missing row.
+ */
+function rowToClient(row: OAuthClientRow): OAuthClientInformationFull | null {
+  let clientSecret: string;
+  if (row.client_secret_enc) {
+    const decrypted = decryptClientSecret(row.client_secret_enc);
+    if (decrypted !== null) {
+      clientSecret = decrypted;
+    } else if (row.client_secret) {
+      // Unbackfilled/legacy row: plaintext is still present, use it.
+      clientSecret = row.client_secret;
+    } else {
+      return null;
+    }
+  } else {
+    clientSecret = row.client_secret;
+  }
+
   return {
     client_id: row.client_id,
-    client_secret: row.client_secret,
+    client_secret: clientSecret,
     client_secret_expires_at: row.client_secret_expires_at,
     client_id_issued_at: row.client_id_issued_at,
     redirect_uris: row.redirect_uris,
@@ -262,14 +309,23 @@ function clientToRow(c: OAuthClientInformationFull): OAuthClientRow {
     client_name,
     ...rest
   } = c;
+  const plainSecret = client_secret ?? '';
+  // #2842: dual-write. Plaintext client_secret stays unchanged (transitional —
+  // CONTRACT is a later migration); client_secret_enc/_key_id are written
+  // alongside it whenever encryption is configured and there is a secret to
+  // protect (public clients have no secret, so there is nothing to encrypt).
+  const encrypted = isSecretEncryptionEnabled() ? encryptClientSecret(plainSecret) : null;
   return {
     client_id,
-    client_secret: client_secret ?? '',
+    client_secret: plainSecret,
     client_secret_expires_at: client_secret_expires_at ?? 0,
     client_id_issued_at: client_id_issued_at ?? Math.floor(Date.now() / 1000),
     redirect_uris: redirect_uris ?? [],
     client_name: client_name ?? null,
     metadata: rest as Record<string, unknown>,
+    ...(encrypted
+      ? { client_secret_enc: encrypted.enc, client_secret_key_id: encrypted.keyId }
+      : {}),
   };
 }
 
@@ -321,6 +377,10 @@ function createClientsStore(): OAuthRegisteredClientsStore {
         if (!data || (Array.isArray(data) && data.length === 0)) return undefined;
 
         const client = rowToClient(data as OAuthClientRow);
+        // client_secret_enc present but undecryptable (wrong/rotated key) and
+        // no plaintext fallback — see rowToClient. Behave exactly like a
+        // missing row rather than minting a client with a wrong secret.
+        if (client === null) return undefined;
 
         // Registrations created before redirect allowlisting was introduced may
         // contain arbitrary HTTPS callbacks. Fail closed on every durable read
@@ -340,12 +400,33 @@ function createClientsStore(): OAuthRegisteredClientsStore {
 
         cacheClient(cache, clientId, client);
 
-        // Touch last_used_at fire-and-forget. Failure here doesn't matter for
-        // the request; it only affects the 90-day pruning window.
-        void supabase
-          .from('mcp_oauth_clients')
-          .update({ last_used_at: new Date().toISOString() })
-          .eq('client_id', clientId);
+        // Touch last_used_at fire-and-forget. PostgrestBuilder is thenable and
+        // only dispatches on .then(), so attach an explicit callback and guard
+        // against unexpected errors (e.g., partial test mocks).
+        try {
+          void supabase
+            .from('mcp_oauth_clients')
+            .update({ last_used_at: new Date().toISOString() })
+            .eq('client_id', clientId)
+            .then(
+              ({ error: touchErr }: { error: unknown }) => {
+                if (touchErr) {
+                  try {
+                    console.warn(
+                      `[oauth] Failed to touch last_used_at for ${clientId}: ${sanitizeError(touchErr)}`
+                    );
+                  } catch {
+                    // Best-effort tracking only; never fail client lookup
+                  }
+                }
+              },
+              () => {
+                // Best-effort tracking only; swallow async rejections cleanly
+              }
+            );
+        } catch {
+          // Best-effort tracking only; never fail client lookup
+        }
 
         return client;
       } catch (err) {
@@ -426,6 +507,192 @@ function createClientsStore(): OAuthRegisteredClientsStore {
 
 // ── OAuth Server Provider ───────────────────────────────────────────
 
+type TokenGrant = 'authorization_code' | 'refresh_token';
+
+/**
+ * Translate an mcp-auth rejection into the OAuth error the SDK token handler
+ * can serialise (RFC 6749 §5.2). A generic Error becomes a 500 `server_error`,
+ * which tells clients "transient, retry": a dead refresh token then produced an
+ * endless refresh storm and the connector never re-prompted for authorization
+ * (Cursor / Grok Bot, 2026-09-05). A 4xx whose JSON envelope (`{ error: string }`)
+ * is one of mcp-auth's KNOWN rejections is a definitive verdict on the grant →
+ * 400 `invalid_grant` (or `invalid_scope` when mcp-auth says so). Everything else
+ * stays a retryable server error: a 4xx without the envelope (edge/WAF page, 404,
+ * HTML) is infrastructure, and an envelope we do not recognise may be a transient
+ * failure wearing a 4xx — mcp-auth's exchange-key answers a failed RPC call with
+ * `403 { error: 'Exchange failed' }`, which must not send the user back through
+ * consent. Unknown → retryable is the fail-safe direction: it can only cost a
+ * retry, never a valid credential.
+ * 429 stays a retryable server error: mcp-auth rate-limits by caller IP and every
+ * connector reaches it through the same Railway egress, so a burst from one client
+ * must not tell every other client its credential is dead (clients treat any 4xx on
+ * refresh as "restart authorization"). 5xx / unparseable stays retryable too.
+ *
+ * The log line carries only the grant type, client_id, HTTP status and the
+ * mcp-auth error code — never the presented credential.
+ */
+/**
+ * Longest connector access-token lifetime this server will hand to a client.
+ * mcp-auth mints connector tokens for `CONNECTOR_ACCESS_TTL_SECONDS` (12 h since
+ * 2026-08-31, raised from 1 h so agent-fleet clients stop re-authorizing hourly);
+ * this cap must stay ≥ that value and well below the 90-day legacy `snk_` key
+ * lifetime the guard exists to reject. A root-level parity test pins the two
+ * together. When the cap was 1 h, every OAuth login from 2026-08-31 to 09-06
+ * minted a token and then failed here with a silent 500 ("authorization didn't
+ * finish").
+ */
+export const MAX_CONNECTOR_ACCESS_TTL_SECONDS = 24 * 60 * 60;
+
+/**
+ * A minted-token response that fails validation becomes a 500 for the client
+ * (the SDK maps generic errors to `server_error`), so log WHY before throwing —
+ * the credential itself is never logged.
+ */
+function rejectMintedToken(
+  grant: TokenGrant,
+  clientId: string,
+  reason: string,
+  detail: Record<string, unknown> = {}
+): Error {
+  console.error(
+    '[oauth] minted-token response rejected',
+    JSON.stringify({ grant, client_id: clientId, reason, ...detail })
+  );
+  return new Error(reason);
+}
+
+const REJECTION_BODY_READ_TIMEOUT_MS = 5_000;
+/** mcp-auth error envelopes are a few dozen bytes; anything larger is not one. */
+const REJECTION_BODY_MAX_BYTES = 4_096;
+const REJECTION_ERROR_CODE_MAX_CHARS = 200;
+
+/**
+ * RFC 6749 §5.2 codes. mcp-auth's `refresh-connector-token` action answers a
+ * dead or foreign refresh token with `401 { error: 'invalid_grant' }` and a
+ * scope escalation with `400 { error: 'invalid_scope' }`; its own failures are
+ * `500 server_error`.
+ */
+const RFC_TERMINAL_ERROR_CODES: ReadonlySet<string> = new Set([
+  'invalid_request',
+  'invalid_client',
+  'invalid_grant',
+  'unauthorized_client',
+  'unsupported_grant_type',
+  'invalid_scope',
+]);
+
+/**
+ * Prose envelopes with which mcp-auth's `exchange-key` action definitively
+ * rejects an authorization code. Keep in step with that action. Deliberately
+ * NOT listed: `Exchange failed`, which it returns (403) when its own exchange
+ * call errors — a transient failure, not a verdict on the code.
+ */
+const TERMINAL_EXCHANGE_ENVELOPES: ReadonlySet<string> = new Set([
+  'Invalid or expired exchange',
+  'PKCE verification failed',
+  'Exchange binding mismatch',
+  'OAuth client, redirect_uri, or resource mismatch',
+  'resource and client_id are required',
+  'Missing code_verifier',
+  'Missing state or authorization_code',
+  'OAuth authorization-code exchange must request connector tokens',
+]);
+
+function isTerminalRejection(efError: string): boolean {
+  return RFC_TERMINAL_ERROR_CODES.has(efError) || TERMINAL_EXCHANGE_ENVELOPES.has(efError);
+}
+
+/**
+ * Consume a body stream up to `REJECTION_BODY_MAX_BYTES`; anything larger is
+ * cancelled and reported as "no envelope" (null).
+ */
+async function readBoundedJson(stream: ReadableStream<Uint8Array>): Promise<unknown> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > REJECTION_BODY_MAX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read a rejection body with its own bounds — time AND size. The
+ * authorization-code path clears its fetch abort timer before the body is
+ * consumed, so without the time bound a stalled body stream would hang the
+ * /token request indefinitely; without the size bound a hostile or broken
+ * upstream could make /token buffer an arbitrarily large body.
+ */
+async function readRejectionBody(response: Response): Promise<{ error?: unknown } | null> {
+  const declared = Number(response.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > REJECTION_BODY_MAX_BYTES) return null;
+
+  const body = response.body;
+  const parsed: Promise<unknown> =
+    body && typeof body.getReader === 'function'
+      ? readBoundedJson(body)
+      : response.json().catch(() => null);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), REJECTION_BODY_READ_TIMEOUT_MS);
+  });
+  try {
+    const value = await Promise.race([parsed, timeout]);
+    return value !== null && typeof value === 'object' ? (value as { error?: unknown }) : null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function rejectTokenRequest(
+  grant: TokenGrant,
+  clientId: string,
+  response: Response
+): Promise<Error> {
+  const status = response.status;
+  const body = await readRejectionBody(response);
+  const efError =
+    typeof body?.error === 'string' ? body.error.slice(0, REJECTION_ERROR_CODE_MAX_CHARS) : null;
+  console.warn(
+    '[oauth] token request rejected by mcp-auth',
+    JSON.stringify({ grant, client_id: clientId, status, error: efError })
+  );
+  const label =
+    grant === 'authorization_code'
+      ? 'Authorization code exchange failed'
+      : 'Refresh token exchange failed';
+  const message = `${label} (HTTP ${status})`;
+  if (status === 429) return new Error(message);
+  if (status >= 400 && status < 500 && efError !== null && isTerminalRejection(efError)) {
+    return efError === 'invalid_scope'
+      ? new InvalidScopeError(message)
+      : new InvalidGrantError(message);
+  }
+  return new Error(message);
+}
+
 export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerProvider {
   const { supabaseUrl, supabaseAnonKey } = options;
   const appBaseUrl = options.appBaseUrl ?? 'https://www.socialneuron.com';
@@ -476,7 +743,9 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
       const resource = (params as AuthorizationParams & { resource?: URL }).resource;
       if (expectedResource) {
         if (!resource || normalizeOAuthResource(resource) !== expectedResource) {
-          throw new Error('resource must identify the configured MCP protected resource');
+          throw new InvalidTargetError(
+            'resource must identify the configured MCP protected resource'
+          );
         }
         consentUrl.searchParams.set('resource', expectedResource);
       } else if (resource) {
@@ -507,11 +776,25 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
       resource?: URL
     ): Promise<OAuthTokens> {
       if (!codeVerifier) {
-        throw new Error('code_verifier is required for PKCE exchange');
+        throw new InvalidRequestError('code_verifier is required for PKCE exchange');
       }
       if (expectedResource && normalizeOAuthResource(resource) !== expectedResource) {
-        throw new Error('resource must identify the configured MCP protected resource');
+        throw new InvalidTargetError(
+          'resource must identify the configured MCP protected resource'
+        );
       }
+
+      // RFC 6749 §4.1.3 lets a token request omit redirect_uri when the
+      // authorization request omitted it too, and the SDK token handler treats
+      // it as optional. In that case the SDK authorize handler defaulted it to
+      // the client's single registered URI, the consent page stored that value
+      // with the exchange, and mcp-auth compares it strictly — so the omitted
+      // value failed as a mismatch. With exactly one registered URI, that
+      // default is the value to send. With several, the authorization request
+      // had to name one and the token request must repeat it, so nothing is
+      // guessed.
+      const exchangeRedirectUri =
+        redirectUri ?? (client.redirect_uris?.length === 1 ? client.redirect_uris[0] : undefined);
 
       // Call mcp-auth EF to complete the PKCE exchange
       // The auth code is the server-generated authorization_code (not client state)
@@ -534,7 +817,7 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
             // the client that the code was originally issued to.
             client_id: client.client_id,
             // Pass redirect_uri for server-side verification (OAuth spec)
-            ...(redirectUri && { redirect_uri: redirectUri }),
+            ...(exchangeRedirectUri && { redirect_uri: exchangeRedirectUri }),
             // ChatGPT sends resource; backend should bind issued connector
             // tokens to that MCP resource/audience.
             ...(resource && {
@@ -553,7 +836,7 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
       clearTimeout(timer);
 
       if (!response.ok) {
-        throw new Error(`Authorization code exchange failed (HTTP ${response.status})`);
+        throw await rejectTokenRequest('authorization_code', client.client_id, response);
       }
 
       const data = (await response.json()) as {
@@ -567,27 +850,58 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
       };
 
       if (!data.access_token) {
-        throw new Error('No access token returned from exchange');
+        throw rejectMintedToken(
+          'authorization_code',
+          client.client_id,
+          'No access token returned from exchange'
+        );
       }
 
       if (expectedResource) {
         if (!data.access_token.startsWith('sno_')) {
-          throw new Error('OAuth exchange returned a legacy API key instead of a connector token');
+          throw rejectMintedToken(
+            'authorization_code',
+            client.client_id,
+            'OAuth exchange returned a legacy API key instead of a connector token'
+          );
         }
         if (!data.refresh_token) {
-          throw new Error('OAuth exchange returned no refresh token');
+          throw rejectMintedToken(
+            'authorization_code',
+            client.client_id,
+            'OAuth exchange returned no refresh token'
+          );
         }
         if (normalizeOAuthResource(data.resource) !== expectedResource) {
-          throw new Error('OAuth exchange returned a token for the wrong resource');
+          throw rejectMintedToken(
+            'authorization_code',
+            client.client_id,
+            'OAuth exchange returned a token for the wrong resource',
+            { resource: data.resource ?? null }
+          );
         }
         if (
           !Number.isFinite(data.expires_in) ||
           (data.expires_in as number) <= 0 ||
-          (data.expires_in as number) > 3_600
+          (data.expires_in as number) > MAX_CONNECTOR_ACCESS_TTL_SECONDS
         ) {
-          throw new Error('OAuth exchange returned an invalid connector-token lifetime');
+          throw rejectMintedToken(
+            'authorization_code',
+            client.client_id,
+            'OAuth exchange returned an invalid connector-token lifetime',
+            { expires_in: data.expires_in ?? null, max: MAX_CONNECTOR_ACCESS_TTL_SECONDS }
+          );
         }
-        assertCanonicalPublicScopes(data.scopes);
+        try {
+          assertCanonicalPublicScopes(data.scopes);
+        } catch (err) {
+          throw rejectMintedToken(
+            'authorization_code',
+            client.client_id,
+            err instanceof Error ? err.message : 'Connector token response has invalid scopes',
+            { scopes: data.scopes ?? null }
+          );
+        }
       }
 
       return {
@@ -606,7 +920,9 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
       resource?: URL
     ): Promise<OAuthTokens> {
       if (expectedResource && normalizeOAuthResource(resource) !== expectedResource) {
-        throw new Error('resource must identify the configured MCP protected resource');
+        throw new InvalidTargetError(
+          'resource must identify the configured MCP protected resource'
+        );
       }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10_000);
@@ -631,7 +947,7 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
         );
 
         if (!response.ok) {
-          throw new Error(`Refresh token exchange failed (HTTP ${response.status})`);
+          throw await rejectTokenRequest('refresh_token', client.client_id, response);
         }
 
         const data = (await response.json()) as {
@@ -644,24 +960,51 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
         };
 
         if (!data.access_token) {
-          throw new Error('No access token returned from refresh');
+          throw rejectMintedToken(
+            'refresh_token',
+            client.client_id,
+            'No access token returned from refresh'
+          );
         }
 
         if (expectedResource) {
           if (!data.access_token.startsWith('sno_') || !data.refresh_token) {
-            throw new Error('Refresh exchange returned an incomplete connector token pair');
+            throw rejectMintedToken(
+              'refresh_token',
+              client.client_id,
+              'Refresh exchange returned an incomplete connector token pair'
+            );
           }
           if (normalizeOAuthResource(data.resource) !== expectedResource) {
-            throw new Error('Refresh exchange returned a token for the wrong resource');
+            throw rejectMintedToken(
+              'refresh_token',
+              client.client_id,
+              'Refresh exchange returned a token for the wrong resource',
+              { resource: data.resource ?? null }
+            );
           }
           if (
             !Number.isFinite(data.expires_in) ||
             (data.expires_in as number) <= 0 ||
-            (data.expires_in as number) > 3_600
+            (data.expires_in as number) > MAX_CONNECTOR_ACCESS_TTL_SECONDS
           ) {
-            throw new Error('Refresh exchange returned an invalid connector-token lifetime');
+            throw rejectMintedToken(
+              'refresh_token',
+              client.client_id,
+              'Refresh exchange returned an invalid connector-token lifetime',
+              { expires_in: data.expires_in ?? null, max: MAX_CONNECTOR_ACCESS_TTL_SECONDS }
+            );
           }
-          assertCanonicalPublicScopes(data.scopes);
+          try {
+            assertCanonicalPublicScopes(data.scopes);
+          } catch (err) {
+            throw rejectMintedToken(
+              'refresh_token',
+              client.client_id,
+              err instanceof Error ? err.message : 'Connector token response has invalid scopes',
+              { scopes: data.scopes ?? null }
+            );
+          }
         }
 
         return {
@@ -719,10 +1062,19 @@ export function createOAuthProvider(options: OAuthProviderOptions): OAuthServerP
         });
 
         if (!response.ok) {
+          // Only a request mcp-auth calls malformed is the client's fault.
+          // 401/403 (our apikey) and 429 (the shared per-IP revoke budget)
+          // mean the token was NOT revoked, so they stay a retryable 5xx.
+          if (response.status === 400 || response.status === 404) {
+            console.warn(`[oauth] Token revocation rejected upstream: HTTP ${response.status}`);
+            throw new InvalidRequestError('Token revocation request was rejected');
+          }
           throw new Error(`Token revocation failed: HTTP ${response.status}`);
         }
       } catch (err) {
+        if (err instanceof InvalidRequestError) throw err;
         console.error(`[oauth] Token revocation call failed: ${sanitizeError(err)}`);
+        throw new ServerError('Token revocation temporarily unavailable');
       } finally {
         clearTimeout(timer);
       }

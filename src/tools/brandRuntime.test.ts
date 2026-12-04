@@ -2,11 +2,15 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockServer } from '../test-setup.js';
 import { registerBrandRuntimeTools } from './brandRuntime.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
+import { OUTPUT_SCHEMAS } from '../lib/tool-output-schemas.js';
 
 const mockCallEdge = vi.mocked(callEdgeFunction);
 
 /** Helper to build a brand profile response from mcp-data */
-function brandProfileResponse(profile: Record<string, any> | null) {
+function brandProfileResponse(
+  profile: Record<string, any> | null,
+  rowFields: Record<string, unknown> = {}
+) {
   return {
     data: {
       success: true,
@@ -15,6 +19,7 @@ function brandProfileResponse(profile: Record<string, any> | null) {
             profile_data: profile,
             extraction_metadata: profile._meta ?? {},
             default_style_ref_url: profile._styleRefUrl ?? null,
+            ...rowFields,
           }
         : null,
     },
@@ -29,6 +34,216 @@ describe('brandRuntime tools', () => {
     vi.clearAllMocks();
     server = createMockServer();
     registerBrandRuntimeTools(server as any);
+  });
+
+  it.each([
+    'explain_brand_system',
+    'check_brand_consistency',
+    'audit_brand_colors',
+    'export_design_tokens',
+  ])('%s preserves upstream failures', async name => {
+    mockCallEdge.mockResolvedValueOnce({ data: null, error: 'Service unavailable' });
+    const result = await server.getHandler(name)!({
+      content: 'test',
+      content_colors: [],
+      format: 'css',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent.error.error_type).toBe('upstream_error');
+    expect(result.content[0].text).toContain('Service unavailable');
+  });
+
+  it.each(
+    [null, 'invalid', {}, [null, {}, { name: 'Valid', weight: 0.5 }]].map(contentPillars => ({
+      contentPillars,
+    }))
+  )('normalizes malformed runtime arrays (%j)', async ({ contentPillars }) => {
+    mockCallEdge.mockResolvedValueOnce(
+      brandProfileResponse({
+        contentPillars,
+        valuePropositions: 'invalid',
+        messagingPillars: {},
+        voiceProfile: { tone: 'invalid' },
+      })
+    );
+    const result = await server.getHandler('get_brand_runtime')!({});
+    const runtime = result.structuredContent.data;
+    expect(runtime.messaging.contentPillars).toEqual(
+      Array.isArray(contentPillars) ? ['Valid (50%)'] : []
+    );
+    expect(runtime.messaging.valuePropositions).toEqual([]);
+    expect(runtime.messaging.messagingPillars).toEqual([]);
+    expect(runtime.voice.tone).toEqual([]);
+  });
+
+  describe.each([
+    {
+      name: 'app manual save with field provenance',
+      row: {
+        extraction_method: 'manual',
+        extraction_metadata: { fieldProvenance: { name: { source: 'manual' } } },
+      },
+    },
+    {
+      name: 'app manual save with social links',
+      row: {
+        extraction_method: 'manual',
+        extraction_metadata: { socialLinks: ['https://www.instagram.com/example/'] },
+      },
+    },
+    {
+      name: 'onboarding wizard without a URL',
+      row: {
+        extraction_method: 'manual',
+        extraction_metadata: {
+          method: 'onboarding_wizard',
+          source: 'manual',
+          overallConfidence: 0.6,
+        },
+      },
+    },
+    {
+      name: 'onboarding skip',
+      row: {
+        extraction_method: 'manual',
+        extraction_metadata: {
+          method: 'onboarding_skip',
+          source: 'onboarding_skip',
+          overallConfidence: 0,
+        },
+      },
+    },
+    {
+      name: 'MCP save with null metadata',
+      row: { extraction_method: 'manual', extraction_metadata: null },
+    },
+    {
+      name: 'legacy manual metadata carrying old extraction markers',
+      row: {
+        extraction_metadata: {
+          source: 'manual',
+          scrapingProvider: 'firecrawl',
+          overallConfidence: 0.6,
+        },
+      },
+    },
+    {
+      name: 'legacy metadata with a confidence score and no extraction markers',
+      row: {
+        extraction_metadata: {
+          overallConfidence: 0.6,
+          scrapingProvider: 'unknown',
+          pagesScraped: 0,
+        },
+      },
+    },
+  ])('$name', ({ row }) => {
+    it('reports entered directly in explain_brand_system', async () => {
+      mockCallEdge.mockResolvedValueOnce(brandProfileResponse({ name: 'HandTyped' }, row));
+      const text = (await server.getHandler('explain_brand_system')!({})).content[0].text;
+      expect(text).toContain('Source: entered directly');
+      expect(text).not.toMatch(/Extraction confidence|Extraction: ran|Scraping:|Re-extract/);
+    });
+
+    it('returns null confidence in get_brand_runtime', async () => {
+      mockCallEdge.mockResolvedValueOnce(brandProfileResponse({ name: 'HandTyped' }, row));
+      const result = await server.getHandler('get_brand_runtime')!({});
+      expect(result.structuredContent.data.confidence).toBeNull();
+      expect(JSON.parse(result.content[0].text).data.confidence).toBeNull();
+      expect(
+        OUTPUT_SCHEMAS.get_brand_runtime.data.safeParse(result.structuredContent.data).success
+      ).toBe(true);
+    });
+  });
+
+  describe('website extraction edited manually in the app', () => {
+    const editedAfterExtractionRow = {
+      extraction_method: 'manual',
+      extraction_metadata: {
+        extractedFromUrl: 'https://example.com',
+        pagesScraped: 5,
+        scrapingProvider: 'firecrawl',
+        overallConfidence: 0.82,
+        fieldProvenance: { tagline: { source: 'manual' } },
+      },
+    };
+
+    it('keeps extraction metrics and notes manual edit in explain_brand_system', async () => {
+      mockCallEdge.mockResolvedValueOnce(
+        brandProfileResponse(
+          { name: 'EditedBrand', tagline: 'Updated tagline' },
+          editedAfterExtractionRow
+        )
+      );
+      const text = (await server.getHandler('explain_brand_system')!({})).content[0].text;
+      expect(text).toContain('Extraction confidence: 82%');
+      expect(text).toContain('Scraping: 5 pages via firecrawl');
+      expect(text).toContain('Source note: manually edited since website extraction');
+      expect(text).not.toContain('entered directly');
+    });
+
+    it('keeps confidence metrics in get_brand_runtime', async () => {
+      mockCallEdge.mockResolvedValueOnce(
+        brandProfileResponse(
+          { name: 'EditedBrand', tagline: 'Updated tagline' },
+          editedAfterExtractionRow
+        )
+      );
+      const result = await server.getHandler('get_brand_runtime')!({});
+      expect(result.structuredContent.data.confidence).toEqual({
+        overall: 0.82,
+        provider: 'firecrawl',
+        pagesScraped: 5,
+      });
+      expect(
+        OUTPUT_SCHEMAS.get_brand_runtime.data.safeParse(result.structuredContent.data).success
+      ).toBe(true);
+    });
+
+    it('keeps low-confidence Re-extract advice and edit note in explain_brand_system', async () => {
+      mockCallEdge.mockResolvedValueOnce(
+        brandProfileResponse(
+          { name: 'LowConfEdited', tagline: 'Updated tagline' },
+          {
+            extraction_method: 'manual',
+            extraction_metadata: {
+              extractedFromUrl: 'https://example.com',
+              pagesScraped: 3,
+              scrapingProvider: 'firecrawl',
+              overallConfidence: 0.4,
+              fieldProvenance: { tagline: { source: 'manual' } },
+            },
+          }
+        )
+      );
+      const text = (await server.getHandler('explain_brand_system')!({})).content[0].text;
+      expect(text).toContain('Extraction confidence: 40%');
+      expect(text).toContain('Scraping: 3 pages via firecrawl');
+      expect(text).toContain('Source note: manually edited since website extraction');
+      expect(text).toContain('Re-extract with visual brand extraction');
+      expect(text).not.toContain('entered directly');
+    });
+
+    it('does not add manual-edit note for an untouched url_extract row', async () => {
+      mockCallEdge.mockResolvedValueOnce(
+        brandProfileResponse(
+          { name: 'UntouchedBrand' },
+          {
+            extraction_method: 'url_extract',
+            extraction_metadata: {
+              extractedFromUrl: 'https://example.com',
+              pagesScraped: 5,
+              scrapingProvider: 'firecrawl',
+              overallConfidence: 0.82,
+            },
+          }
+        )
+      );
+      const text = (await server.getHandler('explain_brand_system')!({})).content[0].text;
+      expect(text).toContain('Extraction confidence: 82%');
+      expect(text).toContain('Scraping: 5 pages via firecrawl');
+      expect(text).not.toContain('manually edited since website extraction');
+    });
   });
 
   // =========================================================================
@@ -48,7 +263,12 @@ describe('brandRuntime tools', () => {
           vocabularyRules: { preferredTerms: ['platform'], bannedTerms: ['tool'] },
           colorPalette: { primary: '#0066FF' },
           targetAudience: { demographics: { ageRange: '25-45' } },
-          _meta: { overallConfidence: 0.85, scrapingProvider: 'firecrawl', pagesScraped: 12 },
+          _meta: {
+            extractedFromUrl: 'https://example.com',
+            overallConfidence: 0.85,
+            scrapingProvider: 'firecrawl',
+            pagesScraped: 5,
+          },
           _styleRefUrl: 'https://example.com/ref.png',
         })
       );
@@ -65,7 +285,11 @@ describe('brandRuntime tools', () => {
       expect(parsed.data.name).toBe('TestBrand');
       expect(parsed.data.messaging.valuePropositions).toContain('Fast');
       expect(parsed.data.voice.bannedTerms).toContain('tool');
-      expect(parsed.data.confidence.overall).toBe(0.85);
+      expect(parsed.data.confidence).toEqual({
+        overall: 0.85,
+        provider: 'firecrawl',
+        pagesScraped: 5,
+      });
     });
 
     it('returns error when EF fails', async () => {
@@ -129,7 +353,12 @@ describe('brandRuntime tools', () => {
           valuePropositions: ['Speed'],
           messagingPillars: ['Innovation'],
           contentPillars: [{ name: 'Tech', weight: 0.5 }],
-          _meta: { overallConfidence: 0.75, pagesScraped: 8, scrapingProvider: 'firecrawl' },
+          _meta: {
+            extractedFromUrl: 'https://example.com',
+            overallConfidence: 0.85,
+            pagesScraped: 5,
+            scrapingProvider: 'firecrawl',
+          },
         })
       );
 
@@ -144,7 +373,62 @@ describe('brandRuntime tools', () => {
       const text = result.content[0].text;
       expect(text).toContain('Brand System Report: TestBrand');
       expect(text).toContain('Identity');
-      expect(text).toContain('Extraction confidence: 75%');
+      expect(text).toContain('Extraction confidence: 85%');
+      expect(text).toContain('Scraping: 5 pages via firecrawl');
+      expect(text).not.toContain('entered directly');
+    });
+
+    // A brand typed in by hand has no extraction to report: no 0% confidence,
+    // no "0 pages via unknown", no advice to re-extract.
+    it('does not report extraction figures for a brand that was never extracted', async () => {
+      mockCallEdge.mockResolvedValueOnce(
+        brandProfileResponse({
+          name: 'HandTyped',
+          tagline: 'Entered in the app',
+          voiceProfile: { tone: ['warm'], style: ['plain'], avoidPatterns: [] },
+        })
+      );
+
+      const handler = server.getHandler('explain_brand_system')!;
+      const text = (await handler({})).content[0].text;
+      expect(text).toContain('Brand System Report: HandTyped');
+      expect(text).toContain('Source: entered directly');
+      expect(text).not.toContain('Extraction confidence');
+      expect(text).not.toContain('via unknown');
+      expect(text).not.toMatch(/premium/i);
+      expect(text).not.toContain('Re-extract');
+    });
+
+    it('suggests a second extraction only when an extraction ran with low confidence', async () => {
+      mockCallEdge.mockResolvedValueOnce(
+        brandProfileResponse({
+          name: 'LowConfidence',
+          _meta: { overallConfidence: 0.4, pagesScraped: 3 },
+        })
+      );
+
+      const handler = server.getHandler('explain_brand_system')!;
+      const text = (await handler({})).content[0].text;
+      expect(text).toContain('Extraction confidence: 40%');
+      expect(text).toContain('Scraping: 3 pages');
+      expect(text).not.toContain('via unknown');
+      expect(text).toContain('Re-extract with visual brand extraction');
+      expect(text).not.toMatch(/premium/i);
+    });
+
+    it('reports 0 pages and no metrics rather than entered directly when extraction metadata exists with zero values', async () => {
+      mockCallEdge.mockResolvedValueOnce(
+        brandProfileResponse({
+          name: 'EmptyExtraction',
+          _meta: { overallConfidence: 0, pagesScraped: 0, scrapingProvider: 'firecrawl' },
+        })
+      );
+
+      const handler = server.getHandler('explain_brand_system')!;
+      const text = (await handler({})).content[0].text;
+      expect(text).not.toContain('entered directly');
+      expect(text).toContain('0 pages');
+      expect(text).toContain('no confidence metrics');
     });
 
     it('returns not-found when no profile exists', async () => {

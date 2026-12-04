@@ -3,9 +3,8 @@ import { evaluateQuality } from './quality.js';
 
 // ---------------------------------------------------------------------------
 // Short-form X carve-out extension (2026-07-09) — Hook Strength + Brand
-// Alignment. TS mirror of the equivalent worker-side cases in
-// the worker's qualityCheck.test.ts suite (the worker's quality.js twin). Ported from the
-// 2026-07-06 Novelty/CTA carve-out (the worker's quality.js twin #1799) after live
+// Alignment. TypeScript mirror of the equivalent hosted-runtime cases. Ported
+// from the 2026-07-06 Novelty/CTA carve-out after live
 // evidence of the SAME structural unfairness on these two axes: twitter-only
 // <=280-char runs hard-blocked on "Hook Strength below threshold (2/5)"
 // (2026-07-06 13:38) and "Brand Alignment below threshold (2/5)"
@@ -46,7 +45,14 @@ describe('evaluateQuality — short-form X carve-out extension: Hook Strength + 
     // Identical caption, platforms=['instagram'] → isShortFormX false (not
     // twitter-only) → raw scores stand: Hook 2, Brand 2. Both trip the <3
     // blocker rule.
-    const result = evaluateQuality({ caption: neutralCaption, platforms: ['instagram'] });
+    // #2605: with no brandKeyword the axis now scores neutral 3, so this
+    // leak-check supplies an unmatched keyword — base 3, no +1 (keyword not
+    // in caption), -1 (no second person) = the same raw 2 the pin expects.
+    const result = evaluateQuality({
+      caption: neutralCaption,
+      platforms: ['instagram'],
+      brandKeyword: 'socialneuron',
+    });
     const hook = result.categories.find(c => c.name === 'Hook Strength');
     const brand = result.categories.find(c => c.name === 'Brand Alignment');
     expect(hook?.score).toBe(2);
@@ -67,7 +73,11 @@ describe('evaluateQuality — short-form X carve-out extension: Hook Strength + 
       ' Nothing else is planned right now; we are simply logging state for the record ' +
       'before the next check-in cycle begins for everyone involved here.';
     expect(overLimitCaption.length).toBeGreaterThan(280);
-    const result = evaluateQuality({ caption: overLimitCaption, platforms: ['twitter'] });
+    const result = evaluateQuality({
+      caption: overLimitCaption,
+      platforms: ['twitter'],
+      brandKeyword: 'socialneuron', // #2605: keyword supplied so raw Brand 2 still derives
+    });
     const hook = result.categories.find(c => c.name === 'Hook Strength');
     const brand = result.categories.find(c => c.name === 'Brand Alignment');
     expect(hook?.score).toBe(2);
@@ -96,5 +106,49 @@ describe('evaluateQuality — short-form X carve-out extension: Hook Strength + 
     expect(brand?.score).toBe(3);
     expect(result.blockers).toContain('Contains blocked term: "queue"');
     expect(result.passed).toBe(false);
+  });
+});
+
+describe('evaluateQuality — Brand Alignment neutral without brand context (#2605)', () => {
+  const cleanCaption = 'Here is a practical breakdown of the exact workflow we shipped this week.';
+
+  it('scores a neutral 3 when neither brandKeyword nor env provides a keyword', () => {
+    const prev = process.env.SOCIALNEURON_BRAND_KEYWORD;
+    delete process.env.SOCIALNEURON_BRAND_KEYWORD;
+    try {
+      const result = evaluateQuality({ caption: cleanCaption, platforms: ['instagram'] });
+      const brand = result.categories.find(c => c.name === 'Brand Alignment');
+      expect(brand?.score).toBe(3);
+      expect(brand?.detail).toContain('No brand keyword provided');
+      expect(result.blockers.some(b => b.startsWith('Brand Alignment'))).toBe(false);
+    } finally {
+      if (prev !== undefined) process.env.SOCIALNEURON_BRAND_KEYWORD = prev;
+    }
+  });
+
+  it('still applies the second-person deduction once a keyword IS provided', () => {
+    const result = evaluateQuality({
+      caption: cleanCaption,
+      platforms: ['instagram'],
+      brandKeyword: 'socialneuron',
+    });
+    const brand = result.categories.find(c => c.name === 'Brand Alignment');
+    expect(brand?.score).toBe(2); // base 3, keyword unmatched, no second person
+  });
+
+  it('still deducts blocked terms even without a keyword (explicit caller input)', () => {
+    const prev = process.env.SOCIALNEURON_BRAND_KEYWORD;
+    delete process.env.SOCIALNEURON_BRAND_KEYWORD;
+    try {
+      const result = evaluateQuality({
+        caption: cleanCaption + ' game changer vibes',
+        platforms: ['instagram'],
+        brandAvoidPatterns: ['game changer'],
+      });
+      const brand = result.categories.find(c => c.name === 'Brand Alignment');
+      expect(brand?.score).toBe(2); // neutral 3 minus 1 blocked-term hit
+    } finally {
+      if (prev !== undefined) process.env.SOCIALNEURON_BRAND_KEYWORD = prev;
+    }
   });
 });

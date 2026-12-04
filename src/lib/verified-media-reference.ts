@@ -21,6 +21,7 @@ interface RegistrationInput {
   url: string;
   expiresAt: string;
   path: VerifiedMediaPath;
+  extraPaths?: readonly VerifiedMediaPath[];
 }
 
 interface StoredReceipt {
@@ -29,6 +30,7 @@ interface StoredReceipt {
   key: string;
   url: string;
   expiresAtMs: number;
+  expectedOccurrences: number;
   path: Array<string | number>;
   leafSnapshot: string;
   credentialRanges: Array<[number, number]>;
@@ -116,19 +118,19 @@ function resolveStringLeaf(root: object, path: readonly (string | number)[]): st
   return typeof current === 'string' ? current : null;
 }
 
-function countOccurrences(text: string, needle: string): number {
+function countOccurrences(text: string, needle: string, maxMatches = 1): number {
   let count = 0;
   let at = 0;
   while ((at = text.indexOf(needle, at)) !== -1) {
     count += 1;
     at += needle.length;
-    if (count > 1) return count;
+    if (count > maxMatches) return count;
   }
   return count;
 }
 
 /** Counts URL copies as JSON serialization would expose them; cycles/accessors fail closed. */
-function countTreeOccurrences(root: object, needle: string): number | null {
+function countTreeOccurrences(root: object, needle: string, maxMatches = 1): number | null {
   const active = new WeakSet<object>();
   let nodes = 0;
   let matches = 0;
@@ -145,8 +147,8 @@ function countTreeOccurrences(root: object, needle: string): number | null {
       return;
     }
     if (typeof value === 'string') {
-      matches += countOccurrences(value, needle);
-      if (matches > 1) invalid = true;
+      matches += countOccurrences(value, needle, maxMatches - matches);
+      if (matches > maxMatches) invalid = true;
       return;
     }
     if (value === null || typeof value !== 'object') return;
@@ -158,8 +160,8 @@ function countTreeOccurrences(root: object, needle: string): number | null {
     try {
       const keys = Object.keys(value);
       for (const key of keys) {
-        matches += countOccurrences(key, needle);
-        if (matches > 1) {
+        matches += countOccurrences(key, needle, maxMatches - matches);
+        if (matches > maxMatches) {
           invalid = true;
           break;
         }
@@ -415,7 +417,7 @@ function findValidatedReceipt(
 
   const leaf = resolveStringLeaf(result, receipt.path);
   if (leaf === null || leaf !== receipt.leafSnapshot || !hasSingleExactUrlToken(leaf, receipt.url)) return null;
-  if (countTreeOccurrences(result, receipt.url) !== 1) return null;
+  if (countTreeOccurrences(result, receipt.url, receipt.expectedOccurrences) !== receipt.expectedOccurrences) return null;
 
   const parsed = parseSignedUrl(receipt.url, receipt.key, receipt.expiresAtMs, nowMs);
   if (!parsed) return null;
@@ -428,8 +430,15 @@ function findValidatedReceipt(
 
 export function registerVerifiedMediaReference(result: object, input: RegistrationInput): boolean {
   if (!isRecord(result) || !isRecord(input) || !isCaller(input.caller)) return false;
-  const path = clonePath(input.path);
-  if (!path || typeof input.key !== 'string' || !isCanonicalOwnedKey(input.key, input.caller)) return false;
+  if (input.extraPaths !== undefined && !Array.isArray(input.extraPaths)) return false;
+  const rawPaths = [input.path, ...(input.extraPaths ?? [])];
+  const paths: Array<Array<string | number>> = [];
+  for (const rawPath of rawPaths) {
+    const cloned = clonePath(rawPath);
+    if (!cloned || paths.some(existing => samePath(existing, cloned))) return false;
+    paths.push(cloned);
+  }
+  if (typeof input.key !== 'string' || !isCanonicalOwnedKey(input.key, input.caller)) return false;
   if (typeof input.url !== 'string' || typeof input.expiresAt !== 'string') return false;
 
   const nowMs = Date.now();
@@ -438,23 +447,36 @@ export function registerVerifiedMediaReference(result: object, input: Registrati
   const parsed = parseSignedUrl(input.url, input.key, expiresAtMs, nowMs);
   if (!parsed) return false;
 
-  const leaf = resolveStringLeaf(result, path);
-  if (leaf === null || !hasSingleExactUrlToken(leaf, input.url)) return false;
-  if (countTreeOccurrences(result, input.url) !== 1) return false;
+  const leafSnapshots: string[] = [];
+  for (const path of paths) {
+    const leaf = resolveStringLeaf(result, path);
+    if (leaf === null || !hasSingleExactUrlToken(leaf, input.url)) return false;
+    leafSnapshots.push(leaf);
+  }
+  const expectedOccurrences = paths.length;
+  if (countTreeOccurrences(result, input.url, expectedOccurrences) !== expectedOccurrences) return false;
 
-  const stored: StoredReceipt = {
+  const previous = RECEIPTS.get(result) ?? [];
+  if (
+    previous.some(
+      receipt => receipt.url === input.url || paths.some(path => samePath(receipt.path, path))
+    )
+  ) {
+    return false;
+  }
+  const credentialRanges = parsed.credentialRanges.map(range => [range[0], range[1]] as [number, number]);
+  const added: StoredReceipt[] = paths.map((path, index) => ({
     userId: input.caller.userId,
     projectId: input.caller.projectId,
     key: input.key,
     url: input.url,
     expiresAtMs,
+    expectedOccurrences,
     path,
-    leafSnapshot: leaf,
-    credentialRanges: parsed.credentialRanges.map(range => [range[0], range[1]] as [number, number]),
-  };
-  const previous = RECEIPTS.get(result) ?? [];
-  if (previous.some(receipt => receipt.url === stored.url || samePath(receipt.path, stored.path))) return false;
-  RECEIPTS.set(result, [...previous, stored]);
+    leafSnapshot: leafSnapshots[index]!,
+    credentialRanges: credentialRanges.map(range => [range[0], range[1]] as [number, number]),
+  }));
+  RECEIPTS.set(result, [...previous, ...added]);
   return true;
 }
 

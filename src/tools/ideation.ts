@@ -4,6 +4,7 @@ import { callEdgeFunction } from '../lib/edge-function.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
 import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
 import { MCP_VERSION } from '../lib/version.js';
+import type { ToolProfile } from '../lib/tool-profile.js';
 import type {
   GenerateContentResponse,
   FetchTrendsResponse,
@@ -20,13 +21,13 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
   };
 }
 
-export function registerIdeationTools(server: McpServer): void {
+export function registerIdeationTools(server: McpServer, profile: ToolProfile = 'full'): void {
   // ---------------------------------------------------------------------------
   // generate_content
   // ---------------------------------------------------------------------------
   server.tool(
     'generate_content',
-    'Create a script, caption, hook, or blog post tailored to a specific platform. Pass project_id to auto-load brand profile and performance context, or call get_ideation_context first for full context. project_id may be omitted only when exactly one project is accessible; multi-project and zero-project accounts fail closed before generation. Output is draft text ready for quality_check then schedule_post.',
+    'Create a script, caption, hook, or blog post tailored to a specific platform. Pass project_id to auto-load brand profile and performance context, or use the fuller context from get_ideation_context. project_id may be omitted only when exactly one project is accessible; multi-project and zero-project accounts fail closed before generation. Output is draft text ready for quality_check then schedule_post.',
     {
       prompt: z
         .string()
@@ -198,14 +199,22 @@ export function registerIdeationTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'fetch_trends',
-    'Get current trending topics for content inspiration. Source "youtube" returns trending videos with view counts, "google_trends" returns rising search terms, "rss"/"url" extracts topics from any feed or page. Results cached 1 hour — set force_refresh=true for real-time. Feed results into generate_content or plan_content_week.',
+    profile === 'openai-review'
+      ? 'Get current trending topics for content inspiration. Source "youtube" returns trending videos with view counts, "google_trends" returns rising search terms. Results cached 1 hour — set force_refresh=true for real-time. Use results in generate_content or plan_content_week.'
+      : 'Get current trending topics for content inspiration. Source "youtube" returns trending videos with view counts, "google_trends" returns rising search terms, "rss"/"url" extracts topics from any feed or page. Results cached 1 hour — set force_refresh=true for real-time. Feed results into generate_content or plan_content_week.',
     {
       source: z
-        .enum(['youtube', 'google_trends', 'rss', 'url'])
+        .enum(
+          profile === 'openai-review'
+            ? ['youtube', 'google_trends']
+            : ['youtube', 'google_trends', 'rss', 'url']
+        )
         .describe(
-          'Data source. "youtube" fetches trending videos, "google_trends" fetches ' +
-            'daily search trends, "rss" fetches from a custom RSS feed URL, "url" ' +
-            'extracts trend data from a web page.'
+          profile === 'openai-review'
+            ? 'Data source. "youtube" fetches trending videos, "google_trends" fetches daily search trends.'
+            : 'Data source. "youtube" fetches trending videos, "google_trends" fetches ' +
+                'daily search trends, "rss" fetches from a custom RSS feed URL, "url" ' +
+                'extracts trend data from a web page.'
         ),
       category: z
         .string()
@@ -218,16 +227,26 @@ export function registerIdeationTools(server: McpServer): void {
         .string()
         .optional()
         .describe('Niche keyword filter. Only return trends matching these keywords.'),
-      url: z
-        .string()
-        .optional()
-        .describe('Required when source is "rss" or "url". The feed or page URL to fetch.'),
+      ...(profile === 'openai-review'
+        ? {}
+        : {
+            url: z
+              .string()
+              .optional()
+              .describe('Required when source is "rss" or "url". The feed or page URL to fetch.'),
+          }),
       force_refresh: z
         .boolean()
         .optional()
         .describe('Skip the server-side cache and fetch fresh data.'),
     },
     async ({ source, category, niche, url, force_refresh }) => {
+      if (profile === 'openai-review' && (source === 'rss' || source === 'url')) {
+        return {
+          content: [{ type: 'text' as const, text: 'Not available on this surface' }],
+          isError: true,
+        };
+      }
       // Validate that url is provided for rss/url sources
       if ((source === 'rss' || source === 'url') && !url) {
         return {
@@ -250,7 +269,7 @@ export function registerIdeationTools(server: McpServer): void {
           trend_source: source,
           category: category ?? 'general',
           niche,
-          url,
+          url: profile === 'openai-review' ? undefined : url,
           forceRefresh: force_refresh ?? false,
         },
         { timeoutMs: 30_000 }
@@ -310,7 +329,7 @@ export function registerIdeationTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'adapt_content',
-    'Rewrite existing content for a different platform — adjusts character limits, hashtag style, tone, and CTA format automatically. Use after generate_content when you need the same message across multiple platforms. Pass project_id to apply platform-specific voice overrides from your brand profile.',
+    'Rewrite existing content for a different platform — adjusts character limits, hashtag style, tone, and CTA format automatically. Useful when the same message is needed on several platforms. Pass project_id to apply platform-specific voice overrides from your brand profile.',
     {
       content: z
         .string()
@@ -461,10 +480,33 @@ export function registerIdeationTools(server: McpServer): void {
         (platformVoiceGuide ? `Additional voice guidance:\n${platformVoiceGuide}\n` : '') +
         `Return ONLY the adapted content, no explanations.`;
 
+      // Prompt-intent guard: `systemPrompt` is model-side instruction text (the adaptation
+      // persona + platform guidelines), not what the user asked for — never
+      // send it as the persisted content_history.prompt/title. `user_intent` /
+      // `title` are the USER-FACING record; the hosted service persists these
+      // instead of `prompt` when present. target_platform is a required enum param (always populated),
+      // but `content` can be blank — fall back to a platform-only phrase so a
+      // blank/whitespace-only source can never fall through to persisting the
+      // composed prompt.
+      //
+      // `user_intent` joined mcp-gateway's SAFE_CONTENT_FIELDS in #2858, so the
+      // shell-metachar strip that used to live here is gone: the source snippet
+      // keeps its punctuation instead of having it replaced by spaces in the
+      // persisted record. Whitespace is still collapsed so a multi-line source
+      // renders as one readable line.
+      const sanitizedContent = content.replace(/\s+/g, ' ').trim();
+      const contentSnippet = sanitizedContent.slice(0, 100);
+      const adaptUserIntent = contentSnippet
+        ? `Adapt content for ${target_platform}: "${contentSnippet}${sanitizedContent.length > contentSnippet.length ? '…' : ''}"`
+        : `Adapt content for ${target_platform}`;
+      const adaptTitle = `Adapted for ${target_platform}`;
+
       const { data, error } = await callEdgeFunction<GenerateContentResponse>(
         'social-neuron-ai',
         {
           prompt: `${systemPrompt}\n\n---\n\nContent to adapt:\n${content}`,
+          user_intent: adaptUserIntent,
+          title: adaptTitle,
           model: 'gemini-2.5-flash',
           contentType: 'caption',
           projectId: resolvedProjectId,

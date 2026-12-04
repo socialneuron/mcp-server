@@ -1,6 +1,5 @@
 /**
- * Tests for the pure security functions extracted from the mcp-gateway
- * Edge Function (the mcp-gateway backend function).
+ * Tests for the pure security functions shared with the hosted gateway.
  *
  * The gateway runs on Deno, but these are pure functions that can be
  * tested in Node.js by copying them here. Any changes to the gateway

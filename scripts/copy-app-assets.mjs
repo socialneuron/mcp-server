@@ -4,6 +4,7 @@ import path from 'node:path';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const apps = ['content-calendar', 'analytics-pulse'];
+const standaloneApps = ['upload-session', 'media-preview'];
 const requiredPackages = ['@modelcontextprotocol/client', '@modelcontextprotocol/core'];
 const separator = '\n-----\n';
 const closingHead = Buffer.from('</head>');
@@ -85,4 +86,14 @@ for (const output of prepared) {
   await writeFile(path.join(output.directory, 'mcp-app.html'), output.html);
   await writeFile(path.join(output.directory, 'THIRD-PARTY-LICENSES.txt'), output.licenses);
 }
-console.log('Copied ' + apps.length + ' MCP App bundles with third-party license texts into the publishable dist artifact.');
+for (const app of standaloneApps) {
+  const html = await readFile(path.join(root, 'apps', app, 'dist', 'mcp-app.html'));
+  const destination = path.join(root, 'dist', 'apps', app, 'mcp-app.html');
+  await mkdir(path.dirname(destination), { recursive: true });
+  await writeFile(destination, html);
+}
+console.log(
+  'Copied ' +
+    (apps.length + standaloneApps.length) +
+    ' MCP App bundles into the publishable dist artifact.'
+);

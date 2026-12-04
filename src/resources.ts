@@ -95,7 +95,7 @@ export function registerResources(server: McpServer): void {
     'socialneuron://account/overview',
     {
       description:
-        'Current account status including plan tier, credit balance, monthly usage, connected platforms, and feature access. A quick snapshot of your Social Neuron account.',
+        'Current account status including credit balance, monthly usage, connected platforms, and feature access. A quick snapshot of your Social Neuron account.',
       mimeType: 'application/json',
     },
     async () => {
@@ -110,7 +110,6 @@ export function registerResources(server: McpServer): void {
 
         const overview = {
           _meta: { version: MCP_VERSION, timestamp: new Date().toISOString() },
-          plan: data?.plan || 'unknown',
           credits: {
             balance: data?.balance ?? 0,
             monthlyUsed: data?.monthlyUsed ?? 0,
@@ -121,7 +120,6 @@ export function registerResources(server: McpServer): void {
           },
           status: error ? 'error' : 'ok',
           docs: 'https://socialneuron.com/for-developers',
-          pricing: 'https://socialneuron.com/pricing',
         };
 
         return {
@@ -156,15 +154,15 @@ export function registerResources(server: McpServer): void {
     'socialneuron://docs/capabilities',
     {
       description:
-        'Complete reference of all Social Neuron capabilities: supported platforms, content formats, AI models, credit costs, and feature availability by plan tier.',
+        'Complete reference of all Social Neuron capabilities: supported platforms, content formats, AI models and credit costs.',
       mimeType: 'application/json',
     },
     async () => {
       const capabilities = {
         _meta: { version: MCP_VERSION, generated: new Date().toISOString() },
         platforms: {
-          available: ['YouTube', 'Instagram', 'TikTok'],
-          coming_soon: ['LinkedIn', 'X/Twitter', 'Facebook', 'Pinterest'],
+          available: ['Instagram', 'TikTok', 'YouTube', 'X'],
+          coming_soon: ['LinkedIn', 'Facebook', 'Pinterest'],
         },
         content_formats: {
           text: ['Social post', 'Thread', 'Caption', 'Newsletter', 'Blog draft', 'Script'],
@@ -188,7 +186,7 @@ export function registerResources(server: McpServer): void {
             'Recraft V3',
             'Mystic V2',
           ],
-          video: ['Veo 3', 'Sora 2', 'Runway Gen-4', 'Kling 2.0', 'Minimax', 'Wan 2.1'],
+          video: ['Veo 3', 'Kling 2.0', 'Minimax', 'Wan 2.1'],
         },
         credit_costs: {
           text_generation: '1-3 credits',
@@ -196,72 +194,6 @@ export function registerResources(server: McpServer): void {
           video_generation: `${VIDEO_CREDIT_RANGE} credits (dynamic models can run higher based on duration/audio/resolution)`,
           analytics_query: '0 credits',
           distribution: '1 credit per platform',
-        },
-        tiers: {
-          free: {
-            price: '$0/mo',
-            credits: 50,
-            mcp_access: 'None',
-            features: ['5 free tools', 'Basic content generation'],
-          },
-          trial: {
-            price: '$0 (14 days)',
-            credits: 300,
-            mcp_access: 'Full engine (read + write + distribute + analytics), 15 rpm',
-            features: [
-              'Full MCP agent engine for 14 days',
-              'One-time 300 credits',
-              'Generate, gate, and publish via MCP',
-            ],
-          },
-          starter: {
-            price: '$19/mo',
-            credits: 500,
-            mcp_access: 'None',
-            features: [
-              'All free features',
-              'Storyboard HD export',
-              'Niche Intelligence',
-              '3 platforms',
-            ],
-          },
-          pro: {
-            price: '$49/mo',
-            credits: 1500,
-            mcp_access: 'Read + Analytics + Write + Distribute',
-            features: [
-              'All Starter features',
-              'Closed-loop optimization',
-              'Full agent engine via MCP (generate, gate, publish)',
-              'All 10 platforms',
-              'MCP read + analytics + write + distribute',
-            ],
-          },
-          team: {
-            price: '$99/mo',
-            credits: 3500,
-            mcp_access: 'Full',
-            features: [
-              'All Pro features',
-              'Unlimited autopilot',
-              'Multi-stage approvals',
-              'Up to 3 team members',
-              'Full MCP + 5 keys',
-            ],
-          },
-          agency: {
-            price: '$249/mo',
-            credits: 10000,
-            mcp_access: 'Full + REST API',
-            features: [
-              'All Team features',
-              'Multi-brand autopilot',
-              '25 brands · 10 team members',
-              'REST API + 20 keys',
-              'White-label hint',
-              'Dedicated Slack · 4h SLA',
-            ],
-          },
         },
       };
 
@@ -295,17 +227,28 @@ export function registerResources(server: McpServer): void {
 
 ## Quick Start
 
-1. Check your account: Read the \`socialneuron://account/overview\` resource
+1. Check readiness: Call \`get_account_status\` — scopes, connected platforms, credits, and what to fix first
 2. Set up your brand: Use the \`setup_brand_voice\` prompt
 3. Generate content: Call \`generate_content\` with a topic
 4. Review & publish: Call \`schedule_post\` to distribute
+
+## Interactive Apps (hosted connector)
+
+On hosts that render MCP Apps (claude.ai, Claude Desktop, ChatGPT, VS Code), two
+tools open interactive panels instead of plain text:
+- \`open_content_calendar\` → see the posting schedule, find open slots, and reschedule posts in place
+- \`open_analytics_pulse\` → recent performance overview with platform/time filters
+Prefer these whenever the user wants to SEE or manage their schedule or results.
+(Both tools live on the hosted connector — https://mcp.socialneuron.com/mcp; the
+local stdio server does not register them. Hosts without MCP Apps support render
+their text summary instead.)
 
 ## Common Workflows
 
 ### Create & Publish a Post
 1. \`generate_content\` → get topic suggestions
 2. \`generate_content\` → create the post
-3. \`quality_check\` → check quality (aim for 70+)
+3. \`quality_check\` → check quality (scored out of 35; passing is 26+)
 4. \`schedule_post\` → distribute to platforms
 
 ### Analyze Performance
@@ -316,12 +259,12 @@ export function registerResources(server: McpServer): void {
 ### Repurpose Content
 1. Use the \`repurpose_content\` prompt with your source material
 2. Review each generated variation
-3. Schedule across platforms using \`save_content_plan\`
+3. \`save_content_plan\` → store the plan, then \`schedule_content_plan\` → schedule it across platforms
 
 ### Set Up Autopilot
 1. \`get_brand_profile\` → verify brand settings
-2. \`update_autopilot_config\` → set schedule and preferences
-3. \`update_autopilot_config\` → start automated posting
+2. \`create_autopilot_config\` → set schedule and preferences
+3. \`update_autopilot_config\` → adjust or start/stop automated posting
 
 ## Credit Tips
 - Text generation: 1-3 credits
@@ -331,7 +274,7 @@ export function registerResources(server: McpServer): void {
 
 ## Need Help?
 - Docs: https://socialneuron.com/for-developers
-- Support: socialneuronteam@gmail.com
+- Support: support@socialneuron.com
 `,
         },
       ],

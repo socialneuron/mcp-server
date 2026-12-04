@@ -25,9 +25,8 @@ const SCOPE_HIERARCHY: Record<string, string[]> = {
   'mcp:analytics': [],
   'mcp:comments': [],
   'mcp:autopilot': [],
-  // Deliberately NOT a child of mcp:full: internal ops tools must never be
-  // reachable by a customer key. This scope is issued only to a small
-  // internal allowlist, never derived from a customer-facing grant.
+  // Deliberately NOT a child of mcp:full: internal ops scope is reserved and
+  // never derived from a customer-facing grant.
   'mcp:internal': [],
 };
 
@@ -50,9 +49,14 @@ export const TOOL_SCOPES: Record<string, string> = {
   get_credit_balance: 'mcp:read',
   get_generation_options: 'mcp:read',
   get_budget_status: 'mcp:read',
+  get_account_status: 'mcp:read',
   get_loop_summary: 'mcp:read',
   list_connected_accounts: 'mcp:read',
   wait_for_connection: 'mcp:read',
+  wait_for_upload: 'mcp:read',
+  request_upload_session: 'mcp:write',
+  create_upload_url: 'mcp:write',
+  complete_upload_session: 'mcp:write',
   capture_screenshot: 'mcp:read',
   capture_app_page: 'mcp:read',
   list_compositions: 'mcp:read',
@@ -152,6 +156,7 @@ export const TOOL_SCOPES: Record<string, string> = {
 
   // mcp:read (suggestions are read-only, no credit cost)
   suggest_next_content: 'mcp:read',
+  get_niche_inspiration: 'mcp:read',
   find_winning_content: 'mcp:read',
 
   // mcp:analytics (digest and anomalies are analytics-scoped)
@@ -166,7 +171,18 @@ export const TOOL_SCOPES: Record<string, string> = {
   list_skills: 'mcp:read',
   get_skill: 'mcp:read',
   run_skill: 'mcp:write',
+  preview_skill: 'mcp:read',
 };
+
+/**
+ * Tools callable by ANY authenticated key regardless of granted scopes.
+ * Scope-denial errors tell users to call get_account_status for plan/access
+ * guidance, so the readiness check must stay reachable even for a key whose
+ * owner downgraded to a plan with no MCP scopes — otherwise that advice is a
+ * dead end. Exempt tools keep their nominal TOOL_SCOPES entry (the catalog and
+ * default-deny invariant are unaffected); only the hasScope gate is skipped.
+ */
+export const SCOPE_EXEMPT_TOOLS: ReadonlySet<string> = new Set(['get_account_status']);
 
 /**
  * Check if a user's scopes include the required scope (directly or via hierarchy).

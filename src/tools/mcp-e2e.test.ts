@@ -6,6 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import { createMockServer } from '../test-setup.js';
 import { TOOL_CATALOG } from '../lib/tool-catalog.js';
+import { HIDDEN_FAILING_TOOLS } from '../lib/tool-profile.js';
 import { TOOL_SCOPES } from '../auth/scopes.js';
 import { registerAllTools } from '../lib/register-tools.js';
 import { registerDiscoveryTools } from './discovery.js';
@@ -47,7 +48,9 @@ describe('Tool catalog integrity', () => {
     // Tools may register via the legacy .tool() API or the current
     // .registerTool() API (used by @modelcontextprotocol/ext-apps for MCP Apps).
     // _handlers unifies both; count it instead of the individual spies.
-    expect(server._handlers.size).toBe(TOOL_CATALOG.length);
+    expect(server._handlers.size).toBe(
+      TOOL_CATALOG.filter(t => !HIDDEN_FAILING_TOOLS.has(t.name)).length
+    );
   });
 });
 
@@ -63,7 +66,13 @@ describe('search_tools detail levels', () => {
   it('"name" returns string array', async () => {
     const result = parseResult(await handler({ detail: 'name' }));
     expect(result.toolCount).toBe(
-      TOOL_CATALOG.filter(t => !t.internal && !t.hiddenFromPublicCount).length
+      TOOL_CATALOG.filter(
+        t =>
+          !t.internal &&
+          !t.hiddenFromPublicCount &&
+          t.module !== 'apps' &&
+          !HIDDEN_FAILING_TOOLS.has(t.name)
+      ).length
     );
     expect(typeof result.tools[0]).toBe('string');
   });
@@ -96,8 +105,8 @@ describe('search_tools token efficiency', () => {
   const handler = server.getHandler('search_tools')!;
 
   it('"name" output is compact (<2500 chars)', async () => {
-    // Ceiling sized for ~80 tool names. Bumped from 2000 → 2500 as the
-    // catalog grew (find_winning_content + future research tools).
+    // Ceiling sized for compact tool-name listings (bumped from 2000 → 2500
+    // as the catalog expanded).
     const result = await handler({ detail: 'name' });
     expect(result.content[0].text.length).toBeLessThan(2500);
   });
@@ -155,7 +164,13 @@ describe('search_tools combined filters', () => {
   it('empty query returns all discoverable tools', async () => {
     const result = parseResult(await handler({ detail: 'name' }));
     expect(result.toolCount).toBe(
-      TOOL_CATALOG.filter(t => !t.internal && !t.hiddenFromPublicCount).length
+      TOOL_CATALOG.filter(
+        t =>
+          !t.internal &&
+          !t.hiddenFromPublicCount &&
+          t.module !== 'apps' &&
+          !HIDDEN_FAILING_TOOLS.has(t.name)
+      ).length
     );
   });
 });

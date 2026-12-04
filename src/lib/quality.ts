@@ -9,11 +9,11 @@
  *   - MCP tools (quality_check, quality_check_plan, schedule_content_plan)
  *   - CLI subcommands (quality-check, e2e)
  *
- * Node runtime twin: the worker's quality.js twin (gates the non-carousel branch of
- * the recipe runner's `quality_check` step). Keep the two in sync — a
+ * A private Node runtime twin gates the non-carousel branch of the recipe
+ * runner's `quality_check` step. Keep the two in sync — a
  * divergence means a post that scores X via this tool would score Y when
  * autopilot gates on it, which is the exact opposite of a quality gate's
- * job. Guarded by the worker's generalQualityParityMcp.test.ts. suite
+ * job. Guarded by tests/worker/generalQualityParityMcp.test.ts.
  */
 
 export type QualityCategory = {
@@ -40,11 +40,67 @@ export interface QualityInput {
   brandKeyword?: string;
   brandAvoidPatterns?: string[];
   customBannedTerms?: string[];
+  recentCaptions?: string[];
+}
+
+// Case and punctuation do not make a recycled caption novel.
+function wordTrigrams(text: string): Set<string> {
+  const words =
+    text
+      .slice(0, 5000)
+      .toLowerCase()
+      .match(/[\p{L}\p{N}]+/gu) || [];
+  const trigrams = new Set<string>();
+  for (let i = 0; i + 2 < words.length; i += 1) {
+    trigrams.add(words.slice(i, i + 3).join(' '));
+  }
+  return trigrams;
+}
+
+export function captionSimilarity(left: string, right: string): number {
+  const a = wordTrigrams(left);
+  const b = wordTrigrams(right);
+  let intersection = 0;
+  for (const trigram of a) if (b.has(trigram)) intersection += 1;
+  const union = a.size + b.size - intersection;
+  return union > 0 ? intersection / union : 0;
 }
 
 function countHashtags(text: string): number {
   const matches = text.match(/(^|\s)#[A-Za-z0-9_]+/g);
   return matches ? matches.length : 0;
+}
+
+// Env-list aliases → the platform ids callers actually send. Callers send
+// `youtube` (MCP schema, recipe steps), never `youtube_shorts`, so naming
+// Shorts calibrates a `youtube` caption — the 280-char bound keeps long-form
+// YouTube descriptions on the full rubric.
+const SHORT_FORM_ALIASES: Record<string, string[]> = {
+  x: ['twitter'],
+  youtube_shorts: ['youtube', 'youtube_shorts'],
+  shorts: ['youtube', 'youtube_shorts'],
+};
+
+/**
+ * Platforms whose captions get the short-form calibration in
+ * evaluateQuality. Always X ('twitter'); CAPTION_GATE_SHORTFORM_PLATFORMS
+ * (comma-separated, e.g. 'x,tiktok,youtube_shorts') can only ADD to it, so a
+ * list that omits x never strips X's calibration. Aliases (SHORT_FORM_ALIASES): 'x' → 'twitter', 'youtube_shorts'/'shorts' → 'youtube'.
+ * Read per call. Unset, scoring is identical to the X-only calibration.
+ * Same parsing in every port.
+ */
+function resolveShortFormPlatforms(): Set<string> {
+  const shortForm = new Set<string>(['twitter']);
+  for (const raw of String(process.env.CAPTION_GATE_SHORTFORM_PLATFORMS || '').split(',')) {
+    const id = raw.trim().toLowerCase();
+    if (!id) continue;
+    // Own-key lookup: a token like 'constructor' must not hit Object.prototype.
+    const mapped = Object.prototype.hasOwnProperty.call(SHORT_FORM_ALIASES, id)
+      ? SHORT_FORM_ALIASES[id]
+      : [id];
+    for (const platform of mapped) shortForm.add(platform);
+  }
+  return shortForm;
 }
 
 export function evaluateQuality(input: QualityInput): QualityResult {
@@ -54,16 +110,16 @@ export function evaluateQuality(input: QualityInput): QualityResult {
   const firstLine = caption.split('\n')[0]?.trim() ?? '';
   const hashtags = countHashtags(caption);
   const threshold = Math.min(35, Math.max(0, input.threshold ?? 26));
-  // Short-form X calibration. Several axes are keyword-presence checks shaped
-  // for long IG/LinkedIn captions. A clean short X post structurally cannot
-  // satisfy them without violating the X style guide (no hashtag stuffing, no
-  // forced CTA), so for a twitter-only target within the tweet limit those axes
-  // score neutral unless their signals are actually present. The substance
-  // judge downstream remains the real quality arbiter for short-form.
-  // Blocked-term enforcement is unaffected — matched terms still push explicit
-  // blocker entries below.
-  const isShortFormX =
-    platforms.length > 0 && platforms.every(p => p === 'twitter') && caption.length <= 280;
+  // Existing short-form calibration still applies to hook, brand and CTA.
+  // History-based novelty is never neutralized: repetition is a real signal.
+  // The opt-in platform list and 280-character bound remain unchanged.
+  const shortFormPlatforms = resolveShortFormPlatforms();
+  const isShortForm =
+    platforms.length > 0 &&
+    platforms.every(p => shortFormPlatforms.has(p)) &&
+    caption.length <= 280;
+  // Twitter-only targets keep the 'Short-form X' detail label.
+  const shortFormLabel = platforms.every(p => p === 'twitter') ? 'Short-form X' : 'Short-form';
   const blockedTerms = [
     ...(input.brandAvoidPatterns ?? []).map(t => t.trim()).filter(Boolean),
     ...(input.customBannedTerms ?? []).map(t => t.trim()).filter(Boolean),
@@ -75,13 +131,13 @@ export function evaluateQuality(input: QualityInput): QualityResult {
   if (firstLine.length >= 20 && firstLine.length <= 120) hookScore += 1;
   if (/[!?]/.test(firstLine) || /\b\d+(\.\d+)?\b/.test(firstLine)) hookScore += 1;
   if (/\b(how|why|stop|avoid|build|launch|scale|grow|mistake)\b/i.test(firstLine)) hookScore += 1;
-  if (isShortFormX) hookScore = Math.max(hookScore, 3);
+  if (isShortForm) hookScore = Math.max(hookScore, 3);
   categories.push({
     name: 'Hook Strength',
     score: Math.min(5, hookScore),
     maxScore: 5,
-    detail: isShortFormX
-      ? 'Short-form X: keyword-hook heuristics neutralized; substance judge arbitrates.'
+    detail: isShortForm
+      ? `${shortFormLabel}: keyword-hook heuristics neutralized; substance judge arbitrates.`
       : 'First line should create curiosity/value within 120 chars.',
   });
 
@@ -115,16 +171,23 @@ export function evaluateQuality(input: QualityInput): QualityResult {
   // 4. Brand Alignment
   let brandScore = 3;
   const rawBrandKeyword = input.brandKeyword ?? process.env.SOCIALNEURON_BRAND_KEYWORD?.trim();
-  // Codex idx 35 (2026-05-26, ported from the worker's quality.js twin): brandKeyword
+  // Security fix (2026-05-26): brandKeyword
   // is caller-controlled and was interpolated raw into a regex — `(a+)+$`
   // style input gave catastrophic backtracking on long captions. Escape regex
   // metachars + cap length.
   const brandKeyword = rawBrandKeyword
     ? rawBrandKeyword.slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     : null;
-  if (brandKeyword && new RegExp('\\b' + brandKeyword + '\\b', 'i').test(title + ' ' + caption))
-    brandScore += 1;
-  if (!/\b(you|your|customer|audience)\b/i.test(caption)) brandScore -= 1;
+  // #2605: with NO brand keyword available (param + env both absent) the axis
+  // can never earn its +1, so the second-person deduction alone dropped a
+  // clean caption to 2/5 — a HARD blocker (<3) that punished missing INPUT,
+  // not weak content. Without brand context the axis stays NEUTRAL 3:
+  // voice-vs-brand is unjudgeable, and blocked-term deductions below still
+  // apply (those ARE explicit caller input).
+  if (brandKeyword) {
+    if (new RegExp('\\b' + brandKeyword + '\\b', 'i').test(title + ' ' + caption)) brandScore += 1;
+    if (!/\b(you|your|customer|audience)\b/i.test(caption)) brandScore -= 1;
+  }
   if (blockedTerms.length > 0) {
     const lowerCombined = `${title} ${caption}`.toLowerCase();
     const matched = blockedTerms.filter(term => lowerCombined.includes(term.toLowerCase()));
@@ -132,48 +195,98 @@ export function evaluateQuality(input: QualityInput): QualityResult {
       brandScore -= Math.min(2, matched.length);
     }
   }
-  if (isShortFormX) brandScore = Math.max(brandScore, 3);
+  if (isShortForm) brandScore = Math.max(brandScore, 3);
   categories.push({
     name: 'Brand Alignment',
     score: Math.max(0, Math.min(5, brandScore)),
     maxScore: 5,
-    detail: isShortFormX
-      ? 'Short-form X: second-person-address heuristic neutralized; blocked terms still enforced.'
-      : 'Voice should match brand context and audience focus.',
+    detail: isShortForm
+      ? `${shortFormLabel}: second-person-address heuristic neutralized; blocked terms still enforced.`
+      : brandKeyword
+        ? 'Voice should match brand context and audience focus.'
+        : 'No brand keyword provided — axis scored neutral (pass brand_keyword to judge brand fit).',
   });
 
   // 5. Novelty
-  let noveltyScore = 2;
-  if (/\b(case study|framework|workflow|playbook|breakdown|behind the scenes)\b/i.test(caption))
-    noveltyScore += 2;
+  // Only callers supplying history opt into the history-aware novelty and CTA rubric.
+  const hasCaptionHistory = input.recentCaptions !== undefined;
+  const recentCaptions = (input.recentCaptions || [])
+    .slice(0, 50)
+    .map(text => text.slice(0, 5000))
+    .filter(text => text.trim());
+  const similarity = recentCaptions.reduce(
+    (highest, recent) => Math.max(highest, captionSimilarity(caption, recent)),
+    0
+  );
+  let noveltyScore =
+    recentCaptions.length === 0
+      ? 3
+      : similarity < 0.2
+        ? 5
+        : similarity < 0.35
+          ? 4
+          : similarity < 0.5
+            ? 3
+            : similarity < 0.65
+              ? 2
+              : 1;
+  if (!hasCaptionHistory) {
+    noveltyScore = /\b(case study|framework|workflow|playbook|breakdown|behind the scenes)\b/i.test(
+      caption
+    )
+      ? 4
+      : 2;
+  }
   if (/\b(ai-generated|revolutionary|game changer)\b/i.test(caption)) noveltyScore -= 1;
   if (blockedTerms.length > 0) {
     const lowerCombined = `${title} ${caption}`.toLowerCase();
     const matched = blockedTerms.filter(term => lowerCombined.includes(term.toLowerCase()));
     if (matched.length > 0) noveltyScore -= Math.min(2, matched.length);
   }
-  if (isShortFormX) noveltyScore = Math.max(noveltyScore, 3);
+  if (!hasCaptionHistory && isShortForm) noveltyScore = Math.max(noveltyScore, 3);
   categories.push({
     name: 'Novelty',
     score: Math.max(0, Math.min(5, noveltyScore)),
     maxScore: 5,
-    detail: isShortFormX
-      ? 'Short-form X: keyword-novelty neutralized; substance judge arbitrates.'
-      : 'Avoid generic phrasing; include distinct angle.',
+    detail: !hasCaptionHistory
+      ? isShortForm
+        ? `${shortFormLabel}: keyword-novelty neutralized; substance judge arbitrates.`
+        : 'Avoid generic phrasing; include distinct angle.'
+      : recentCaptions.length === 0
+        ? 'No recent captions provided — novelty scored neutral before phrasing penalties.'
+        : 'Distinctness from recent captions measured by highest word-trigram similarity.',
   });
 
   // 6. CTA Strength
-  let ctaScore = 2;
-  if (/\b(comment|reply|share|save|follow|subscribe|click|try|book|download)\b/i.test(caption))
-    ctaScore += 2;
-  if (/\?$/.test(firstLine)) ctaScore += 1;
-  if (isShortFormX) ctaScore = Math.max(ctaScore, 3);
+  // Scan each line once; never restart a suffix scan at every trigger word.
+  const readerQuestion =
+    hasCaptionHistory &&
+    caption.split('\n').some(line => {
+      const end = line.lastIndexOf('?');
+      return (
+        end >= 0 &&
+        /\b(you|your|which|what|how|why|who|when|where|would|could|should|anyone)\b/i.test(
+          line.slice(0, end)
+        )
+      );
+    });
+  const nextStep =
+    /https?:\/\/\S+|\b(link in (?:my |our |the )?bio|learn more|sign up|get started|start with|join us|visit|head to)\b/i.test(
+      caption
+    );
+  const keywordAsk =
+    /\b(comment|reply|share|save|follow|subscribe|click|try|book|download)\b/i.test(caption);
+  const hasAsk = readerQuestion || nextStep || keywordAsk;
+  let ctaScore = hasAsk ? 4 : caption.length < 80 ? 2 : 3;
+  if (readerQuestion && (nextStep || keywordAsk)) ctaScore = 5;
+  if (!hasCaptionHistory) ctaScore = 2 + (keywordAsk ? 2 : 0) + (/\?$/.test(firstLine) ? 1 : 0);
+  if (isShortForm) ctaScore = Math.max(ctaScore, 3);
   categories.push({
     name: 'CTA Strength',
     score: Math.min(5, ctaScore),
     maxScore: 5,
-    detail: isShortFormX
-      ? 'Short-form X: explicit CTA optional; native posts may close without one.'
+    detail: isShortForm
+      ? `${shortFormLabel}: explicit CTA optional; native posts may close without one.`
       : 'Should include a clear next action.',
   });
 

@@ -150,14 +150,14 @@ describe('brand tools', () => {
 
     // 2026-07-13 fix: the `url` param used to be `z.string().url()`, which
     // forced the CALLING agent to guess a scheme onto a bare handle before
-    // ever reaching us — the agent's guess (e.g. "https://acmefoods")
+    // ever reaching us — the agent's guess (e.g. "https://littleworldloops")
     // then sailed through unvalidated to brand-extract, failing much later
     // with a raw DNS error. Both the bare-handle and the already-scheme'd
     // handle-shaped-hostname case must be rejected with actionable guidance,
     // never silently forwarded.
     it('rejects a bare handle with guidance instead of forwarding it to brand-extract', async () => {
       const handler = server.getHandler('extract_brand')!;
-      const result = await handler({ url: 'acmefoods' });
+      const result = await handler({ url: 'littleworldloops' });
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('looks like a handle, not a full URL');
@@ -167,7 +167,7 @@ describe('brand tools', () => {
 
     it('rejects a handle-shaped hostname even when the caller already guessed a scheme', async () => {
       const handler = server.getHandler('extract_brand')!;
-      const result = await handler({ url: 'https://acmefoods' });
+      const result = await handler({ url: 'https://littleworldloops' });
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('looks like a handle, not a full URL');
@@ -176,7 +176,7 @@ describe('brand tools', () => {
 
     it('rejects an ambiguous @handle with no platform', async () => {
       const handler = server.getHandler('extract_brand')!;
-      const result = await handler({ url: '@acmefoods' });
+      const result = await handler({ url: '@littleworldloops' });
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('looks like a handle, not a full URL');
@@ -206,11 +206,11 @@ describe('brand tools', () => {
       });
 
       const handler = server.getHandler('extract_brand')!;
-      const result = await handler({ url: 'instagram:acmefoods' });
+      const result = await handler({ url: 'instagram:littleworldloops' });
 
       expect(result.isError).toBeFalsy();
       const [, body] = mockCallEdge.mock.calls[0];
-      expect(body).toEqual({ url: 'https://instagram.com/acmefoods' });
+      expect(body).toEqual({ url: 'https://instagram.com/littleworldloops' });
     });
   });
 
@@ -240,8 +240,30 @@ describe('brand tools', () => {
       );
     });
 
-    it('delegates default project resolution to mcp-data when local project context is missing', async () => {
+    // Regression test for the verified-live bare-500 bug (2026-07-22 spec
+    // conformance sweep): when project_id is omitted AND the local project
+    // context is ambiguous (multi-project account, no default resolvable),
+    // the tool used to fall through to a project-less mcp-data call — which
+    // 500s server-side instead of failing with an actionable message. It must
+    // now fail closed with the same helpful validation_error
+    // resolveProjectStrict / list_connected_accounts produce, and must NOT
+    // call mcp-data at all.
+    it('returns a helpful validation_error instead of a bare 500 when project resolution is ambiguous', async () => {
       mockGetProjectId.mockResolvedValueOnce(null);
+
+      const handler = server.getHandler('get_brand_profile')!;
+      const result = await handler({});
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('project_id is required');
+      expect(mockCallEdge).not.toHaveBeenCalled();
+    });
+
+    it('routes through cleanly with an explicit project_id even when local default resolution is ambiguous', async () => {
+      // Explicit project_id short-circuits resolveProjectStrict before it
+      // ever calls getDefaultProjectId — deliberately NOT queuing a
+      // mockResolvedValueOnce(null) here (an unconsumed "once" value would
+      // leak into the next test's default-project resolution).
       mockCallEdge.mockResolvedValueOnce({
         data: {
           success: true,
@@ -257,12 +279,15 @@ describe('brand tools', () => {
       });
 
       const handler = server.getHandler('get_brand_profile')!;
-      const result = await handler({});
+      const result = await handler({ project_id: 'resolved-project' });
 
       expect(result.isError).not.toBe(true);
       expect(result.content[0].text).toContain('Resolved Brand');
       expect(result.content[0].text).toContain('Project: resolved-project');
-      expect(mockCallEdge).toHaveBeenCalledWith('mcp-data', { action: 'brand-profile' });
+      expect(mockCallEdge).toHaveBeenCalledWith('mcp-data', {
+        action: 'brand-profile',
+        projectId: 'resolved-project',
+      });
     });
   });
 

@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import * as jose from 'jose';
 import { getAllScopes } from '../auth/scopes.js';
+import { parseCredentialProjectIds } from './request-context.js';
 
 interface TokenVerifierOptions {
   supabaseUrl: string;
@@ -96,6 +97,238 @@ async function verifyCachedOpaqueToken(
   return authInfo;
 }
 
+export interface UncachedTokenVerificationResult {
+  kind: 'ok' | 'denied' | 'unavailable';
+  reason?: string;
+  userId?: string;
+  authInfo?: AuthInfo;
+}
+
+const STAGE1_DENIED_STATUSES = new Set([400, 401, 402, 403]);
+const JWT_REJECTED_CODES = new Set([
+  'ERR_JWT_EXPIRED',
+  'ERR_JWT_CLAIM_VALIDATION_FAILED',
+  'ERR_JWT_INVALID',
+  'ERR_JWS_INVALID',
+  'ERR_JWS_SIGNATURE_VERIFICATION_FAILED',
+]);
+
+async function postValidationUncached(
+  url: string,
+  anonKey: string,
+  body: Record<string, unknown>,
+  requireResource?: string
+): Promise<UncachedTokenVerificationResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        apikey: anonKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (response.status !== 200) {
+      return {
+        kind: STAGE1_DENIED_STATUSES.has(response.status) ? 'denied' : 'unavailable',
+        reason: `http_${response.status}`,
+      };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch {
+      return { kind: 'unavailable', reason: 'malformed_json' };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { kind: 'unavailable', reason: 'malformed_json' };
+    }
+    const data = parsed as Record<string, unknown>;
+
+    if (data.valid === false) {
+      return {
+        kind: 'denied',
+        reason: typeof data.error === 'string' && data.error ? data.error : 'invalid_credential',
+      };
+    }
+
+    if (
+      data.valid !== true ||
+      typeof data.userId !== 'string' ||
+      data.userId.length === 0 ||
+      !Array.isArray(data.scopes) ||
+      !data.scopes.every(s => typeof s === 'string')
+    ) {
+      return { kind: 'unavailable', reason: 'malformed_success_schema' };
+    }
+
+    const rawProjectId = data.projectId ?? data.project_id;
+    if (
+      rawProjectId !== undefined &&
+      rawProjectId !== null &&
+      (typeof rawProjectId !== 'string' || rawProjectId.length === 0)
+    ) {
+      return { kind: 'unavailable', reason: 'malformed_project_id' };
+    }
+
+    let projectIds: string[] | null = null;
+    try {
+      projectIds = parseCredentialProjectIds(data.projectIds);
+    } catch {
+      return { kind: 'unavailable', reason: 'malformed_project_ids' };
+    }
+
+    let expiresAt: number | undefined;
+    if (data.expiresAt !== undefined && data.expiresAt !== null) {
+      if (typeof data.expiresAt !== 'string' || data.expiresAt.length === 0) {
+        return { kind: 'unavailable', reason: 'malformed_expires_at' };
+      }
+      const parsedMs = Date.parse(data.expiresAt);
+      if (!Number.isFinite(parsedMs)) {
+        return { kind: 'unavailable', reason: 'malformed_expires_at' };
+      }
+      expiresAt = Math.floor(parsedMs / 1000);
+      if (expiresAt < Math.floor(Date.now() / 1000)) {
+        return { kind: 'denied', reason: 'expired' };
+      }
+    }
+
+    if (requireResource !== undefined) {
+      const tokenResource = data.resource ?? data.audience ?? data.aud;
+      if (!audienceIncludesExpected(tokenResource, requireResource)) {
+        return { kind: 'denied', reason: 'audience_mismatch' };
+      }
+    }
+
+    const projectId = (rawProjectId as string | null | undefined) ?? null;
+    const scopes = validScopes(data.scopes);
+    return {
+      kind: 'ok',
+      userId: data.userId,
+      authInfo: {
+        token: '',
+        clientId:
+          typeof data.clientId === 'string' && data.clientId
+            ? data.clientId
+            : requireResource
+              ? 'connector-oauth'
+              : 'api-key',
+        scopes,
+        expiresAt,
+        extra: {
+          authMode: requireResource ? 'oauth' : 'api-key',
+          userId: data.userId,
+          ...(requireResource ? { resource: requireResource } : {}),
+          ...(projectId ? { projectId } : {}),
+          ...(projectIds ? { projectIds } : {}),
+        },
+      },
+    };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { kind: 'unavailable', reason: 'timeout' };
+    }
+    return { kind: 'unavailable', reason: 'network_error' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function verifyAccessTokenUncached(
+  token: string,
+  options: Partial<TokenVerifierOptions> = {}
+): Promise<UncachedTokenVerificationResult> {
+  if (!token) return { kind: 'denied', reason: 'missing_token' };
+
+  let supabaseUrl = options.supabaseUrl;
+  let supabaseAnonKey = options.supabaseAnonKey;
+  if (!supabaseUrl || !supabaseAnonKey) {
+    const sup = await import('./supabase.js');
+    supabaseUrl = supabaseUrl || sup.getSupabaseUrl();
+    supabaseAnonKey = supabaseAnonKey || sup.getSupabasePublicKey(supabaseUrl);
+  }
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { kind: 'unavailable', reason: 'auth_unconfigured' };
+  }
+
+  const allowSupabaseSessionTokens =
+    options.allowSupabaseSessionTokens ?? process.env.MCP_ALLOW_SUPABASE_SESSION_TOKENS === 'true';
+  const expectedResource =
+    normalizeResource(
+      options.resource ?? process.env.MCP_RESOURCE_URL ?? process.env.MCP_SERVER_URL
+    ) ?? DEFAULT_MCP_RESOURCE;
+
+  if (token.startsWith('snk_')) {
+    const res = await postValidationUncached(
+      `${supabaseUrl}/functions/v1/mcp-auth?action=validate-key-public`,
+      supabaseAnonKey,
+      { api_key: token }
+    );
+    if (res.kind === 'ok' && res.authInfo) res.authInfo.token = token;
+    return res;
+  }
+
+  if (token.startsWith('sno_')) {
+    const res = await postValidationUncached(
+      `${supabaseUrl}/functions/v1/mcp-auth?action=validate-connector-token`,
+      supabaseAnonKey,
+      { access_token: token, resource: expectedResource },
+      expectedResource
+    );
+    if (res.kind === 'ok' && res.authInfo) res.authInfo.token = token;
+    return res;
+  }
+
+  if (!allowSupabaseSessionTokens) {
+    return { kind: 'denied', reason: 'unsupported_token' };
+  }
+
+  let payload: jose.JWTPayload;
+  try {
+    const verified = await jose.jwtVerify(token, getJWKS(supabaseUrl), {
+      issuer: `${supabaseUrl}/auth/v1`,
+      audience: 'authenticated',
+      algorithms: ['RS256', 'ES256'],
+      clockTolerance: '30s',
+    });
+    payload = verified.payload;
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code && JWT_REJECTED_CODES.has(code)) {
+      return { kind: 'denied', reason: code.toLowerCase() };
+    }
+    return { kind: 'unavailable', reason: 'jwks_unavailable' };
+  }
+
+  const jwtSub = payload.sub;
+  if (!jwtSub) {
+    return { kind: 'denied', reason: 'jwt_missing_sub' };
+  }
+
+  const res = await postValidationUncached(
+    `${supabaseUrl}/functions/v1/mcp-auth?action=validate-user-token`,
+    supabaseAnonKey,
+    { access_token: token }
+  );
+  if (res.kind !== 'ok' || !res.authInfo) return res;
+  if (res.userId !== jwtSub) {
+    return { kind: 'denied', reason: 'jwt_subject_mismatch' };
+  }
+  res.authInfo.token = token;
+  res.authInfo.clientId = (payload.client_id as string) ?? 'supabase-oauth';
+  res.authInfo.expiresAt = payload.exp;
+  res.authInfo.extra = {
+    ...(res.authInfo.extra ?? {}),
+    authMode: 'jwt',
+  };
+  return res;
+}
+
 export function createTokenVerifier(options: TokenVerifierOptions) {
   const { supabaseUrl, supabaseAnonKey } = options;
   const allowSupabaseSessionTokens =
@@ -106,6 +339,9 @@ export function createTokenVerifier(options: TokenVerifierOptions) {
     ) ?? DEFAULT_MCP_RESOURCE;
 
   return {
+    async verifyAccessTokenUncached(token: string): Promise<UncachedTokenVerificationResult> {
+      return verifyAccessTokenUncached(token, options);
+    },
     async verifyAccessToken(token: string): Promise<AuthInfo> {
       // Path 1: API key (snk_live_... or snk_test_...) // gitleaks:allow
       if (token.startsWith('snk_')) {
@@ -219,7 +455,7 @@ async function verifySupabaseJwt(
     clientId: (payload.client_id as string) ?? 'supabase-oauth',
     scopes: validScopes(entitlements.scopes),
     expiresAt: payload.exp,
-    extra: { userId, tier: entitlements.tier },
+    extra: { userId, tier: entitlements.tier, authMode: 'jwt' },
   };
 }
 
@@ -264,6 +500,7 @@ async function verifyApiKey(
       // for parity with the rest of the codebase's projectId/project_id split.
       projectId?: string | null;
       project_id?: string | null;
+      projectIds?: unknown;
     };
 
     if (!data.valid || !data.userId) {
@@ -280,11 +517,12 @@ async function verifyApiKey(
     }
 
     // Only add `projectId` to `extra` when the key actually carries a scope —
-    // keeps `extra` identical to the pre-fix shape for unscoped keys (assert
-    // by exact-match tests in token-verifier.test.ts).
+    // unscoped keys do not claim a project.
     const projectId = data.projectId ?? data.project_id ?? null;
-    const extra: Record<string, unknown> = { userId: data.userId };
+    const extra: Record<string, unknown> = { userId: data.userId, authMode: 'api-key' };
     if (projectId) extra.projectId = projectId;
+    const projectIds = parseCredentialProjectIds(data.projectIds);
+    if (projectIds) extra.projectIds = projectIds;
 
     return {
       token: apiKey,
@@ -333,6 +571,9 @@ async function verifyConnectorToken(
       valid: boolean;
       userId?: string;
       clientId?: string;
+      projectId?: string | null;
+      project_id?: string | null;
+      projectIds?: unknown;
       scopes?: string[];
       email?: string;
       expiresAt?: string;
@@ -359,12 +600,24 @@ async function verifyConnectorToken(
       throw new Error('Connector token audience/resource mismatch');
     }
 
+    const projectIds = parseCredentialProjectIds(data.projectIds);
+
     return {
       token: accessToken,
       clientId: data.clientId ?? 'connector-oauth',
       scopes: validScopes(data.scopes),
       expiresAt,
-      extra: { userId: data.userId, resource: expectedResource },
+      extra: {
+        authMode: 'oauth',
+        userId: data.userId,
+        resource: expectedResource,
+        // Preserve the server-validated OAuth consent selection, just as
+        // project-scoped API keys do. HTTP request context reads extra.projectId.
+        ...((data.projectId ?? data.project_id)
+          ? { projectId: data.projectId ?? data.project_id }
+          : {}),
+        ...(projectIds ? { projectIds } : {}),
+      },
     };
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {

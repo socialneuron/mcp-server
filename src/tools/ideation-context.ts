@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { getDefaultProjectId } from '../lib/supabase.js';
+import { resolveProjectStrict } from '../lib/supabase.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { sanitizeDbError } from '../lib/sanitize-error.js';
 import { MCP_VERSION } from '../lib/version.js';
@@ -120,19 +120,21 @@ export function registerIdeationContextTools(server: McpServer): void {
       const lookbackDays = days ?? 30;
       const format = response_format ?? 'text';
 
-      const selectedProjectId = project_id || (await getDefaultProjectId());
-
-      if (!selectedProjectId) {
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: 'No project_id provided and no default project is configured.',
+              text:
+                projectResolution.error ??
+                'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
             },
           ],
           isError: true,
         };
       }
+      const selectedProjectId = projectResolution.projectId;
 
       // Route through mcp-data EF (works with API key via gateway)
       const { data: result, error: efError } = await callEdgeFunction<{

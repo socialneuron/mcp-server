@@ -1,3 +1,4 @@
+import { withToolIdempotency } from '../lib/idempotency.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { resolve } from 'node:path';
@@ -7,8 +8,18 @@ import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { sanitizeError } from '../lib/sanitize-error.js';
 
-/** Static composition registry extracted from remotion/Root.tsx */
-const COMPOSITIONS = [
+/** User-facing Remotion composition metadata exposed by cloud rendering tools. */
+export interface RemotionCompositionSpec {
+  readonly id: string;
+  readonly width: number;
+  readonly height: number;
+  readonly durationInFrames: number;
+  readonly fps: number;
+  readonly description: string;
+}
+
+/** Compositions allowed for public discovery (`list_compositions`) and cloud rendering (`render_template_video`). */
+export const CLOUD_COMPOSITIONS: readonly RemotionCompositionSpec[] = [
   {
     id: 'CaptionedClip',
     width: 1080,
@@ -57,6 +68,27 @@ const COMPOSITIONS = [
     fps: 30,
     description: 'Storyboard video - horizontal (dynamic duration based on frames)',
   },
+  {
+    id: 'DataVizDashboard',
+    width: 1080,
+    height: 1920,
+    durationInFrames: 450,
+    fps: 30,
+    description: 'Animated data dashboard - KPIs, bar chart, donut chart, line chart (15s, 9:16)',
+  },
+  {
+    id: 'ReviewsTestimonial',
+    width: 1080,
+    height: 1920,
+    durationInFrames: 600,
+    fps: 30,
+    description:
+      'Customer review testimonial with star animations and review carousel (dynamic duration, 9:16)',
+  },
+] as const;
+
+/** Additional local-only compositions supported by the stdio `render_demo_video` tool. */
+const LOCAL_ONLY_COMPOSITIONS: readonly RemotionCompositionSpec[] = [
   {
     id: 'YouTubeLongForm',
     width: 1920,
@@ -113,23 +145,11 @@ const COMPOSITIONS = [
     fps: 30,
     description: 'Product ad - 15s ultra-short',
   },
-  {
-    id: 'DataVizDashboard',
-    width: 1080,
-    height: 1920,
-    durationInFrames: 450,
-    fps: 30,
-    description: 'Animated data dashboard - KPIs, bar chart, donut chart, line chart (15s, 9:16)',
-  },
-  {
-    id: 'ReviewsTestimonial',
-    width: 1080,
-    height: 1920,
-    durationInFrames: 600,
-    fps: 30,
-    description:
-      'Customer review testimonial with star animations and review carousel (dynamic duration, 9:16)',
-  },
+] as const;
+
+const LOCAL_DEMO_COMPOSITIONS: readonly RemotionCompositionSpec[] = [
+  ...CLOUD_COMPOSITIONS,
+  ...LOCAL_ONLY_COMPOSITIONS,
 ];
 
 export function registerRemotionTools(server: McpServer): void {
@@ -140,12 +160,12 @@ export function registerRemotionTools(server: McpServer): void {
     'list_compositions',
     'List all available Remotion video compositions defined in Social Neuron. ' +
       'Returns composition IDs, dimensions, duration, and descriptions. Use ' +
-      'this to discover what videos can be rendered with render_demo_video.',
+      'this to discover which compositions exist.',
     {},
     async () => {
-      const lines: string[] = [`${COMPOSITIONS.length} Remotion compositions available:`, ''];
+      const lines: string[] = [`${CLOUD_COMPOSITIONS.length} Remotion compositions available:`, ''];
 
-      for (const comp of COMPOSITIONS) {
+      for (const comp of CLOUD_COMPOSITIONS) {
         const durationSec = (comp.durationInFrames / comp.fps).toFixed(1);
         lines.push(
           `  ${comp.id}`,
@@ -205,13 +225,13 @@ export function registerRemotionTools(server: McpServer): void {
       }
 
       // Validate composition ID
-      const comp = COMPOSITIONS.find(c => c.id === composition_id);
+      const comp = LOCAL_DEMO_COMPOSITIONS.find(c => c.id === composition_id);
       if (!comp) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: `Unknown composition "${composition_id}". Available: ${COMPOSITIONS.map(c => c.id).join(', ')}`,
+              text: `Unknown composition "${composition_id}". Available: ${LOCAL_DEMO_COMPOSITIONS.map(c => c.id).join(', ')}`,
             },
           ],
           isError: true,
@@ -321,6 +341,13 @@ export function registerRemotionTools(server: McpServer): void {
       'scoped to the correct project. Omission auto-resolves only when exactly one ' +
       'project is accessible; zero-project and multi-project accounts fail closed before spend.',
     {
+      request_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe(
+          'Optional retry key. Reuse only for the identical request; retries are not currently deduplicated.'
+        ),
       composition_id: z
         .string()
         .describe(
@@ -342,7 +369,7 @@ export function registerRemotionTools(server: McpServer): void {
         .string()
         .optional()
         .describe(
-          'Project ID to associate the render with (brand context + R2 storage path). ' +
+          'Project ID to associate the render with its brand and durable media. ' +
             'Required when more than one project is accessible. ' +
             'Ownership is verified server-side — an inaccessible project_id is rejected ' +
             'with a 403, never silently reassigned to a different project.'
@@ -352,143 +379,145 @@ export function registerRemotionTools(server: McpServer): void {
         .optional()
         .describe('Response format. Use json for a stable job_id handoff.'),
     },
-    async ({ composition_id, input_props, aspect_ratio, project_id, response_format }) => {
-      const projectResolution = await resolveProjectStrict(project_id);
-      if (!projectResolution.projectId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text:
-                projectResolution.error ??
-                'A project_id is required for template rendering. Configure an explicit project or use an API key scoped to exactly one project.',
-            },
-          ],
-          isError: true,
-        };
-      }
-      const resolvedProjectId = projectResolution.projectId;
-
-      const userId = await getDefaultUserId();
-      const rateLimit = checkRateLimit('generation', `render_template:${userId}`);
-      if (!rateLimit.allowed) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      // Validate composition ID
-      const comp = COMPOSITIONS.find(c => c.id === composition_id);
-      if (!comp) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Unknown composition "${composition_id}". Available: ${COMPOSITIONS.map(c => c.id).join(', ')}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      // Parse input props
-      let inputProps: Record<string, unknown>;
-      try {
-        inputProps = JSON.parse(input_props);
-      } catch {
-        return {
-          content: [{ type: 'text' as const, text: `Invalid JSON in input_props.` }],
-          isError: true,
-        };
-      }
-
-      try {
-        const { data, error } = await callEdgeFunction<{
-          success: boolean;
-          jobId: string;
-          contentHistoryId: string;
-          creditsCharged: number;
-          estimatedDurationSeconds: number;
-          error?: string;
-        }>('create-remotion-job', {
-          compositionId: composition_id,
-          inputProps,
-          outputs: [
-            {
-              aspectRatio: aspect_ratio || '9:16',
-              resolution: '1080p',
-              codec: 'h264',
-            },
-          ],
-          // The EF verifies ownership via the RLS-scoped user client before
-          // queueing (create-remotion-job/index.ts) — an inaccessible
-          // project_id is rejected with a 403, never silently reassigned.
-          projectId: resolvedProjectId,
-        });
-
-        if (error || !data?.success) {
-          throw new Error(error || data?.error || 'Failed to create render job');
-        }
-
-        if (response_format === 'json') {
+    async args =>
+      withToolIdempotency('render_template_video', args, async () => {
+        const { composition_id, input_props, aspect_ratio, project_id, response_format } = args;
+        const projectResolution = await resolveProjectStrict(project_id);
+        if (!projectResolution.projectId) {
           return {
             content: [
               {
                 type: 'text' as const,
-                text: JSON.stringify({
-                  data: {
-                    job_id: data.jobId,
-                    jobId: data.jobId,
-                    composition_id,
-                    content_history_id: data.contentHistoryId,
-                    credits_charged: data.creditsCharged,
-                    estimated_duration_seconds: data.estimatedDurationSeconds,
-                    project_id: resolvedProjectId,
-                  },
-                }),
+                text:
+                  projectResolution.error ??
+                  'A project_id is required for template rendering. Configure an explicit project or use an API key scoped to exactly one project.',
               },
             ],
+            isError: true,
+          };
+        }
+        const resolvedProjectId = projectResolution.projectId;
+
+        const userId = await getDefaultUserId();
+        const rateLimit = checkRateLimit('generation', `render_template:${userId}`);
+        if (!rateLimit.allowed) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
+              },
+            ],
+            isError: true,
           };
         }
 
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: [
-                `Render job created successfully.`,
-                `  Composition: ${composition_id}`,
-                `  Job ID: ${data.jobId}`,
-                `  Credits charged: ${data.creditsCharged}`,
-                `  Estimated duration: ${data.estimatedDurationSeconds}s`,
-                `  Content ID: ${data.contentHistoryId}`,
-                `  Project: ${resolvedProjectId}`,
-                ``,
-                `The video is rendering in the cloud. Use check_status with ` +
-                  `job_id="${data.jobId}" to poll for completion. When done, ` +
-                  `the result_url will contain the R2 video URL.`,
-              ].join('\n'),
-            },
-          ],
-        };
-      } catch (err) {
-        const message = sanitizeError(err);
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Failed to create render job: ${message}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-    }
+        // Validate composition ID
+        const comp = CLOUD_COMPOSITIONS.find(c => c.id === composition_id);
+        if (!comp) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Unknown composition "${composition_id}". Available: ${CLOUD_COMPOSITIONS.map(c => c.id).join(', ')}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        // Parse input props
+        let inputProps: Record<string, unknown>;
+        try {
+          inputProps = JSON.parse(input_props);
+        } catch {
+          return {
+            content: [{ type: 'text' as const, text: `Invalid JSON in input_props.` }],
+            isError: true,
+          };
+        }
+
+        try {
+          const { data, error } = await callEdgeFunction<{
+            success: boolean;
+            jobId: string;
+            contentHistoryId: string;
+            creditsCharged: number;
+            estimatedDurationSeconds: number;
+            error?: string;
+          }>('create-remotion-job', {
+            compositionId: composition_id,
+            inputProps,
+            outputs: [
+              {
+                aspectRatio: aspect_ratio || '9:16',
+                resolution: '1080p',
+                codec: 'h264',
+              },
+            ],
+            // The EF verifies ownership via the RLS-scoped user client before
+            // queueing (create-remotion-job/index.ts) — an inaccessible
+            // project_id is rejected with a 403, never silently reassigned.
+            projectId: resolvedProjectId,
+          });
+
+          if (error || !data?.success) {
+            throw new Error(error || data?.error || 'Failed to create render job');
+          }
+
+          if (response_format === 'json') {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: JSON.stringify({
+                    data: {
+                      job_id: data.jobId,
+                      jobId: data.jobId,
+                      composition_id,
+                      content_history_id: data.contentHistoryId,
+                      credits_charged: data.creditsCharged,
+                      estimated_duration_seconds: data.estimatedDurationSeconds,
+                      project_id: resolvedProjectId,
+                    },
+                  }),
+                },
+              ],
+            };
+          }
+
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: [
+                  `Render job created successfully.`,
+                  `  Composition: ${composition_id}`,
+                  `  Job ID: ${data.jobId}`,
+                  `  Credits charged: ${data.creditsCharged}`,
+                  `  Estimated duration: ${data.estimatedDurationSeconds}s`,
+                  `  Content ID: ${data.contentHistoryId}`,
+                  `  Project: ${resolvedProjectId}`,
+                  ``,
+                  `The video is rendering in the cloud. Use check_status with ` +
+                    `job_id="${data.jobId}" to poll for completion. When done, ` +
+                    `the result_url will contain the R2 video URL.`,
+                ].join('\n'),
+              },
+            ],
+          };
+        } catch (err) {
+          const message = sanitizeError(err);
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Failed to create render job: ${message}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      })
   );
 }

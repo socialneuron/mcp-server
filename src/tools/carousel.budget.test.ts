@@ -122,4 +122,68 @@ describe('create_carousel budget enforcement', () => {
       expect.anything()
     );
   });
+
+  it('rechecks the credit budget against the actual returned slide count before image jobs', async () => {
+    vi.resetModules();
+    // Requested 3-slide flux-pro estimate is (10 + 3*2) + (3*30) = 106.
+    // A template pack can raise the actual carousel to 5 slides: 20 + 150 = 170.
+    process.env.SOCIALNEURON_MAX_CREDITS_PER_RUN = '106';
+    process.env.SOCIALNEURON_MAX_ASSETS_PER_RUN = '10000';
+
+    const callEdgeFunction = vi
+      .fn()
+      .mockResolvedValueOnce({ data: null, error: null })
+      .mockResolvedValueOnce({
+        data: {
+          carousel: {
+            id: 'carousel_pack_min_slides',
+            slides: Array.from({ length: 5 }, (_, i) => ({
+              slideNumber: i + 1,
+              headline: `Slide ${i + 1}`,
+            })),
+            credits: { estimated: 20, used: 20 },
+          },
+        },
+        error: null,
+      });
+    vi.doMock('../lib/edge-function.js', () => ({ callEdgeFunction }));
+    vi.doMock('../lib/supabase.js', async importOriginal => {
+      const actual = await importOriginal<typeof import('../lib/supabase.js')>();
+      return {
+        ...actual,
+        getSupabaseClient: vi.fn(),
+        getDefaultUserId: vi.fn().mockResolvedValue('user_test_123'),
+        resolveProjectStrict: vi.fn().mockResolvedValue({ projectId: 'test-project-id' }),
+      };
+    });
+
+    const { registerCarouselTools } = await import('./carousel.js');
+    const server = createMockServer();
+    registerCarouselTools(server as any);
+
+    const result = await server.getHandler('create_carousel')!({
+      topic: 'pack min slide regression',
+      image_model: 'flux-pro',
+      slide_count: 3,
+      template_pack_id: 'sn_signal_carousel_v1',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('Per-run credit cap reached');
+    expect(result.content[0].text).toContain('~170 more');
+    expect(result.content[0].text).toContain('106');
+    expect(callEdgeFunction).toHaveBeenCalledWith(
+      'generate-carousel',
+      expect.objectContaining({
+        slideCount: 3,
+        templatePackId: 'sn_signal_carousel_v1',
+      }),
+      { timeoutMs: 60_000 }
+    );
+    expect(callEdgeFunction).not.toHaveBeenCalledWith(
+      'kie-image-generate',
+      expect.anything(),
+      expect.anything()
+    );
+  });
 });

@@ -74,7 +74,7 @@ describe('visual_quality_check', () => {
     expect(parsed._meta.version).toBeTruthy();
     expect(parsed.data.passed).toBe(false);
     expect(parsed.data.preRender.overflowIssues.length).toBeGreaterThan(0);
-    expect(parsed.data.correctiveHint).toContain('cut to');
+    expect(parsed.data.correctiveHint).toContain('rewrite to at most');
   });
 
   it('defaults visual_style to clean-editorial when omitted', async () => {
@@ -115,7 +115,7 @@ describe('visual_gate_constraints', () => {
     registerVisualQualityTools(server as any);
   });
 
-  it('returns all 7 layouts when no filter given (json)', async () => {
+  it('returns all 13 layouts when no filter given (json)', async () => {
     const handler = server.getHandler('visual_gate_constraints');
     const result = await handler({ response_format: 'json' });
     const parsed = JSON.parse(result.content[0].text);
@@ -129,8 +129,19 @@ describe('visual_gate_constraints', () => {
         'cinematic-hook',
         'editorial-content',
         'editorial-cta',
+        'editorial-mag-cover',
+        'editorial-mag-cta',
+        'editorial-mag-emphasis',
+        'editorial-mag-numbered',
+        'editorial-mag-pullquote',
+        'native-html',
       ].sort()
     );
+    expect(parsed.data['native-html']['sn-hook']).toMatchObject({
+      fontSize: 120,
+      effectiveWidthPx: 920,
+      maxLines: 3,
+    });
   });
 
   it('returns one layout when filter given (json)', async () => {
@@ -138,7 +149,7 @@ describe('visual_gate_constraints', () => {
     const result = await handler({ layout: 'cinematic-hook', response_format: 'json' });
     const parsed = JSON.parse(result.content[0].text);
     expect(Object.keys(parsed.data)).toEqual(['cinematic-hook']);
-    expect(parsed.data['cinematic-hook'].headline.fontSize).toBe(72);
+    expect(parsed.data['cinematic-hook'].headline.fontSize).toBe(76);
   });
 
   it('renders text format with font/width/maxLines per field', async () => {

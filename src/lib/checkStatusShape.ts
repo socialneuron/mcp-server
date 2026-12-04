@@ -1,7 +1,7 @@
 /**
  * Canonical JSON shape for `check_status`.
  *
- * Bug (live-probe notes, 2026-07-13): check_status's JSON envelope
+ * Bug (PR #2186 live-probe notes, 2026-07-13): check_status's JSON envelope
  * had two DIFFERENT field-name shapes depending on which branch served the
  * poll —
  *   - "live" branch (DB row still pending/processing, kie-task-status polled
@@ -25,7 +25,7 @@
  * Canonical field set (documented in the `check_status` tool description):
  *   job_id, job_type, model, status, progress, result_url, r2_key, all_urls,
  *   error, credits_cost, created_at, completed_at, model_requested,
- *   model_delivered, fallback_reason.
+ *   model_delivered, fallback_reason, rehost_pending.
  * Legacy aliases kept for backward compatibility: jobId, jobType, id (DB
  * branch only, mirrors job_id), resultUrl, credits, error_message, createdAt,
  * completedAt, modelRequested, modelDelivered, fallbackReason.
@@ -84,6 +84,11 @@ export interface CheckStatusPayload {
   model_requested: string | null;
   model_delivered: string | null;
   fallback_reason: string | null;
+  // #2568: true when the job is done but result_url is still a bare provider
+  // URL (no durable R2 copy yet) — get_media_url's normal signing path 404s
+  // for this job until the async re-host completes; callers should expect
+  // its ephemeral-fallback response instead of treating that as an error.
+  rehost_pending: boolean;
   // ── Legacy aliases (always populated alongside the canonical field) ──
   id: string;
   jobId: string;
@@ -112,7 +117,11 @@ export function buildCheckStatusPayload(
 ): CheckStatusPayload {
   const status = liveStatus?.status ?? job.status;
   const progress = liveStatus?.progress ?? null;
-  const resultUrl = liveStatus?.resultUrl ?? job.result_url ?? null;
+  // A stored reference is authoritative even while provider status catches up.
+  const storedResult = job.result_url && !job.result_url.startsWith('http');
+  const resultUrl = storedResult
+    ? job.result_url
+    : (liveStatus?.resultUrl ?? job.result_url ?? null);
   const r2Key = resultUrl && !resultUrl.startsWith('http') ? resultUrl : null;
   const rawError = liveStatus?.error ?? job.error_message ?? null;
   const errorMessage =
@@ -127,6 +136,7 @@ export function buildCheckStatusPayload(
   const fallbackReason = job.result_metadata?.fallback_reason
     ? 'Requested model was unavailable; a fallback model was used.'
     : null;
+  const rehostPending = status === 'completed' && !!resultUrl && r2Key === null;
 
   return {
     job_id: job.id,
@@ -149,6 +159,7 @@ export function buildCheckStatusPayload(
     model_requested: modelRequested,
     model_delivered: modelDelivered,
     fallback_reason: fallbackReason,
+    rehost_pending: rehostPending,
 
     id: job.id,
     jobId: job.id,

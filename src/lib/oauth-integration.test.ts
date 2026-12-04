@@ -311,18 +311,19 @@ describe('OAuth 2.0 Integration Smoke Tests', () => {
       expect(body.token).toBe(tokenToRevoke);
     });
 
-    it('evicts from cache even when fetch fails (best-effort revocation)', async () => {
+    it('evicts from cache and throws ServerError when fetch fails', async () => {
       const provider = createOAuthProvider(TEST_OPTIONS);
       const client = makeClient();
       const tokenToRevoke = 'snk_test_fail_revoke'; // gitleaks:allow (test fixture)
 
       mockFetch.mockRejectedValueOnce(new Error('Network unreachable'));
 
-      // Should not throw
-      await provider.revokeToken(client, {
-        token: tokenToRevoke,
-        token_type_hint: 'access_token',
-      } as any);
+      await expect(
+        provider.revokeToken(client, {
+          token: tokenToRevoke,
+          token_type_hint: 'access_token',
+        } as any)
+      ).rejects.toThrow('Token revocation temporarily unavailable');
 
       // Cache was still evicted even though fetch failed
       expect(evictFromCache).toHaveBeenCalledWith(tokenToRevoke);

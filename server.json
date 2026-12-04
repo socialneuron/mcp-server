@@ -1,8 +1,8 @@
 {
   "name": "@socialneuron/mcp-server",
   "display_name": "Social Neuron",
-  "description": "93 public MCP tools in the npm package for creating, scheduling, and analyzing social content. The separately versioned hosted service exposes 93 public tools, including project-scoped Content Calendar and Analytics Pulse MCP Apps.",
-  "version": "2.1.6",
+  "description": "Public MCP tools for the end-to-end social media content lifecycle. Create across video, image, text, music, and avatar AI model families, distribute across connected social platforms, track analytics, and optimise automatically. Hosted HTTP includes project-scoped Content Calendar and Analytics Pulse MCP Apps. Includes 5 prompt templates and 4 resources.",
+  "version": "3.0.0",
   "homepage": "https://socialneuron.com/for-developers",
   "repository": "https://github.com/socialneuron/mcp-server",
   "license": "MIT",
@@ -45,7 +45,7 @@
     "marketing",
     "automation"
   ],
-  "tools_count": 93,
+  "tools_count": 91,
   "transport": [
     "stdio",
     "http"
@@ -98,12 +98,10 @@
       "check_brand_consistency",
       "check_pipeline_readiness",
       "check_status",
-      "complete_upload_session",
       "create_autopilot_config",
       "create_carousel",
       "create_plan_approvals",
       "create_storyboard",
-      "create_upload_url",
       "delete_autopilot_config",
       "delete_carousel",
       "delete_comment",
@@ -145,7 +143,6 @@
       "list_comments",
       "list_compositions",
       "list_connected_accounts",
-      "list_hyperframes_blocks",
       "list_plan_approvals",
       "list_recent_posts",
       "list_skills",
@@ -158,14 +155,10 @@
       "quality_check",
       "quality_check_plan",
       "refresh_platform_analytics",
-      "render_demo_video",
-      "render_hyperframes",
       "render_template_video",
       "reply_to_comment",
-      "request_upload_session",
       "reschedule_post",
       "respond_plan_approval",
-      "run_content_pipeline",
       "save_brand_profile",
       "save_content_plan",
       "schedule_content_plan",
@@ -181,8 +174,7 @@
       "upload_media",
       "visual_gate_constraints",
       "visual_quality_check",
-      "wait_for_connection",
-      "wait_for_upload"
+      "wait_for_connection"
     ]
   }
 }

@@ -26,7 +26,7 @@ import * as esbuild from 'esbuild';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
 
-export async function enumerateRuntimeTools() {
+export async function enumerateRuntimeTools({ mediaPreviewEnabled = false } = {}) {
   const cacheBase = join(ROOT, 'node_modules', '.cache');
   mkdirSync(cacheBase, { recursive: true });
   const tmp = mkdtempSync(join(cacheBase, 'sn-tools-lock-'));
@@ -45,7 +45,14 @@ export async function enumerateRuntimeTools() {
         `  return toJsonSchemaCompat(objectSchema, { strictUnions: true, pipeStrategy: 'input' });\n` +
         `}\n` +
         `const server = new McpServer({ name: 'tools-lock', version: '0' });\n` +
-        `registerAllTools(server);\n` +
+        `const previousPreviewFlag = process.env.MCP_MEDIA_PREVIEW_APP_ENABLED;\n` +
+        `try {\n` +
+        `  process.env.MCP_MEDIA_PREVIEW_APP_ENABLED = ${JSON.stringify(String(mediaPreviewEnabled))};\n` +
+        `  registerAllTools(server);\n` +
+        `} finally {\n` +
+        `  if (previousPreviewFlag === undefined) delete process.env.MCP_MEDIA_PREVIEW_APP_ENABLED;\n` +
+        `  else process.env.MCP_MEDIA_PREVIEW_APP_ENABLED = previousPreviewFlag;\n` +
+        `}\n` +
         `const reg = server._registeredTools ?? {};\n` +
         `const out = {};\n` +
         `for (const [name, t] of Object.entries(reg)) {\n` +
@@ -128,13 +135,25 @@ export async function enumerateCatalogTools() {
 }
 
 export async function enumerateLockedTools() {
-  const [runtime, catalog] = await Promise.all([enumerateRuntimeTools(), enumerateCatalogTools()]);
-  const names = new Set([...Object.keys(runtime), ...Object.keys(catalog)]);
+  const [runtime, previewRuntime, catalog] = await Promise.all([
+    enumerateRuntimeTools({ mediaPreviewEnabled: false }),
+    enumerateRuntimeTools({ mediaPreviewEnabled: true }),
+    enumerateCatalogTools(),
+  ]);
+  const names = new Set([
+    ...Object.keys(runtime),
+    ...Object.keys(previewRuntime),
+    ...Object.keys(catalog),
+  ]);
   const out = {};
   for (const name of [...names].sort()) {
     out[name] = {
       runtime: runtime[name] ?? null,
       catalog: catalog[name] ?? null,
+      ...(JSON.stringify(stable(runtime[name] ?? null)) !==
+      JSON.stringify(stable(previewRuntime[name] ?? null))
+        ? { runtime_variants: { media_preview: previewRuntime[name] ?? null } }
+        : {}),
     };
   }
   return out;

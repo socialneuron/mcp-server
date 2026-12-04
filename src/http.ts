@@ -1,3 +1,4 @@
+import { getSupabasePublicKey } from './lib/supabase.js';
 /**
  * Social Neuron MCP Server — HTTP Entry Point (Railway)
  *
@@ -21,13 +22,20 @@
 process.env.MCP_TRANSPORT = 'http';
 
 import express from 'express';
+import rateLimit from 'express-rate-limit';
+import { startSseKeepalive } from './lib/sse-keepalive.js';
+import {
+  idempotencyCache,
+  IdempotencyConflictError,
+  IdempotencyCapacityError,
+  IdempotencyInputError,
+  IdempotencyAccessError,
+  IdempotencyAccessUnavailableError,
+} from './lib/idempotency.js';
 import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import {
-  mcpAuthRouter,
-  createOAuthMetadata,
-} from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { applyScopeEnforcement, registerAllTools } from './lib/register-tools.js';
 import { robots } from './lib/robots.js';
 import { isSessionInitializeEnvelope } from './lib/session-initialize.js';
@@ -41,23 +49,35 @@ import {
   extractRestError,
   restToolNames,
 } from './lib/rest-invoke.js';
-import { TOOL_SCOPES, hasScope } from './auth/scopes.js';
+import { hasScope, SCOPE_EXEMPT_TOOLS } from './auth/scopes.js';
 import { createTokenVerifier } from './lib/token-verifier.js';
 import { createOAuthProvider } from './lib/oauth-provider.js';
 import { checkRateLimit, rateLimitCategoryForTool } from './lib/rate-limit.js';
 import { initPostHog, shutdownPostHog } from './lib/posthog.js';
 import { captureException, flushSentry, initSentry, shutdownSentry } from './lib/sentry.js';
 import { MCP_VERSION } from './lib/version.js';
+import { buildServerInstructions } from './lib/server-instructions.js';
 import { sanitizeError } from './lib/sanitize-error.js';
-import { getSupabasePublicKey } from './lib/supabase.js';
+import { classifyBodyParserError } from './lib/bodyParserError.js';
 import { buildWwwAuthenticateHeader } from './lib/www-authenticate.js';
 import { buildDiscoveryCatalog } from './lib/discovery-catalog.js';
-import { publicToolsForProfile, resolveToolProfile } from './lib/tool-profile.js';
+import { createToolProfileMiddleware, TOOL_PROFILE_HEADER } from './lib/request-tool-profile.js';
+import {
+  PROJECT_INDEPENDENT_TOOLS,
+  publicToolsForProfile,
+  resolveToolProfile,
+  toolDispatchError,
+  type ToolProfile,
+} from './lib/tool-profile.js';
+import { buildPublicToolListing } from './lib/public-tool-listing.js';
+import { buildAgentError } from './lib/agent-error.js';
+import { getAllScopes } from './auth/scopes.js';
 import {
   buildProtectedResourceMetadata,
   PROTECTED_RESOURCE_METADATA_PATHS,
 } from './lib/protected-resource-metadata.js';
 import { buildOriginPolicy, validateBrowserOrigin } from './lib/origin-policy.js';
+import { rootRedirect } from './lib/root-redirect.js';
 import {
   deriveClientKey,
   findForceReclaimSessionId,
@@ -69,6 +89,13 @@ import {
   trackInFlightRequest,
 } from './lib/session-lru.js';
 import { selectExactOAuthResource } from './lib/oauth-resource-param.js';
+import { createAuthorizationResponseIssMiddleware } from './lib/authorization-response-iss.js';
+import {
+  buildAuthorizationServerMetadata,
+  ISS_PARAMETER_ADVERTISED_ENV,
+  issuerMatchesResourceOrigin,
+  resolveConsistentIssuer,
+} from './lib/authorization-server-metadata.js';
 
 // ── Configuration ────────────────────────────────────────────────────
 
@@ -93,7 +120,15 @@ const ORIGIN_POLICY = buildOriginPolicy({
 });
 
 // Derive OAUTH_ISSUER_URL: prefer explicit env var, then extract from MCP_SERVER_URL,
-// fall back to APP_BASE_URL, never use localhost in production
+// fall back to APP_BASE_URL, never use localhost in production.
+//
+// The web consent page (socialneuron.com/mcp/authorize) sends this issuer as
+// the RFC 9207 `iss` on its success and denial redirects, deriving it the same
+// way: the origin of the MCP resource URL, no trailing slash. It cannot read
+// it from the request (an attacker-chosen issuer would defeat mix-up
+// detection), so the two derivations must stay identical. A configured
+// OAUTH_ISSUER_URL that differs from that origin is replaced by it
+// (resolveConsistentIssuer), with a warning.
 function deriveOAuthIssuerUrl(): string {
   // Explicit env var takes precedence
   if (process.env.OAUTH_ISSUER_URL) {
@@ -129,7 +164,50 @@ function deriveOAuthIssuerUrl(): string {
   return 'https://mcp.socialneuron.com';
 }
 
-const OAUTH_ISSUER_URL = deriveOAuthIssuerUrl();
+// No trailing slash: issuer identifiers are compared as strings (RFC 8414 §3.3,
+// RFC 9207 §2.4), and every surface (AS metadata, protected-resource metadata,
+// `iss` from this server and from the consent page) must carry the identical
+// value — the MCP resource origin.
+const OAUTH_ISSUER_URL = resolveConsistentIssuer(deriveOAuthIssuerUrl(), MCP_SERVER_URL);
+
+if (
+  process.env[ISS_PARAMETER_ADVERTISED_ENV] === 'true' &&
+  !issuerMatchesResourceOrigin(OAUTH_ISSUER_URL, MCP_SERVER_URL)
+) {
+  console.warn(
+    `[oauth] ${ISS_PARAMETER_ADVERTISED_ENV}=true is ignored: the issuer (${OAUTH_ISSUER_URL}) ` +
+      `is not the MCP resource origin (${MCP_SERVER_URL}), which is the issuer the consent page sends.`
+  );
+}
+
+// 401 challenge scope (MCP authorization spec, Scope Selection Strategy; RFC 6750 §3).
+// Without a `scope` parameter, spec-following clients request every scope in
+// scopes_supported, which includes mcp:full. Dark: MCP_CHALLENGE_DEFAULT_SCOPE=true
+// advertises the least-privilege set instead (no mcp:full, no mcp:autopilot).
+// Keep in step with the consent page's default for a request without a scope.
+// Toggle matrix (server env / consent-page flag) -> default with no user change:
+//   OFF / OFF: a scope-less request gets full access (today).
+//   ON  / OFF: a client that follows this challenge asks for the narrow set;
+//              a client that omits scope still gets full access.
+//   OFF / ON : a scope-less request gets the narrow set; an explicit request
+//              (including one for mcp:full) is honoured.
+//   ON  / ON : both paths get the narrow set; explicit requests are honoured.
+// Rollback: turn BOTH off. Turning off only the consent flag leaves clients that
+// follow this challenge on the narrow set.
+// CHALLENGE_SCOPE_START
+function resolveChallengeScope(env: Record<string, string | undefined>): string | undefined {
+  return env.MCP_CHALLENGE_DEFAULT_SCOPE === 'true'
+    ? 'mcp:read mcp:write mcp:analytics mcp:distribute'
+    : undefined;
+}
+// CHALLENGE_SCOPE_END
+const CHALLENGE_SCOPE = resolveChallengeScope(process.env);
+const INSUFFICIENT_SCOPE_MESSAGE = 'None of the requested scopes are granted by this token.';
+const INSUFFICIENT_SCOPE_WWW_AUTH = buildWwwAuthenticateHeader({
+  issuerUrl: OAUTH_ISSUER_URL,
+  error: 'insufficient_scope',
+  errorDescription: INSUFFICIENT_SCOPE_MESSAGE,
+});
 
 function logOperationalError(label: string, error?: unknown): void {
   // Request/upstream exceptions can contain bearer tokens, URLs with query
@@ -155,9 +233,21 @@ if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
 }
 
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY ?? '';
-if (SUPABASE_SERVICE_ROLE_KEY && SUPABASE_SERVICE_ROLE_KEY.length < 100) {
+// SERVICE_KEY_SHAPE_START
+function hasServiceKeyShape(key: string): boolean {
+  if (key.startsWith('sb_secret_')) return true;
+  const parts = key.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))?.role === 'service_role';
+  } catch {
+    return false;
+  }
+}
+// SERVICE_KEY_SHAPE_END
+if (SUPABASE_SERVICE_ROLE_KEY && !hasServiceKeyShape(SUPABASE_SERVICE_ROLE_KEY)) {
   console.error(
-    `[MCP HTTP] SUPABASE_SERVICE_ROLE_KEY looks invalid (${SUPABASE_SERVICE_ROLE_KEY.length} chars, expected 200+). ` +
+    '[MCP HTTP] SUPABASE_SERVICE_ROLE_KEY looks invalid (expected an sb_secret_ key or a service_role JWT). ' +
       'Edge function calls may fail. Check your environment variables.'
   );
 }
@@ -216,25 +306,24 @@ const IDLE_REAP_MS = 10 * 60 * 1000; // 10 minutes
 // `wait_for_connection` up to 600s — a time-based "stale therefore zombie"
 // heuristic (an earlier version of this fix used one, `FORCE_RECLAIM_GRACE_MS`
 // = 60s) would kill exactly those calls at 61s and lose the paid external
-// work in flight. Reclaim/replacement eligibility is now a pure boolean:
-// `activeRequests === 0` (idle) OR `streamDead === true` (peer confirmed
-// gone via the GET handler's broken-pipe listener). Age only breaks ties
+// work in flight. Every cleanup path requires `activeRequests === 0`.
+// Eager same-client cleanup also requires `streamDead === true`. Age breaks ties
 // among sessions that already qualify as idle (oldest-`lastActivity` LRU via
 // findOldestIdleSessionId / findForceReclaimSessionId).
 // Best-effort acceleration of OS-level dead-peer detection on GET/SSE
-// sockets — see the GET /mcp handler and the 2026-07-15 session report for
-// why this can't be a real application-level heartbeat (the SDK's Node
-// transport owns the response body pipe via @hono/node-server).
+// sockets. This complements the frame-aware application keepalive below;
+// neither mechanism counts as an active RPC or refreshes session idle time.
 const SSE_KEEPALIVE_INITIAL_DELAY_MS = 20 * 1000; // 20 seconds
 
 interface SessionEntry {
+  toolProfile: ToolProfile;
   transport: StreamableHTTPServerTransport;
   server: McpServer;
   /** Last time a REAL tool-call/RPC (POST) was in flight on this session —
    *  see `activeRequests` below. Deliberately NOT touched by the long-lived
    *  GET/SSE receive stream (2026-07-15 redesign): an open-but-quiet stream
    *  is not "activity". This is what makes an abandoned browser tab's
-   *  session go idle and become reap/replace-eligible after IDLE_REAP_MS,
+   *  session go idle and become eligible for idle reaping after IDLE_REAP_MS,
    *  even while its GET connection is nominally still open. */
   lastActivity: number;
   userId: string;
@@ -247,9 +336,8 @@ interface SessionEntry {
    *  call in flight) could never be recognized as idle, defeating both the
    *  reaper and per-client replacement. */
   activeRequests: number;
-  /** Stable per-client identity — see `deriveClientKey`. Used to collapse
-   *  repeated `initialize` calls from the same logical client into one
-   *  session instead of stacking a new one every time (fix for #saturation). */
+  /** Client software grouping for confirmed-dead cleanup only. Separate
+   *  live connections can share this key — see `deriveClientKey`. */
   clientKey: string;
   /** True while a GET/SSE receive stream is currently attached. Informational
    *  only — does NOT gate reap/reclaim/replace decisions (those key off
@@ -316,24 +404,10 @@ function releasePendingSessionSlot(userId: string): void {
   else pendingSessionsByUser.set(userId, remaining);
 }
 
-// Fix 1 (per-client replacement) and the capacity reservation now run inside
-// the SAME sessionAdmissionGate.run() turn — P1 atomicity fix, 2026-07-15.
-// Previously the dedup-close step ran unguarded before a *separate*
-// reserveSessionSlot() gate acquisition, so two concurrent `initialize`
-// calls for the same user could both observe the same stale same-client
-// session and race on closing/replacing it. Folding both steps into one
-// gate turn serializes the full decision per admission attempt.
-//
-// Known residual limitation (documented, not fixed here — no instance-token
-// scheme added): `clientKey` identifies the client SOFTWARE, not a running
-// instance (e.g. two claude.ai tabs share one key). Two truly-simultaneous
-// FIRST-time `initialize` calls from the same brand-new client can still
-// each create their own session, because there is nothing yet in `sessions`
-// for either call's dedup step to find — only a stale/idle *pre-existing*
-// session is guaranteed to be deduped atomically. That's a self-healing
-// cosmetic duplication (collapses on the client's next reconnect), not an
-// unbounded-growth or over-cap bug — slot-count reservation itself is still
-// exact under concurrency.
+// Confirmed-dead cleanup and capacity reservation share one admission gate.
+// Client name/version identifies software, not a live connection. Preserve
+// healthy same-client sessions between initialize and tools/call; reclaim idle
+// sessions only under capacity pressure or through the periodic idle sweeper.
 async function reserveSessionSlot(
   userId: string,
   clientKey: string
@@ -344,8 +418,7 @@ async function reserveSessionSlot(
       const staleEntry = sessions.get(staleId);
       if (!staleEntry) continue;
       await closeSessionEntry(staleId, staleEntry);
-      // JSON.stringify guards against log injection via client-derived key material.
-      console.info(`[MCP HTTP] Replaced prior session for same client (${JSON.stringify(clientKey)}).`);
+      console.info('[MCP HTTP] Reclaimed dead session for same client.');
     }
 
     const userHasCapacity = await reclaimIdleUntilBelowLimit({
@@ -514,7 +587,7 @@ app.use((req, res, next) => {
   // 401 responses and drive OAuth discovery.
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version'
+    `Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Idempotency-Key, Mcp-Method, Mcp-Name, ${TOOL_PROFILE_HEADER}`
   );
   res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
   if (req.method === 'OPTIONS') {
@@ -523,6 +596,9 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Bind profiles before public tools/list short-circuit and every session verb.
+app.use(createToolProfileMiddleware(TOOL_PROFILE, id => sessions.get(id)?.toolProfile));
 
 // ── JSON body parsing (non-MCP) ─────────────────────────────────────
 // Keep the general parser at Express/body-parser's small default-equivalent
@@ -570,28 +646,29 @@ app.get(PROTECTED_RESOURCE_METADATA_PATHS, (_req, res) => {
   );
 });
 
-// Override OAuth Authorization Server Metadata so the response carries logo_uri.
-// Claude Desktop / claude.ai use this to render the connector icon during the
-// OAuth grant flow. The SDK's mcpAuthRouter doesn't expose logo_uri as a config
-// option (RFC 8414 doesn't define it; this is a Claude-side extension), so we
-// shadow the well-known route with createOAuthMetadata + an extra field.
+// Override OAuth Authorization Server Metadata. The SDK's mcpAuthRouter has no
+// option for logo_uri (Claude Desktop / claude.ai render the connector icon
+// from it during the grant flow), serialises the issuer with a trailing slash,
+// and cannot advertise RFC 9207 support — see buildAuthorizationServerMetadata.
 // MUST be registered BEFORE app.use(authRouter) so Express matches this first.
+const OAUTH_AUTHORIZATION_SERVER_METADATA = buildAuthorizationServerMetadata({
+  provider: oauthProvider,
+  issuerUrl: OAUTH_ISSUER_URL,
+  resourceUrl: MCP_SERVER_URL,
+  serviceDocumentationUrl: 'https://socialneuron.com/for-developers',
+  scopesSupported: SCOPES_SUPPORTED,
+  // Use the 180×180 PNG (square, ~22KB) instead of the 1024×768 Fabric.js
+  // SVG. The SVG had two render-blockers in claude.ai connector tiles:
+  // (1) non-square 4:3 aspect ratio, and (2) `xmlns:ns0=` namespace-prefixed
+  // elements from the Fabric.js export that some SVG parsers drop. PNG is
+  // universally rendered and matches the tile's expected aspect ratio.
+  logoUri: 'https://socialneuron.com/logo-icon.png',
+  // RFC 9207 advertisement is gated on OAUTH_ISS_PARAMETER_ADVERTISED.
+  env: process.env,
+});
+
 app.get('/.well-known/oauth-authorization-server', (_req, res) => {
-  const metadata = createOAuthMetadata({
-    provider: oauthProvider,
-    issuerUrl: new URL(OAUTH_ISSUER_URL),
-    serviceDocumentationUrl: new URL('https://socialneuron.com/for-developers'),
-    scopesSupported: SCOPES_SUPPORTED,
-  });
-  res.json({
-    ...metadata,
-    // Use the 180×180 PNG (square, ~22KB) instead of the 1024×768 Fabric.js
-    // SVG. The SVG had two render-blockers in claude.ai connector tiles:
-    // (1) non-square 4:3 aspect ratio, and (2) `xmlns:ns0=` namespace-prefixed
-    // elements from the Fabric.js export that some SVG parsers drop. PNG is
-    // universally rendered and matches the tile's expected aspect ratio.
-    logo_uri: 'https://socialneuron.com/logo-icon.png',
-  });
+  res.json(OAUTH_AUTHORIZATION_SERVER_METADATA);
 });
 
 const authRouter = mcpAuthRouter({
@@ -600,6 +677,11 @@ const authRouter = mcpAuthRouter({
   serviceDocumentationUrl: new URL('https://socialneuron.com/for-developers'),
   scopesSupported: SCOPES_SUPPORTED,
 });
+
+// RFC 9207: add `iss` to the error redirects the SDK's /authorize handler
+// sends. Wraps res.redirect for /authorize only, so it MUST be mounted before
+// the auth router. The consent page adds `iss` to its own redirects.
+app.use(createAuthorizationResponseIssMiddleware(OAUTH_ISSUER_URL));
 
 app.use((req, res, next) => {
   if ((req.path === '/authorize' || req.path === '/token') && Array.isArray(req.query.resource)) {
@@ -636,9 +718,12 @@ interface AuthenticatedRequest extends express.Request {
     userId: string;
     scopes: string[];
     clientId: string;
+    authMode?: 'api-key' | 'oauth' | 'jwt';
     token: string;
     /** The calling key/token's own project scope (null when unscoped). */
     projectId: string | null;
+    /** The brands this key/token may act on (null when it has no set). */
+    projectIds: string[] | null;
   };
 }
 
@@ -649,12 +734,25 @@ async function authenticateRequest(
 ): Promise<void> {
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith('Bearer ')) {
-    // RFC 6750 §3: when the request lacks any authentication information the
-    // server SHOULD NOT include `error` / `error_description`. The
-    // WWW-Authenticate header carries the challenge; the body stays empty so
-    // strict clients don't trip on a conflicting JSON error payload.
-    res.setHeader('WWW-Authenticate', buildWwwAuthenticateHeader({ issuerUrl: OAUTH_ISSUER_URL }));
-    res.status(401).end();
+    // Keep the RFC 6750 challenge free of error parameters for a missing
+    // credential, while returning a JSON body that automated clients can use.
+    res.setHeader(
+      'WWW-Authenticate',
+      buildWwwAuthenticateHeader({ issuerUrl: OAUTH_ISSUER_URL, scope: CHALLENGE_SCOPE })
+    );
+    res
+      .status(401)
+      .json(
+        buildAgentError(
+          'authentication_required',
+          'A Bearer access token is required to execute Social Neuron tools.',
+          [
+            'Authorize at https://mcp.socialneuron.com/authorize.',
+            'Send the resulting token as Authorization: Bearer <token>.',
+            'Read https://socialneuron.com/for-developers for setup instructions.',
+          ]
+        )
+      );
     return;
   }
 
@@ -665,7 +763,15 @@ async function authenticateRequest(
 
     // Allow URL param scope override (downgrade only, never upgrade)
     let scopes = authInfo.scopes;
-    const scopeParam = req.query.scope as string | undefined;
+    const rawScopeParam = req.query.scope;
+    if (rawScopeParam !== undefined && typeof rawScopeParam !== 'string') {
+      res.status(400).json({
+        error: 'invalid_scope',
+        error_description: 'scope query parameter must be a single comma-separated string.',
+      });
+      return;
+    }
+    const scopeParam = rawScopeParam;
     if (scopeParam) {
       const requestedScopes = scopeParam
         .split(',')
@@ -673,13 +779,14 @@ async function authenticateRequest(
         .filter(Boolean);
       // Only keep scopes the token already grants, directly or via the
       // hierarchy — an exact-string intersection would drop `mcp:read` for an
-      // `mcp:full` token, which previously fell through to the branch below and
+      // `mcp:full` token, which previously fell through to the fallback and
       // returned the caller MORE authority than they asked for.
       scopes = requestedScopes.filter(s => hasScope(authInfo.scopes, s));
       if (scopes.length === 0) {
+        res.setHeader('WWW-Authenticate', INSUFFICIENT_SCOPE_WWW_AUTH);
         res.status(403).json({
           error: 'insufficient_scope',
-          error_description: 'None of the requested scopes are granted by this token.',
+          error_description: INSUFFICIENT_SCOPE_MESSAGE,
         });
         return;
       }
@@ -690,7 +797,14 @@ async function authenticateRequest(
       scopes,
       clientId: authInfo.clientId,
       token: authInfo.token,
+      authMode:
+        authInfo.extra?.authMode === 'api-key' ||
+        authInfo.extra?.authMode === 'oauth' ||
+        authInfo.extra?.authMode === 'jwt'
+          ? authInfo.extra.authMode
+          : undefined,
       projectId: (authInfo.extra?.projectId as string | undefined) ?? null,
+      projectIds: (authInfo.extra?.projectIds as string[] | undefined) ?? null,
     };
     next();
   } catch {
@@ -703,12 +817,22 @@ async function authenticateRequest(
         issuerUrl: OAUTH_ISSUER_URL,
         error: 'invalid_token',
         errorDescription: message,
+        scope: CHALLENGE_SCOPE,
       })
     );
-    res.status(401).json({
-      error: 'invalid_token',
-      error_description: message,
-    });
+    res
+      .status(401)
+      .json(
+        buildAgentError(
+          'invalid_token',
+          message,
+          [
+            'Obtain a new access token at https://mcp.socialneuron.com/authorize.',
+            'Send it as Authorization: Bearer <token>.',
+          ],
+          { error_description: message }
+        )
+      );
   }
 }
 
@@ -739,7 +863,7 @@ app.use('/mcp', (req: AuthenticatedRequest, res, next) => {
 // discovery metadata, not a runtime validation contract.
 
 app.get('/.well-known/mcp/server-card.json', (_req, res) => {
-  const publicTools = publicToolsForProfile(TOOL_PROFILE);
+  const publicTools = publicToolsForProfile(res.locals.toolProfile as ToolProfile);
   res.json({
     serverInfo: {
       name: 'socialneuron',
@@ -748,8 +872,15 @@ app.get('/.well-known/mcp/server-card.json', (_req, res) => {
     authentication: {
       required: true,
       schemes: ['oauth2'],
+      scopes_supported: getAllScopes().filter(scope => scope !== 'mcp:internal'),
     },
-    toolProfile: TOOL_PROFILE,
+    documentation: 'https://socialneuron.com/for-developers',
+    restApi: {
+      baseUrl: 'https://mcp.socialneuron.com/v1',
+      openapi: 'https://mcp.socialneuron.com/v1/openapi.json',
+      toolListing: 'https://mcp.socialneuron.com/v1/tools',
+    },
+    toolProfile: res.locals.toolProfile as ToolProfile,
     toolCount: publicTools.length,
     tools: publicTools.map(t => ({
       name: t.name,
@@ -789,7 +920,7 @@ app.get('/.well-known/mcp/server-card.json', (_req, res) => {
       {
         uri: 'socialneuron://account/overview',
         name: 'account-overview',
-        description: 'Account status including plan tier, credits, and feature access.',
+        description: 'Account status including capabilities, credits, and feature access.',
       },
       {
         uri: 'socialneuron://docs/capabilities',
@@ -801,6 +932,21 @@ app.get('/.well-known/mcp/server-card.json', (_req, res) => {
         uri: 'socialneuron://docs/getting-started',
         name: 'getting-started',
         description: 'Quick start guide for using Social Neuron with AI agents.',
+      },
+      // MCP Apps (io.modelcontextprotocol/ui) — interactive iframe templates,
+      // rendered by Apps-capable hosts (claude.ai, ChatGPT, VS Code, …).
+      // Opened via the open_content_calendar / open_analytics_pulse tools.
+      {
+        uri: 'ui://content-calendar/v1/mcp-app.html',
+        name: 'content-calendar-app',
+        description:
+          'Interactive Content Calendar MCP App: view the posting schedule, find open slots, and reschedule posts in place.',
+      },
+      {
+        uri: 'ui://analytics-pulse/v1/mcp-app.html',
+        name: 'analytics-pulse-app',
+        description:
+          'Interactive Analytics Pulse MCP App: recent post performance overview with platform and time-window filters.',
       },
     ],
   });
@@ -818,9 +964,13 @@ app.get('/config', (_req, res) => {
   });
 });
 
+// ── Front door ───────────────────────────────────────────────────────
+// Bare host (GET/HEAD /) 301s to the public developer page. Exact path only.
+app.get('/', rootRedirect);
+
 // ── Crawler discovery policy (robots.txt) ────────────────────────────
 // Explicitly allow public machine-readable contracts (/v1/openapi.json,
-// /v1/tools, /.well-known/*, /health, /ready) for API registries and AI
+// /v1/tools, /.well-known/*, /health) for API registries and AI
 // crawlers (e.g. apis.io, agentstatus.dev) while disallowing authenticated
 // RPC/OAuth execution endpoints.
 app.get('/robots.txt', robots);
@@ -829,19 +979,6 @@ app.get('/robots.txt', robots);
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', version: MCP_VERSION, commit: GIT_COMMIT_SHA });
-});
-
-// Authenticated health details. Keep customer-visible diagnostics coarse;
-// process memory, environment names, and global session counts are operator
-// telemetry and can reveal deployment/load characteristics.
-app.get('/health/details', authenticateRequest, (_req: AuthenticatedRequest, res) => {
-  res.json({
-    status: 'ok',
-    version: MCP_VERSION,
-    commit: GIT_COMMIT_SHA,
-    transport: 'streamable-http',
-    uptime: Math.floor(process.uptime()),
-  });
 });
 
 // ── REST API (/v1) ───────────────────────────────────────────────────
@@ -854,8 +991,8 @@ app.get('/health/details', authenticateRequest, (_req: AuthenticatedRequest, res
 // OpenAPI spec — unauthenticated discovery metadata (spec convention).
 app.get('/v1/openapi.json', async (_req, res) => {
   try {
-    const doc = await buildOpenApiDocument();
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    const doc = await buildOpenApiDocument(res.locals.toolProfile as ToolProfile);
+    if (!_req.headers['mcp-session-id']) res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json(doc);
   } catch (err) {
     captureException(err, { tags: { boundary: 'openapi_document' } });
@@ -863,20 +1000,36 @@ app.get('/v1/openapi.json', async (_req, res) => {
   }
 });
 
-// List the tools this key can call (scope-filtered).
-app.get('/v1/tools', authenticateRequest, (req: AuthenticatedRequest, res) => {
-  const scopes = req.auth!.scopes;
-  const tools = publicToolsForProfile(TOOL_PROFILE).map(t => {
-    const scope = TOOL_SCOPES[t.name];
-    return {
-      name: t.name,
-      description: t.description,
-      module: t.module,
-      scope,
-      available: scope ? hasScope(scopes, scope) : false,
-    };
+const v1ToolsRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: IP_RATE_MAX,
+  standardHeaders: false,
+  legacyHeaders: false,
+  handler: (_req, res) => {
+    res.setHeader('Retry-After', '60');
+    res.status(429).json({
+      error: 'rate_limited',
+      error_description: 'Too many requests from this IP. Please slow down.',
+      retry_after: 60,
+    });
+  },
+});
+
+// Public catalog for discovery; authenticated callers additionally receive
+// `available` for their effective scopes. Execution remains authenticated.
+app.get('/v1/tools', v1ToolsRateLimiter, (req, res) => {
+  const publicTools = publicToolsForProfile(res.locals.toolProfile as ToolProfile);
+  if (!req.headers.authorization) {
+    if (!req.headers['mcp-session-id'])
+      res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=300');
+    res.json(buildPublicToolListing(publicTools));
+    return;
+  }
+
+  authenticateRequest(req as AuthenticatedRequest, res, () => {
+    const authenticatedReq = req as AuthenticatedRequest;
+    res.json(buildPublicToolListing(publicTools, authenticatedReq.auth?.scopes ?? []));
   });
-  res.json({ tools, count: tools.length });
 });
 
 // Invoke a tool. Body = the tool's arguments (JSON). Reuses the /mcp engine.
@@ -888,24 +1041,15 @@ app.post(
     const auth = req.auth!;
     const name = String(req.params.name);
 
-    // Only the public REST surface is reachable here — internal/localOnly tools
-    // are 404, not 403, so their existence isn't confirmed.
-    if (!restToolNames().has(name)) {
+    // Only the public REST surface is reachable here. Preserve a 404 for
+    // excluded/internal names while giving local-tool callers migration hints.
+    if (!restToolNames(res.locals.toolProfile as ToolProfile).has(name)) {
+      const denied = toolDispatchError(name, res.locals.toolProfile as ToolProfile, true);
       res.status(404).json({
-        error: {
-          error_type: 'not_found',
-          message: `No REST tool named '${name}'.`,
-        },
-      });
-      return;
-    }
-
-    if (!publicToolsForProfile(TOOL_PROFILE).some(tool => tool.name === name)) {
-      res.status(404).json({
-        error: {
-          error_type: 'not_found',
-          message: `No REST tool named '${name}'.`,
-        },
+        error:
+          denied?.structuredContent.error.error_type === 'not_found'
+            ? denied.structuredContent.error
+            : { error_type: 'not_found', message: `No REST tool named '${name}'.` },
       });
       return;
     }
@@ -932,13 +1076,64 @@ app.post(
         {
           userId: auth.userId,
           scopes: auth.scopes,
+          authMode: auth.authMode,
           token: auth.token,
           creditsUsed: 0,
           assetsGenerated: 0,
           projectId: auth.projectId,
+          projectIds: auth.projectIds,
           surface: 'rest',
         },
-        () => invokeToolRest(name, args)
+        () => {
+          const execute = () => invokeToolRest(name, args, res.locals.toolProfile as ToolProfile);
+          const key = req.headers['idempotency-key'];
+          if (key === undefined) return execute();
+          if (typeof key !== 'string' || !key.trim() || key.length > 256) {
+            return {
+              isError: true,
+              structuredContent: {
+                error: { error_type: 'validation_error', message: 'Invalid Idempotency-Key.' },
+              },
+            };
+          }
+          // Recheck scope on every request, including a cache hit. Bind the
+          // digest to credential project restrictions so replay cannot widen access.
+          const tool = publicToolsForProfile(res.locals.toolProfile as ToolProfile).find(
+            t => t.name === name
+          )!;
+          if (!SCOPE_EXEMPT_TOOLS.has(name) && !hasScope(auth.scopes, tool.scope)) {
+            return {
+              isError: true,
+              structuredContent: {
+                error: { error_type: 'permission_denied', message: 'Insufficient scope.' },
+              },
+            };
+          }
+          return idempotencyCache.run(
+            auth.userId,
+            `rest:${name}`,
+            key,
+            {
+              args,
+              projectId: auth.projectId,
+              projectIds: auth.projectIds?.slice().sort() ?? null,
+              scopes: auth.scopes.slice().sort(),
+              profile: res.locals.toolProfile,
+            },
+            execute,
+            {
+              // Credential bounds + request target isolate keys per project context.
+              projectScope: JSON.stringify([
+                auth.projectId ?? null,
+                typeof args.project_id === 'string' ? args.project_id : null,
+              ]),
+              toolName: name,
+              requiredScope: tool.scope,
+              explicitToolProjectIndependent: PROJECT_INDEPENDENT_TOOLS.has(name),
+              verifyTokenUncached: token => tokenVerifier.verifyAccessTokenUncached(token),
+            }
+          );
+        }
       );
       const status = httpStatusForResult(result);
       if (result.isError) {
@@ -950,6 +1145,29 @@ app.post(
         res.status(status).json(result);
       }
     } catch (err) {
+      if (
+        err instanceof IdempotencyConflictError ||
+        err instanceof IdempotencyCapacityError ||
+        err instanceof IdempotencyInputError ||
+        err instanceof IdempotencyAccessError ||
+        err instanceof IdempotencyAccessUnavailableError
+      ) {
+        res.status(err.status).json({
+          error: {
+            error_type:
+              err instanceof IdempotencyCapacityError
+                ? 'rate_limited'
+                : err instanceof IdempotencyAccessError
+                  ? 'permission_denied'
+                  : err instanceof IdempotencyAccessUnavailableError
+                    ? 'upstream_error'
+                    : 'validation_error',
+            code: err.code,
+            message: err.message,
+          },
+        });
+        return;
+      }
       res.status(500).json({
         error: { error_type: 'server_error', message: sanitizeError(err) },
       });
@@ -986,7 +1204,7 @@ app.post('/mcp', (req: express.Request, res: express.Response, next: express.Nex
 
   if (body?.jsonrpc === '2.0' && body.method === 'tools/list') {
     // Public discovery → static catalog WITH real input schemas.
-    buildDiscoveryCatalog(TOOL_PROFILE)
+    buildDiscoveryCatalog(res.locals.toolProfile as ToolProfile)
       .then(tools => {
         res.json({ jsonrpc: '2.0', id: body.id ?? null, result: { tools } });
       })
@@ -996,7 +1214,7 @@ app.post('/mcp', (req: express.Request, res: express.Response, next: express.Nex
           jsonrpc: '2.0',
           id: body.id ?? null,
           result: {
-            tools: publicToolsForProfile(TOOL_PROFILE).map(t => ({
+            tools: publicToolsForProfile(res.locals.toolProfile as ToolProfile).map(t => ({
               name: t.name,
               description: t.description,
               inputSchema: { type: 'object' as const, properties: {} },
@@ -1024,6 +1242,12 @@ app.post('/mcp', (req: express.Request, res: express.Response, next: express.Nex
 app.post('/mcp', async (req: AuthenticatedRequest, res) => {
   const auth = req.auth!;
   const existingSessionId = req.headers['mcp-session-id'] as string | undefined;
+  // The SDK's own timer is disabled (keepAliveMs: 0) for every stream, so a POST
+  // response that streams SSE (a slow tools/call) gets the same response-owned,
+  // frame-aware keepalive as GET. It writes only to text/event-stream responses
+  // and stops itself on the response's finish/close. No `req`: a POST request
+  // emits 'close' as soon as its body is consumed, which would stop it at once.
+  startSseKeepalive(res);
 
   // Parse the already-authenticated MCP envelope only to classify the surface
   // bucket. Tool handlers still enforce their own finer-grained limits.
@@ -1072,10 +1296,12 @@ app.post('/mcp', async (req: AuthenticatedRequest, res) => {
           {
             userId: auth.userId,
             scopes: auth.scopes,
+            authMode: auth.authMode,
             token: auth.token,
             creditsUsed: 0,
             assetsGenerated: 0,
             projectId: auth.projectId,
+            projectIds: auth.projectIds,
           },
           () => entry.transport.handleRequest(req, res, req.body)
         )
@@ -1096,22 +1322,16 @@ app.post('/mcp', async (req: AuthenticatedRequest, res) => {
       return;
     }
 
-    // Fix 1 — per-client session replacement. Derive a stable identity for
-    // the connecting client from the initialize envelope's `clientInfo`
-    // (preferred — protocol-level) or the User-Agent header (fallback). This
-    // is the primary fix for the observed pattern of ~10 sessions
-    // accumulating from what was really one reconnecting client. The actual
-    // dedup-and-close happens inside reserveSessionSlot() below, atomically
-    // with the capacity check (P1 fix) — see the comment on that function.
-    // NEVER replaces a session with activeRequests > 0 (see
-    // findReplaceableClientSessionIds); an in-flight RPC is sacred.
+    // Group by profile and client software for confirmed-dead cleanup only.
+    // A concurrent connection with the same identity must not replace a
+    // healthy session; pending counts and LRU pressure still bound admission.
     type InitEnvelope = { params?: { clientInfo?: { name?: unknown; version?: unknown } } };
     const initBody = req.body as InitEnvelope | InitEnvelope[];
     const initParams = Array.isArray(initBody) ? initBody[0]?.params : initBody?.params;
-    const clientKey = deriveClientKey({
+    const clientKey = `${res.locals.toolProfile as ToolProfile}:${deriveClientKey({
       clientInfo: initParams?.clientInfo,
       userAgent: req.headers['user-agent'],
-    });
+    })}`;
 
     // Serialize admission and reserve a slot before async initialization. The
     // pending counts prevent concurrent connector handshakes from all seeing
@@ -1170,16 +1390,23 @@ app.post('/mcp', async (req: AuthenticatedRequest, res) => {
 
     try {
       // New session — create server + transport
-      const server = new McpServer({
-        name: 'socialneuron',
-        version: MCP_VERSION,
-      });
+      const server = new McpServer(
+        {
+          name: 'socialneuron',
+          version: MCP_VERSION,
+        },
+        {
+          // Connect-time guidance injected by hosts at initialize. Hosted HTTP
+          // registers the MCP Apps, so this variant advertises them.
+          instructions: buildServerInstructions({ appsAvailable: true }),
+        }
+      );
 
       // Apply scope enforcement using per-request scopes
       applyScopeEnforcement(server, () => getRequestScopes() ?? auth.scopes);
       registerAllTools(server, {
         skipScreenshots: true,
-        toolProfile: TOOL_PROFILE,
+        toolProfile: res.locals.toolProfile as ToolProfile,
       });
       registerPrompts(server);
       registerResources(server);
@@ -1187,11 +1414,13 @@ app.post('/mcp', async (req: AuthenticatedRequest, res) => {
       let initializedSessionId: string | null = null;
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
+        keepAliveMs: 0, // GET response owns its single keepalive timer.
         onsessioninitialized: (sessionId: string) => {
           initializedSessionId = sessionId;
           sessions.set(sessionId, {
             transport,
             server,
+            toolProfile: res.locals.toolProfile as ToolProfile,
             lastActivity: Date.now(),
             userId: auth.userId,
             activeRequests: 1, // the initialize RPC itself is in flight — POST accounting, correct
@@ -1219,10 +1448,12 @@ app.post('/mcp', async (req: AuthenticatedRequest, res) => {
           {
             userId: auth.userId,
             scopes: auth.scopes,
+            authMode: auth.authMode,
             token: auth.token,
             creditsUsed: 0,
             assetsGenerated: 0,
             projectId: auth.projectId,
+            projectIds: auth.projectIds,
           },
           () => transport.handleRequest(req, res, req.body)
         );
@@ -1300,14 +1531,13 @@ app.get('/mcp', authenticateRequest, async (req: AuthenticatedRequest, res) => {
 
   // Fix 2 — dead-stream detection. StreamableHTTPServerTransport's Node
   // wrapper hands this response to @hono/node-server (getRequestListener),
-  // which fully owns the body pipe from here on — writing an app-level
-  // heartbeat comment directly to `res` would race the SDK's own writes and
-  // risks corrupting SSE framing, so that's not available here (confirmed by
-  // reading dist/esm/server/streamableHttp.js — no raw-write hook is
-  // exposed). Instead: (a) enable TCP keepalive on the underlying socket so
+  // which owns the body pipe. Uncoordinated raw writes can split SDK frames.
+  // startSseKeepalive observes those writes and emits only at complete frame
+  // boundaries, after SSE headers, with no pending backpressure. The SDK's
+  // own timer is disabled above. Also: (a) enable TCP keepalive on the socket so
   // the OS starts probing a genuinely dead peer well sooner than its own
   // (very long, often multi-minute-to-hour) default idle timeout, and
-  // (b) listen — never write — for a broken-pipe-class error on the raw
+  // (b) listen for a broken-pipe-class error on the raw
   // req/res. That's a distinct signal from a normal client-initiated stream
   // close (which is expected under Streamable HTTP's reconnect/resumability
   // model and must NOT tear the session down) — only a confirmed error
@@ -1324,7 +1554,13 @@ app.get('/mcp', authenticateRequest, async (req: AuthenticatedRequest, res) => {
     if (deadStreamHandled) return;
     deadStreamHandled = true;
     entry.streamDead = true;
-    logOperationalError('SSE stream broken-pipe (peer confirmed gone)', err);
+    // Expected client disconnect/replacement under Streamable HTTP's
+    // reconnect model — informational, not an error (an internal tracking item, #2435).
+    // Unexpected transport failures still route through logOperationalError.
+    console.info(
+      `[MCP HTTP] SSE stream broken-pipe (peer confirmed gone): ${sanitizeError(err)} ` +
+        `reason=peer-gone expected=true`
+    );
     // The GET/SSE stream and a POST tool-call are SEPARATE requests on the
     // same session: a broken pipe on only this stream must not tear down the
     // transport while a POST is still running — that would lose its response
@@ -1339,6 +1575,7 @@ app.get('/mcp', authenticateRequest, async (req: AuthenticatedRequest, res) => {
       );
     }
   };
+  const stopKeepalive = startSseKeepalive(res, undefined, req);
   res.once('error', onDeadStream);
   req.once('error', onDeadStream);
 
@@ -1349,10 +1586,12 @@ app.get('/mcp', authenticateRequest, async (req: AuthenticatedRequest, res) => {
       {
         userId: req.auth!.userId,
         scopes: req.auth!.scopes,
+        authMode: req.auth!.authMode,
         token: req.auth!.token,
         creditsUsed: 0,
         assetsGenerated: 0,
         projectId: req.auth!.projectId,
+        projectIds: req.auth!.projectIds,
       },
       () => entry.transport.handleRequest(req, res)
     );
@@ -1361,6 +1600,7 @@ app.get('/mcp', authenticateRequest, async (req: AuthenticatedRequest, res) => {
     // and, worse, could fire onDeadStream for an unrelated later error on a
     // reused/pooled socket. Only touch streamOpen if the session is still
     // present (a broken-pipe error may have already closed/removed it).
+    stopKeepalive();
     res.removeListener('error', onDeadStream);
     req.removeListener('error', onDeadStream);
     if (sessions.has(sessionId)) entry.streamOpen = false;
@@ -1394,23 +1634,36 @@ app.delete('/mcp', authenticateRequest, async (req: AuthenticatedRequest, res) =
   res.status(200).json({ status: 'session_closed' });
 });
 
+// Unknown REST paths must stay machine-readable; Express's default 404 is HTML.
+app.use('/v1', (req, res) => {
+  res
+    .status(404)
+    .json(
+      buildAgentError(
+        'endpoint_not_found',
+        'No Social Neuron REST endpoint matches this request.',
+        [
+          'Inspect https://mcp.socialneuron.com/v1/openapi.json for supported operations.',
+          'Inspect https://mcp.socialneuron.com/v1/tools for the public tool catalog.',
+        ],
+        { method: req.method, path: `/v1${req.path}` }
+      )
+    );
+});
+
 // ── Global error handler (catches errors SDK swallows) ──────────────
 app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   logOperationalError('Unhandled Express error', err);
   if (res.headersSent) return;
-  // body-parser raises a 413 (entity.too.large) when the JSON body exceeds the
-  // configured limit — surface it as 413, not a generic 500.
-  const e = err as Error & {
-    status?: number;
-    statusCode?: number;
-    type?: string;
-  };
-  const status = e.status ?? e.statusCode;
-  if (status === 413 || e.type === 'entity.too.large') {
-    res.status(413).json({
-      error: 'payload_too_large',
-      error_description: 'Request body exceeds the allowed JSON limit.',
-    });
+  // Body-parser client errors (oversized or malformed JSON) are 4xx, not
+  // exceptions — answered without a Sentry capture (#3385: parse failures
+  // were 500 + captureException noise, and body-parser errors carry the raw
+  // body as an own property the extras serializer would ship).
+  const bodyParserResponse = classifyBodyParserError(
+    err as Error & { status?: number; statusCode?: number; type?: string }
+  );
+  if (bodyParserResponse) {
+    res.status(bodyParserResponse.status).json(bodyParserResponse.body);
     return;
   }
   captureException(err, { tags: { boundary: 'express_error_handler' } });

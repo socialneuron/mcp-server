@@ -1,8 +1,16 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import {
+  acquireWait,
+  createWaitWindow,
+  isTransientFailure,
+  MAX_CONCURRENT_WAITS_PER_USER,
+  pausePoll,
+} from '../lib/long-poll.js';
+import { toolError } from '../lib/tool-error.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
-import { getDefaultProjectId, getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
+import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
 
 const PLATFORM_ENUM = [
   'youtube',
@@ -12,12 +20,23 @@ const PLATFORM_ENUM = [
   'linkedin',
   'facebook',
   'threads',
-  'bluesky',
-  'shopify',
-  'etsy',
 ] as const;
 
 type Platform = (typeof PLATFORM_ENUM)[number];
+
+/**
+ * Host tool-call limits are short: claude.ai and Desktop stop at 240 s, and some
+ * hosts stop near 60 s. Return before that, with a message that says to call
+ * again, so the caller sees a useful result and not a host timeout.
+ */
+const DEFAULT_WAIT_SECONDS = 50;
+
+/** Link lifetime from the server's own expiry, so the text can't outlive a TTL change. */
+function linkLifetimeLabel(expiresAt: string, now = Date.now()): string | null {
+  const remainingMs = Date.parse(expiresAt) - now;
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return null;
+  return `~${Math.max(1, Math.round(remainingMs / 60_000))} minutes`;
+}
 
 interface ConnectedAccountRow {
   id: string;
@@ -47,11 +66,6 @@ function findActiveAccounts(
   });
 }
 
-// Cap concurrent in-flight `wait_for_connection` long-polls per user (see the
-// handler below). Keyed by user ID; the entry is removed when the count hits 0.
-const MAX_CONCURRENT_WAITS_PER_USER = 3;
-const inFlightWaitsByUser = new Map<string, number>();
-
 export function registerConnectionTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   // start_platform_connection — mint a single-use deep link the user clicks
@@ -63,10 +77,9 @@ export function registerConnectionTools(server: McpServer): void {
       'deep link the user opens in a browser to complete the one-time OAuth handshake on ' +
       'socialneuron.com. This is NOT another OAuth in Claude — platform connections require a ' +
       'browser session because the social platforms (Meta, Google, TikTok) only accept callbacks ' +
-      'on socialneuron.com. After the user clicks the link and approves on the platform, call ' +
-      '`wait_for_connection` to detect completion. Link expires in 2 minutes; mint a new one if ' +
-      'needed. Use `list_connected_accounts` first to check whether the platform is already ' +
-      'connected before calling this.',
+      'on socialneuron.com. `wait_for_connection` detects when the user has approved on the ' +
+      'platform. The result states when the link expires; mint a new one only after that. ' +
+      '`list_connected_accounts` shows whether the platform is already connected.',
     {
       platform: z
         .enum(PLATFORM_ENUM)
@@ -199,7 +212,9 @@ export function registerConnectionTools(server: McpServer): void {
               'Ask the user to open this link in a browser and click "Connect" on the platform:',
               `  ${data.deep_link}`,
               '',
-              `Link expires at: ${data.expires_at} (~2 minutes).`,
+              `Link expires at: ${data.expires_at}${
+                linkLifetimeLabel(data.expires_at) ? ` (${linkLifetimeLabel(data.expires_at)})` : ''
+              }.`,
               '',
               'After they approve, call `wait_for_connection` with the same platform to confirm.',
               'This is a one-time browser setup — not another OAuth flow inside Claude.',
@@ -218,9 +233,10 @@ export function registerConnectionTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'wait_for_connection',
-    'Poll until a platform connection becomes active. Use after `start_platform_connection` ' +
-      'while the user completes the browser OAuth flow. Returns when the account row appears ' +
-      'with status=active, or when the timeout elapses. Default timeout 120s, max 600s.',
+    'Poll until a platform connection becomes active, while the user completes the browser ' +
+      'OAuth flow started by `start_platform_connection`. Returns when the account row appears ' +
+      'with status=active, or when the timeout elapses. Default timeout 50s, max 600s; ' +
+      'if it times out while the user is still connecting, call it again.',
     {
       platform: z.enum(PLATFORM_ENUM).describe('Platform to wait for.'),
       project_id: z
@@ -235,7 +251,7 @@ export function registerConnectionTools(server: McpServer): void {
         .min(5)
         .max(600)
         .optional()
-        .describe('How long to wait, in seconds. Default 120.'),
+        .describe(`How long to wait, in seconds. Default ${DEFAULT_WAIT_SECONDS}.`),
       poll_interval_s: z
         .number()
         .min(2)
@@ -247,37 +263,25 @@ export function registerConnectionTools(server: McpServer): void {
         .optional()
         .describe('Response format. Default: text.'),
     },
-    async ({ platform, project_id, timeout_s, poll_interval_s, response_format }) => {
+    async ({ platform, project_id, timeout_s, poll_interval_s, response_format }, extra) => {
       const format = response_format ?? 'text';
       const startedAt = Date.now();
-      const timeoutMs = (timeout_s ?? 120) * 1000;
+      const timeoutMs = (timeout_s ?? DEFAULT_WAIT_SECONDS) * 1000;
       const intervalMs = (poll_interval_s ?? 5) * 1000;
       const deadline = startedAt + timeoutMs;
 
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
+        return toolError(
+          'validation_error',
+          projectResolution.error ?? 'An explicit project_id is required.'
+        );
+      }
+      const resolvedProjectId = projectResolution.projectId;
       const userId = await getDefaultUserId();
       const rl = checkRateLimit('read', `wait_for_connection:${userId}`);
       if (!rl.allowed) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Rate limit exceeded. Retry in ~${rl.retryAfter}s.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-      const resolvedProjectId = project_id ?? (await getDefaultProjectId()) ?? undefined;
-      if (!resolvedProjectId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'A project_id is required to wait for a connection. Use the same project_id used to start the OAuth flow.',
-            },
-          ],
-          isError: true,
-        };
+        return toolError('rate_limited', `Rate limit exceeded. Retry in ~${rl.retryAfter}s.`);
       }
 
       // Bound how many long-polls a single user can hold open at once. Each wait
@@ -285,27 +289,20 @@ export function registerConnectionTools(server: McpServer): void {
       // poll, so without this cap one authenticated user could open many
       // concurrent waits and amplify one accepted call into a flood of backend
       // connected-accounts calls.
-      const activeWaits = inFlightWaitsByUser.get(userId) ?? 0;
-      if (activeWaits >= MAX_CONCURRENT_WAITS_PER_USER) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text:
-                `Too many concurrent \`wait_for_connection\` calls (max ${MAX_CONCURRENT_WAITS_PER_USER}). ` +
-                'Let an existing wait finish, or poll `list_connected_accounts` instead.',
-            },
-          ],
-          isError: true,
-        };
+      const releaseWait = acquireWait(userId);
+      if (!releaseWait) {
+        return toolError(
+          'rate_limited',
+          `Too many concurrent wait_for_connection calls (max ${MAX_CONCURRENT_WAITS_PER_USER}). Let an existing wait finish, or poll list_connected_accounts instead.`
+        );
       }
-      inFlightWaitsByUser.set(userId, activeWaits + 1);
+      const window = createWaitWindow(deadline, extra?.signal);
 
       try {
         let attempts = 0;
-        while (Date.now() < deadline) {
+        while (window.remaining() > 0 && !window.signal.aborted) {
           attempts++;
-          const { data, error } = await callEdgeFunction<{
+          const { data, error, failure } = await callEdgeFunction<{
             success: boolean;
             accounts: ConnectedAccountRow[];
             error?: string;
@@ -316,8 +313,21 @@ export function registerConnectionTools(server: McpServer): void {
               projectId: resolvedProjectId,
               project_id: resolvedProjectId,
             },
-            { timeoutMs: 10_000 }
+            { timeoutMs: Math.min(10_000, window.remaining()), signal: window.signal }
           );
+          if (window.remaining() <= 0 || window.signal.aborted) break;
+          if (error && failure && !isTransientFailure(failure)) {
+            return toolError(
+              failure.kind === 'http' && (failure.status === 401 || failure.status === 403)
+                ? 'permission_denied'
+                : failure.kind === 'http' && failure.status === 400
+                  ? 'validation_error'
+                  : failure.kind === 'http' && failure.status === 404
+                    ? 'not_found'
+                    : 'upstream_error',
+              'The connection status request was refused. Check the account and project before retrying.'
+            );
+          }
 
           if (!error && data?.success) {
             const foundAccounts = findActiveAccounts(
@@ -420,49 +430,35 @@ export function registerConnectionTools(server: McpServer): void {
           // Wait before next poll, but never sleep past the deadline.
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
-          await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, remaining)));
+          await pausePoll(
+            Math.min(
+              Math.max(intervalMs, failure?.kind === 'http' ? (failure.retryAfterMs ?? 0) : 0),
+              remaining
+            ),
+            window.signal
+          );
         }
 
+        if (extra?.signal?.aborted)
+          return toolError('upstream_error', 'Connection wait cancelled.');
         const message =
-          `${platform} did not connect within ${timeout_s ?? 120}s (${attempts} polls). ` +
-          'The user may not have completed the browser OAuth yet, or the link expired. ' +
-          'Mint a new link with `start_platform_connection` and try again, or have the user ' +
-          'go directly to socialneuron.com/settings/connections.';
+          `${platform} did not connect within ${timeout_s ?? DEFAULT_WAIT_SECONDS}s (${attempts} polls). ` +
+          'The user may still be connecting: call `wait_for_connection` again. ' +
+          'Mint a new link with `start_platform_connection` only if the link has expired, or have ' +
+          'the user go directly to socialneuron.com/settings/connections.';
 
-        if (format === 'json') {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: JSON.stringify(
-                  {
-                    connected: false,
-                    platform,
-                    project_id: resolvedProjectId,
-                    attempts,
-                    timed_out: true,
-                    message,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-            isError: true,
-          };
-        }
-
-        return {
-          content: [{ type: 'text' as const, text: message }],
-          isError: true,
-        };
+        return toolError('not_found', message, {
+          details: {
+            connected: false,
+            platform,
+            project_id: resolvedProjectId,
+            attempts,
+            timed_out: true,
+          },
+        });
       } finally {
-        const remainingWaits = (inFlightWaitsByUser.get(userId) ?? 1) - 1;
-        if (remainingWaits <= 0) {
-          inFlightWaitsByUser.delete(userId);
-        } else {
-          inFlightWaitsByUser.set(userId, remainingWaits);
-        }
+        releaseWait();
+        window.dispose();
       }
     }
   );

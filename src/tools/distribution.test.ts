@@ -4,7 +4,6 @@ import { registerDistributionTools } from './distribution.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { getDefaultProjectId, getDefaultUserId } from '../lib/supabase.js';
 import { MCP_VERSION } from '../lib/version.js';
-import { z } from 'zod';
 
 // Stub SSRF so tests against fictional hosts (example.com variants, r2-signed.example.com)
 // don't actually resolve DNS. Individual tests override for rejection cases.
@@ -48,6 +47,12 @@ describe('distribution tools', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // clearAllMocks only clears call history; queued mockResolvedValueOnce values
+    // survive and can leak into later tests when validation exits early.
+    mockCallEdge.mockReset();
+    mockGetUserId.mockReset();
+    mockGetProjectId.mockReset();
+    mockCallEdge.mockResolvedValue({ data: null, error: null });
     mockGetUserId.mockResolvedValue('user-1');
     mockGetProjectId.mockResolvedValue('11111111-1111-4111-8111-111111111111');
     server = createMockServer();
@@ -95,7 +100,7 @@ describe('distribution tools', () => {
     it('normalizes platform names to capitalized convention', async () => {
       mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['YouTube', 'TikTok']));
       mockCallEdge.mockResolvedValueOnce({
-        data: { success: true, results: {}, scheduledAt: '2026-03-01T12:00:00Z' },
+        data: { success: true, results: {}, scheduledAt: '2027-03-01T12:00:00Z' },
         error: null,
       });
 
@@ -123,12 +128,127 @@ describe('distribution tools', () => {
     });
 
     // =========================================================================
+    // confirm_resend_after_unknown: a resend after an unknown outcome
+    // =========================================================================
+    describe('confirm_resend_after_unknown', () => {
+      const EARLIER_ID = '22222222-2222-4222-8222-222222222222';
+      const sendWith = async (extra: Record<string, unknown>) => {
+        mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
+        mockCallEdge.mockResolvedValueOnce({
+          data: { success: true, results: {}, scheduledAt: '2027-03-01T12:00:00Z' },
+          error: null,
+        });
+        await server.getHandler('schedule_post')!({
+          media_url: 'https://example.com/video.mp4',
+          caption: 'Sample caption',
+          platforms: ['tiktok'],
+          auto_rehost: false,
+          ...extra,
+        });
+        return mockCallEdge.mock.calls[1][1] as Record<string, unknown>;
+      };
+
+      it('sends no confirmResendAfterUnknown key when the input is absent', async () => {
+        const body = await sendWith({});
+        expect(body).not.toHaveProperty('confirmResendAfterUnknown');
+      });
+
+      it('sends no confirmResendAfterUnknown key when the input is false', async () => {
+        const body = await sendWith({ confirm_resend_after_unknown: false });
+        expect(body).not.toHaveProperty('confirmResendAfterUnknown');
+      });
+
+      it('sends confirmResendAfterUnknown as the boolean true when the input is true', async () => {
+        const body = await sendWith({ confirm_resend_after_unknown: true });
+        expect(body.confirmResendAfterUnknown).toBe(true);
+      });
+
+      it('a confirmed resend derives a different idempotency key than the plain request', async () => {
+        const plain = await sendWith({});
+        mockCallEdge.mockReset();
+        mockGetUserId.mockResolvedValue('user-1');
+        mockGetProjectId.mockResolvedValue('11111111-1111-4111-8111-111111111111');
+        const confirmed = await sendWith({ confirm_resend_after_unknown: true });
+        expect(confirmed.idempotencyKey).not.toBe(plain.idempotencyKey);
+      });
+
+      it('declares an optional boolean input that is described as user-confirmed only', () => {
+        const call = (server.tool as any).mock.calls.find(
+          (c: unknown[]) => c[0] === 'schedule_post'
+        );
+        const field = call[2].confirm_resend_after_unknown;
+        expect(field).toBeDefined();
+        expect(field.safeParse(undefined).success).toBe(true);
+        expect(field.safeParse(true).success).toBe(true);
+        expect(field.safeParse('true').success).toBe(false);
+        expect(field.description).toMatch(/only after the user/i);
+        expect(field.description).toMatch(/never on your own initiative/i);
+      });
+
+      it('surfaces a refused resend with message, earlier post id and next steps', async () => {
+        mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
+        mockCallEdge.mockResolvedValueOnce({
+          data: null,
+          error: `POSSIBLE_DUPLICATE_OUTCOME_UNKNOWN: An earlier post with this content has an unknown outcome and may already be live (post ${EARLIER_ID}).`,
+          failure: { kind: 'http', status: 409 },
+        });
+        const result = await server.getHandler('schedule_post')!({
+          media_url: 'https://example.com/video.mp4',
+          caption: 'Sample caption',
+          platforms: ['tiktok'],
+          auto_rehost: false,
+        });
+        const text = result.content[0].text as string;
+        expect(result.isError).toBe(true);
+        expect(text).toContain('may already be live');
+        expect(text).toContain(EARLIER_ID);
+        expect(text).toMatch(/check the platform/i);
+        expect(text).toContain('confirm_resend_after_unknown=true');
+        expect(text).not.toMatch(/^Failed to schedule post/);
+      });
+
+      it('reads the earlier post id from structured failure details when present', async () => {
+        mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
+        mockCallEdge.mockResolvedValueOnce({
+          data: null,
+          error: 'POSSIBLE_DUPLICATE_OUTCOME_UNKNOWN: An earlier post may already be live.',
+          failure: { kind: 'http', status: 409, details: { earlier_post_id: EARLIER_ID } },
+        });
+        const result = await server.getHandler('schedule_post')!({
+          media_url: 'https://example.com/video.mp4',
+          caption: 'Sample caption',
+          platforms: ['tiktok'],
+          auto_rehost: false,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain(EARLIER_ID);
+      });
+
+      it('leaves other server errors as a generic failure', async () => {
+        mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
+        mockCallEdge.mockResolvedValueOnce({
+          data: null,
+          error: 'SOME_OTHER_CODE: nope',
+          failure: { kind: 'http', status: 409 },
+        });
+        const result = await server.getHandler('schedule_post')!({
+          media_url: 'https://example.com/video.mp4',
+          caption: 'Sample caption',
+          platforms: ['tiktok'],
+          auto_rehost: false,
+        });
+        expect(result.content[0].text).toContain('Failed to schedule post');
+        expect(result.content[0].text).not.toContain('confirm_resend_after_unknown');
+      });
+    });
+
+    // =========================================================================
     // account_id/account_ids auto-bind (E3, 2026-07-15)
     // =========================================================================
     it('auto-binds when omitted and exactly one active account exists for the platform', async () => {
       mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
       mockCallEdge.mockResolvedValueOnce({
-        data: { success: true, results: {}, scheduledAt: '2026-03-01T12:00:00Z' },
+        data: { success: true, results: {}, scheduledAt: '2027-03-01T12:00:00Z' },
         error: null,
       });
 
@@ -189,7 +309,7 @@ describe('distribution tools', () => {
     it('maps snake_case params to camelCase in edge function body', async () => {
       mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['Instagram'], 'proj-123'));
       mockCallEdge.mockResolvedValueOnce({
-        data: { success: true, results: {}, scheduledAt: '2026-03-15T14:00:00Z' },
+        data: { success: true, results: {}, scheduledAt: '2027-03-15T14:00:00Z' },
         error: null,
       });
 
@@ -200,7 +320,7 @@ describe('distribution tools', () => {
         platforms: ['instagram'],
         title: 'My Post',
         hashtags: ['ai', 'social'],
-        schedule_at: '2026-03-15T14:00:00Z',
+        schedule_at: '2027-03-15T14:00:00Z',
         project_id: 'proj-123',
         auto_rehost: false,
       });
@@ -215,16 +335,70 @@ describe('distribution tools', () => {
           platforms: ['Instagram'],
           title: 'My Post',
           hashtags: ['ai', 'social'],
-          scheduledAt: '2026-03-15T14:00:00Z',
+          scheduledAt: '2027-03-15T14:00:00Z',
           projectId: 'proj-123',
         })
       );
     });
 
+    it('accepts the scheduled_at alias (#2601) and forwards it as scheduledAt', async () => {
+      mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['Instagram'], 'proj-123'));
+      mockCallEdge.mockResolvedValueOnce({
+        data: { success: true, results: {}, scheduledAt: '2027-03-15T14:00:00Z' },
+        error: null,
+      });
+
+      const handler = server.getHandler('schedule_post')!;
+      const result = await handler({
+        media_url: 'https://cdn.example.com/img.png',
+        caption: 'Hello world',
+        platforms: ['instagram'],
+        scheduled_at: '2027-03-15T14:00:00Z',
+        project_id: 'proj-123',
+        auto_rehost: false,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const body = mockCallEdge.mock.calls[1][1];
+      expect(body).toEqual(expect.objectContaining({ scheduledAt: '2027-03-15T14:00:00Z' }));
+    });
+
+    it('errors on an unparseable schedule_at instead of publishing immediately (#2601)', async () => {
+      const handler = server.getHandler('schedule_post')!;
+      const result = await handler({
+        media_url: 'https://cdn.example.com/img.png',
+        caption: 'Hello world',
+        platforms: ['instagram'],
+        schedule_at: 'definitely-not-a-date',
+        project_id: 'proj-123',
+        auto_rehost: false,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('not a parseable');
+      expect(mockCallEdge).not.toHaveBeenCalled();
+    });
+
+    it('errors on a past schedule_at instead of publishing immediately (#2601)', async () => {
+      const handler = server.getHandler('schedule_post')!;
+      const result = await handler({
+        media_url: 'https://cdn.example.com/img.png',
+        caption: 'Hello world',
+        platforms: ['instagram'],
+        schedule_at: '2020-01-01T00:00:00Z',
+        project_id: 'proj-123',
+        auto_rehost: false,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('in the past');
+      expect(mockCallEdge).not.toHaveBeenCalled();
+    });
+
     it('forwards YouTube synthetic-media disclosure and idempotency safely', async () => {
       mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['YouTube']));
       mockCallEdge.mockResolvedValueOnce({
-        data: { success: true, results: {}, scheduledAt: '2026-08-15T14:00:00Z' },
+        data: { success: true, results: {}, scheduledAt: '2099-08-15T14:00:00Z' },
         error: null,
       });
 
@@ -234,7 +408,7 @@ describe('distribution tools', () => {
         media_type: 'VIDEO',
         caption: 'Audit upload',
         platforms: ['youtube'],
-        schedule_at: '2026-08-15T14:00:00Z',
+        schedule_at: '2099-08-15T14:00:00Z',
         idempotency_key: 'audit-youtube-20260815',
         platform_metadata: {
           youtube: {
@@ -259,6 +433,7 @@ describe('distribution tools', () => {
       });
       expect(body).not.toHaveProperty('visualGateResult');
       expect(body).not.toHaveProperty('origin');
+      expect(body).not.toHaveProperty(['her', 'mes', 'RunId'].join(''));
     });
 
     it('derives and always sends an idempotency key when none is provided (P1-8)', async () => {
@@ -268,7 +443,7 @@ describe('distribution tools', () => {
       const invoke = async () => {
         mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['YouTube']));
         mockCallEdge.mockResolvedValueOnce({
-          data: { success: true, results: {}, scheduledAt: '2026-08-15T14:00:00Z' },
+          data: { success: true, results: {}, scheduledAt: '2099-08-15T14:00:00Z' },
           error: null,
         });
         const handler = server.getHandler('schedule_post')!;
@@ -277,7 +452,7 @@ describe('distribution tools', () => {
           media_type: 'VIDEO',
           caption: 'Audit upload',
           platforms: ['youtube'],
-          schedule_at: '2026-08-15T14:00:00Z',
+          schedule_at: '2099-08-15T14:00:00Z',
           auto_rehost: false,
         });
         return mockCallEdge.mock.calls[mockCallEdge.mock.calls.length - 1][1] as {
@@ -292,10 +467,251 @@ describe('distribution tools', () => {
       expect(second.idempotencyKey).toBe(first.idempotencyKey);
     });
 
+    it('derives a different key when platform_metadata changes (retry-after-correction)', async () => {
+      const invoke = async (platform_metadata: Record<string, unknown>) => {
+        mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
+        mockCallEdge.mockResolvedValueOnce({
+          data: { success: true, results: {}, scheduledAt: '2099-08-15T14:00:00Z' },
+          error: null,
+        });
+        const handler = server.getHandler('schedule_post')!;
+        await handler({
+          media_url: 'https://cdn.example.com/audit.mp4',
+          media_type: 'VIDEO',
+          caption: 'Audit upload',
+          platforms: ['tiktok'],
+          schedule_at: '2099-08-15T14:00:00Z',
+          auto_rehost: false,
+          platform_metadata,
+        });
+        return (
+          mockCallEdge.mock.calls[mockCallEdge.mock.calls.length - 1][1] as {
+            idempotencyKey: string;
+          }
+        ).idempotencyKey;
+      };
+      const rejected = await invoke({ tiktok: { privacy_status: 'PUBLIC_TO_EVERYONE' } });
+      const corrected = await invoke({ tiktok: { privacy_status: 'SELF_ONLY' } });
+      expect(corrected).not.toBe(rejected);
+      // Key order inside the metadata must not change the key.
+      const a = await invoke({ tiktok: { privacy_status: 'SELF_ONLY', disable_duet: true } });
+      const b = await invoke({ tiktok: { disable_duet: true, privacy_status: 'SELF_ONLY' } });
+      expect(a).toBe(b);
+    });
+
+    describe('job_id / job_ids idempotency key derivation (#5413)', () => {
+      const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
+      const ACCOUNT_ID = '22222222-2222-4222-8222-222222222222';
+      const SCHEDULED_AT = '2099-08-15T14:00:00Z';
+
+      const mockJobSignedMedia = (jobToR2Key: Record<string, string>, sigSuffix: string) => {
+        mockCallEdge.mockImplementation(async (fnName, body) => {
+          if (fnName === 'mcp-data') {
+            const payload = body as { action?: string; jobId?: string; projectId?: string };
+            if (payload.action === 'job-status') {
+              const key =
+                jobToR2Key[payload.jobId ?? ''] ?? `r2://org/default-${payload.jobId}.png`;
+              return {
+                data: { success: true, job: { result_url: key, status: 'completed' } },
+                error: null,
+              };
+            }
+            if (payload.action === 'connected-accounts') {
+              return {
+                data: {
+                  accounts: [
+                    {
+                      id: ACCOUNT_ID,
+                      platform: 'Instagram',
+                      project_id: PROJECT_ID,
+                      username: 'user-ig',
+                      status: 'active',
+                      expires_at: null,
+                      has_refresh_token: true,
+                    },
+                  ],
+                },
+                error: null,
+              };
+            }
+          }
+          if (fnName === 'get-signed-url') {
+            const { r2Key } = body as { r2Key: string };
+            return {
+              data: {
+                signedUrl: `https://r2-signed.example.com/${r2Key}?X-Amz-Signature=${sigSuffix}&X-Amz-Expires=3600`,
+              },
+              error: null,
+            };
+          }
+          if (fnName === 'schedule-post') {
+            return {
+              data: {
+                success: true,
+                scheduledAt: SCHEDULED_AT,
+                results: { Instagram: { success: true, jobId: 'pub-1', postId: 'post-1' } },
+              },
+              error: null,
+            };
+          }
+          return { data: null, error: null };
+        });
+      };
+
+      const callSchedulePostAndCaptureBody = async (args: Record<string, unknown>) => {
+        const handler = server.getHandler('schedule_post')!;
+        const result = await handler({
+          project_id: PROJECT_ID,
+          platforms: ['instagram'],
+          account_id: ACCOUNT_ID,
+          caption: 'Same caption across images',
+          title: 'Same title',
+          scheduled_at: SCHEDULED_AT,
+          platform_metadata: { instagram: { is_ai_generated: true, location: 'NYC' } },
+          ...args,
+        });
+        expect(result.isError).not.toBe(true);
+        const scheduleCalls = mockCallEdge.mock.calls.filter(c => c[0] === 'schedule-post');
+        expect(scheduleCalls.length).toBeGreaterThan(0);
+        return scheduleCalls[scheduleCalls.length - 1][1] as { idempotencyKey: string };
+      };
+
+      it('derives different idempotency keys for different job_id values with identical caption, account, and time', async () => {
+        mockJobSignedMedia(
+          { 'job-img-1': 'r2://org/img1.png', 'job-img-2': 'r2://org/img2.png' },
+          'sig1'
+        );
+        const first = await callSchedulePostAndCaptureBody({ job_id: 'job-img-1' });
+        const second = await callSchedulePostAndCaptureBody({ job_id: 'job-img-2' });
+
+        expect(first.idempotencyKey).toMatch(/^[a-f0-9]{64}$/);
+        expect(second.idempotencyKey).toMatch(/^[a-f0-9]{64}$/);
+        expect(first.idempotencyKey).not.toBe(second.idempotencyKey);
+      });
+
+      it('derives different idempotency keys for different job_ids arrays', async () => {
+        mockJobSignedMedia(
+          {
+            'job-a': 'r2://org/a.png',
+            'job-b': 'r2://org/b.png',
+            'job-c': 'r2://org/c.png',
+          },
+          'sig1'
+        );
+        const first = await callSchedulePostAndCaptureBody({ job_ids: ['job-a', 'job-b'] });
+        const second = await callSchedulePostAndCaptureBody({ job_ids: ['job-a', 'job-c'] });
+        const reordered = await callSchedulePostAndCaptureBody({ job_ids: ['job-b', 'job-a'] });
+
+        expect(first.idempotencyKey).not.toBe(second.idempotencyKey);
+        expect(first.idempotencyKey).not.toBe(reordered.idempotencyKey);
+      });
+
+      it('derives the exact same idempotency key on retry with job_id or job_ids even when signed URLs change', async () => {
+        mockJobSignedMedia({ 'job-img-1': 'r2://org/img1.png' }, 'sig-attempt-1-expires-100');
+        const singleAttempt1 = await callSchedulePostAndCaptureBody({ job_id: 'job-img-1' });
+
+        mockJobSignedMedia({ 'job-img-1': 'r2://org/img1.png' }, 'sig-attempt-2-expires-999');
+        const singleAttempt2 = await callSchedulePostAndCaptureBody({ job_id: 'job-img-1' });
+
+        expect(singleAttempt2.idempotencyKey).toBe(singleAttempt1.idempotencyKey);
+
+        mockJobSignedMedia(
+          { 'job-a': 'r2://org/a.png', 'job-b': 'r2://org/b.png' },
+          'sig-carousel-1'
+        );
+        const carouselAttempt1 = await callSchedulePostAndCaptureBody({
+          job_ids: ['job-a', 'job-b'],
+        });
+
+        mockJobSignedMedia(
+          { 'job-a': 'r2://org/a.png', 'job-b': 'r2://org/b.png' },
+          'sig-carousel-2'
+        );
+        const carouselAttempt2 = await callSchedulePostAndCaptureBody({
+          job_ids: ['job-a', 'job-b'],
+        });
+
+        expect(carouselAttempt2.idempotencyKey).toBe(carouselAttempt1.idempotencyKey);
+      });
+
+      it('allows explicit idempotency_key to override the derived default key for job_id/job_ids', async () => {
+        mockJobSignedMedia({ 'job-img-1': 'r2://org/img1.png' }, 'sig1');
+        const single = await callSchedulePostAndCaptureBody({
+          job_id: 'job-img-1',
+          idempotency_key: 'explicit-override-key-1234',
+        });
+        const carousel = await callSchedulePostAndCaptureBody({
+          job_ids: ['job-a', 'job-b'],
+          idempotency_key: 'explicit-override-key-5678',
+        });
+
+        expect(single.idempotencyKey).toBe('explicit-override-key-1234');
+        expect(carousel.idempotencyKey).toBe('explicit-override-key-5678');
+      });
+
+      it('follows resolvePublishMedia precedence (r2_key over job_id, r2_keys over job_ids), ignores empty job_ids, and keys combined single + collection inputs', async () => {
+        mockJobSignedMedia({}, 'sig1');
+
+        // r2_key overrides job_id in resolvePublishMedia
+        const r2Only = await callSchedulePostAndCaptureBody({ r2_key: 'org/fixed.png' });
+        const r2PlusJobA = await callSchedulePostAndCaptureBody({
+          r2_key: 'org/fixed.png',
+          job_id: 'job-ignored-a',
+        });
+        const r2PlusJobB = await callSchedulePostAndCaptureBody({
+          r2_key: 'org/fixed.png',
+          job_id: 'job-ignored-b',
+        });
+        expect(r2PlusJobA.idempotencyKey).toBe(r2Only.idempotencyKey);
+        expect(r2PlusJobB.idempotencyKey).toBe(r2Only.idempotencyKey);
+
+        // r2_keys overrides job_ids in resolvePublishMedia
+        const r2KeysOnly = await callSchedulePostAndCaptureBody({
+          r2_keys: ['org/1.png', 'org/2.png'],
+        });
+        const r2KeysPlusJobsA = await callSchedulePostAndCaptureBody({
+          r2_keys: ['org/1.png', 'org/2.png'],
+          job_ids: ['job-1', 'job-2'],
+        });
+        const r2KeysPlusJobsB = await callSchedulePostAndCaptureBody({
+          r2_keys: ['org/1.png', 'org/2.png'],
+          job_ids: ['job-3', 'job-4'],
+        });
+        expect(r2KeysPlusJobsA.idempotencyKey).toBe(r2KeysOnly.idempotencyKey);
+        expect(r2KeysPlusJobsB.idempotencyKey).toBe(r2KeysOnly.idempotencyKey);
+
+        // Empty job_ids: [] resolves no collection media and matches omitting job_ids
+        const noMedia = await callSchedulePostAndCaptureBody({});
+        const emptyJobIds = await callSchedulePostAndCaptureBody({ job_ids: [] });
+        expect(emptyJobIds.idempotencyKey).toBe(noMedia.idempotencyKey);
+
+        const r2WithEmptyJobIds = await callSchedulePostAndCaptureBody({
+          r2_key: 'org/fixed.png',
+          job_ids: [],
+        });
+        expect(r2WithEmptyJobIds.idempotencyKey).toBe(r2Only.idempotencyKey);
+
+        // Combining single + collection media includes both channels in the key
+        const combined1 = await callSchedulePostAndCaptureBody({
+          media_url: 'https://cdn.example.com/cover.png',
+          job_ids: ['job-a', 'job-b'],
+          auto_rehost: false,
+        });
+        const combined2 = await callSchedulePostAndCaptureBody({
+          media_url: 'https://cdn.example.com/cover.png',
+          job_ids: ['job-a', 'job-c'],
+          auto_rehost: false,
+        });
+        expect(combined1.idempotencyKey).not.toBe(combined2.idempotencyKey);
+      });
+    });
+
     it('defaults platform AI disclosures on and preserves explicit false', async () => {
-      mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok', 'Instagram', 'YouTube']));
+      mockCallEdge.mockResolvedValueOnce(
+        mockPreflightAccounts(['TikTok', 'Instagram', 'YouTube', 'Twitter'])
+      );
       mockCallEdge.mockResolvedValueOnce({
-        data: { success: true, results: {}, scheduledAt: '2026-08-15T14:00:00Z' },
+        data: { success: true, results: {}, scheduledAt: '2099-08-15T14:00:00Z' },
         error: null,
       });
 
@@ -305,7 +721,7 @@ describe('distribution tools', () => {
         media_type: 'VIDEO',
         caption: 'Audit upload',
         title: 'Audit upload',
-        platforms: ['tiktok', 'instagram', 'youtube'],
+        platforms: ['tiktok', 'instagram', 'youtube', 'twitter'],
         platform_metadata: { instagram: { is_ai_generated: false } },
         auto_rehost: false,
       });
@@ -315,6 +731,57 @@ describe('distribution tools', () => {
       expect(body.platformMetadata.tiktok.useInbox).toBeUndefined();
       expect(body.platformMetadata.instagram.isAiGenerated).toBe(false);
       expect(body.platformMetadata.youtube.containsSyntheticMedia).toBe(true);
+      // X (Twitter) made_with_ai — same default-true-unless-opted-out contract.
+      expect(body.platformMetadata.twitter.isAiGenerated).toBe(true);
+    });
+
+    it('forwards TikTok ai_disclosure_delegated as camelCase platformMetadata', async () => {
+      mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
+      mockCallEdge.mockResolvedValueOnce({
+        data: { success: true, results: {}, scheduledAt: '2099-08-15T14:00:00Z' },
+        error: null,
+      });
+
+      const handler = server.getHandler('schedule_post')!;
+      await handler({
+        media_url: 'https://cdn.example.com/audit.mp4',
+        media_type: 'VIDEO',
+        caption: 'Inbox draft',
+        platforms: ['tiktok'],
+        platform_metadata: {
+          tiktok: {
+            use_inbox: true,
+            is_ai_generated: true,
+            ai_disclosure_delegated: true,
+          },
+        },
+        auto_rehost: false,
+      });
+
+      const body = mockCallEdge.mock.calls[1][1] as Record<string, any>;
+      expect(body.platformMetadata.tiktok.useInbox).toBe(true);
+      expect(body.platformMetadata.tiktok.isAiGenerated).toBe(true);
+      expect(body.platformMetadata.tiktok.aiDisclosureDelegated).toBe(true);
+    });
+
+    it('preserves an explicit X made_with_ai opt-out (platform_metadata.twitter.is_ai_generated: false)', async () => {
+      mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['Twitter']));
+      mockCallEdge.mockResolvedValueOnce({
+        data: { success: true, results: {}, scheduledAt: '2099-08-15T14:00:00Z' },
+        error: null,
+      });
+
+      const handler = server.getHandler('schedule_post')!;
+      await handler({
+        media_url: 'https://cdn.example.com/audit.mp4',
+        caption: 'Human-shot upload',
+        platforms: ['twitter'],
+        platform_metadata: { twitter: { is_ai_generated: false } },
+        auto_rehost: false,
+      });
+
+      const body = mockCallEdge.mock.calls[1][1] as Record<string, any>;
+      expect(body.platformMetadata.twitter.isAiGenerated).toBe(false);
     });
 
     it('rejects ambiguous media instead of bypassing the visual gate with an undefined type', async () => {
@@ -336,13 +803,13 @@ describe('distribution tools', () => {
         data: {
           accounts: [
             {
-              id: 'beta-twitter',
+              id: 'vpn-twitter',
               platform: 'Twitter',
               status: 'active',
               effective_status: 'active',
-              username: 'example-brand-two',
-              created_at: '2026-06-01T00:00:00Z',
-              project_id: 'beta-project',
+              username: 'thevpnmatrix',
+              created_at: '2027-06-01T00:00:00Z',
+              project_id: 'vpn-project',
               expires_at: null,
               has_refresh_token: true,
             },
@@ -354,23 +821,23 @@ describe('distribution tools', () => {
       const handler = server.getHandler('schedule_post')!;
       const result = await handler({
         media_url: 'https://example.com/post.png',
-        caption: 'Beta brand post',
+        caption: 'VPN Matrix post',
         platforms: ['twitter'],
-        project_id: 'beta-project',
+        project_id: 'vpn-project',
         account_id: 'social-neuron-twitter',
         auto_rehost: false,
       });
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('social-neuron-twitter');
-      expect(result.content[0].text).toContain('project_id beta-project');
+      expect(result.content[0].text).toContain('project_id vpn-project');
       expect(mockCallEdge).toHaveBeenCalledTimes(1);
       expect(mockCallEdge).toHaveBeenCalledWith(
         'mcp-data',
         expect.objectContaining({
           action: 'connected-accounts',
-          projectId: 'beta-project',
-          project_id: 'beta-project',
+          projectId: 'vpn-project',
+          project_id: 'vpn-project',
         }),
         expect.any(Object)
       );
@@ -440,7 +907,7 @@ describe('distribution tools', () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
           success: true,
-          scheduledAt: '2026-03-01T12:00:00Z',
+          scheduledAt: '2027-03-01T12:00:00Z',
           results: {
             YouTube: { success: true, jobId: 'j1', postId: 'p1' },
             TikTok: { success: false, error: 'Token expired' },
@@ -461,6 +928,190 @@ describe('distribution tools', () => {
       expect(text).toContain('Post scheduled successfully.');
       expect(text).toContain('YouTube: OK (jobId=j1, postId=p1)');
       expect(text).toContain('TikTok: FAILED - Token expired');
+      expect(result.isError).toBe(false);
+    });
+
+    it('renders the per-platform AI-disclosure receipt when present', async () => {
+      // Pilot feedback 2026-07-28: aiDisclosureAdded:false was read as "no
+      // disclosure happened" — the receipt spells out where it actually went.
+      mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['Instagram', 'YouTube']));
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          scheduledAt: '2027-03-01T12:00:00Z',
+          results: {
+            Instagram: {
+              success: true,
+              jobId: 'j1',
+              postId: 'p1',
+              aiDisclosureAdded: false,
+              aiDisclosure: {
+                schema_version: 1,
+                policy_version: 'article50-2026-08-02-v1',
+                is_ai_generated: true,
+                source_class: 'trained_algorithmic_media',
+                platform_flags: {
+                  platform: 'instagram',
+                  native_flag_name: 'isAiGenerated',
+                  native_flag_value: true,
+                  caption_disclosure_added: false,
+                },
+                c2pa_status: 'skipped',
+                signer_identity: null,
+                validation_result: 'not_run',
+                failure_reason: 'no_embedding_path',
+              },
+            },
+            YouTube: {
+              success: true,
+              jobId: 'j2',
+              postId: 'p2',
+              aiDisclosure: {
+                schema_version: 1,
+                policy_version: 'article50-2026-08-02-v1',
+                is_ai_generated: true,
+                source_class: 'trained_algorithmic_media',
+                platform_flags: {
+                  platform: 'youtube',
+                  native_flag_name: 'containsSyntheticMedia',
+                  native_flag_value: null,
+                  caption_disclosure_added: true,
+                },
+                c2pa_status: 'embedded',
+                signer_identity: null,
+                validation_result: 'not_run',
+                failure_reason: null,
+              },
+            },
+          },
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('schedule_post')!;
+      const result = await handler({
+        media_url: 'https://example.com/v.mp4',
+        caption: 'Cap',
+        platforms: ['instagram', 'youtube'],
+        auto_rehost: false,
+      });
+
+      const text = result.content[0].text;
+      expect(text).toContain('AI disclosure: native flag isAiGenerated=true');
+      expect(text).toContain('caption label not appended');
+      expect(text).toContain('native flag containsSyntheticMedia=not transmitted');
+      expect(text).toContain('caption label appended');
+      expect(text).toContain('c2pa=embedded');
+      expect(result.isError).toBe(false);
+    });
+
+    it('renders delegated-to-user as an in-app TikTok toggle, not a missing caption', async () => {
+      mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          scheduledAt: '2027-03-01T12:00:00Z',
+          results: {
+            TikTok: {
+              success: true,
+              jobId: 'j-tt',
+              postId: 'p-tt',
+              aiDisclosureAdded: false,
+              aiDisclosure: {
+                schema_version: 1,
+                policy_version: 'article50-2026-08-02-v1',
+                is_ai_generated: true,
+                source_class: 'trained_algorithmic_media',
+                platform_flags: {
+                  platform: 'tiktok',
+                  native_flag_name: null,
+                  native_flag_value: null,
+                  caption_disclosure_added: false,
+                  caption_label_decision: 'delegated-to-user',
+                },
+                c2pa_status: 'skipped',
+                signer_identity: null,
+                validation_result: 'not_run',
+                failure_reason: 'inbox_no_caption',
+              },
+            },
+          },
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('schedule_post')!;
+      const result = await handler({
+        media_url: 'https://example.com/v.mp4',
+        caption: 'Cap',
+        platforms: ['tiktok'],
+        auto_rehost: false,
+      });
+
+      const text = result.content[0].text;
+      expect(text).toContain('caption/AI label NOT sent');
+      expect(text).toContain('TikTok inbox mode carries neither');
+      expect(text).toContain('AI-generated content');
+      expect(text).not.toContain(
+        'caption label not appended (already present, opted out, or covered by the native flag)'
+      );
+      expect(result.isError).toBe(false);
+    });
+
+    it('passes the disclosure receipt through structured and json consumers', async () => {
+      mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          scheduledAt: '2027-03-01T12:00:00Z',
+          results: {
+            TikTok: {
+              success: true,
+              jobId: 'j-tt',
+              postId: 'p-tt',
+              aiDisclosureAdded: false,
+              aiDisclosure: {
+                schema_version: 1,
+                policy_version: 'article50-2026-08-02-v1',
+                is_ai_generated: true,
+                source_class: 'trained_algorithmic_media',
+                platform_flags: {
+                  platform: 'tiktok',
+                  native_flag_name: null,
+                  native_flag_value: null,
+                  caption_disclosure_added: false,
+                  caption_label_decision: 'delegated-to-user',
+                },
+                c2pa_status: 'skipped',
+                signer_identity: null,
+                validation_result: 'not_run',
+                failure_reason: 'inbox_no_caption',
+              },
+            },
+          },
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('schedule_post')!;
+      const result = await handler({
+        media_url: 'https://example.com/v.mp4',
+        caption: 'Cap',
+        platforms: ['tiktok'],
+        auto_rehost: false,
+        response_format: 'json',
+      });
+
+      const receipt = (result.structuredContent as { data?: { results?: Record<string, any> } })
+        ?.data?.results?.TikTok?.aiDisclosure;
+      expect(receipt?.platform_flags?.caption_label_decision).toBe('delegated-to-user');
+      const parsed = JSON.parse(result.content[0].text) as {
+        data?: { results?: Record<string, any> };
+      };
+      expect(
+        parsed.data?.results?.TikTok?.aiDisclosure?.platform_flags?.caption_label_decision
+      ).toBe('delegated-to-user');
+      expect(result.content[0].text).toContain('aiDisclosure');
       expect(result.isError).toBe(false);
     });
 
@@ -539,7 +1190,7 @@ describe('distribution tools', () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
           success: true,
-          scheduledAt: '2026-03-01T12:00:00Z',
+          scheduledAt: '2027-03-01T12:00:00Z',
           results: { YouTube: { success: true } },
         },
         error: null,
@@ -579,7 +1230,7 @@ describe('distribution tools', () => {
           .mockResolvedValueOnce({
             data: {
               success: true,
-              scheduledAt: '2026-04-21T14:00:00Z',
+              scheduledAt: '2027-04-21T14:00:00Z',
               results: { YouTube: { success: true, jobId: 'j1', postId: 'p1' } },
             },
             error: null,
@@ -624,7 +1275,7 @@ describe('distribution tools', () => {
           .mockResolvedValueOnce({
             data: {
               success: true,
-              scheduledAt: '2026-04-21T14:00:00Z',
+              scheduledAt: '2027-04-21T14:00:00Z',
               results: { YouTube: { success: true } },
             },
             error: null,
@@ -654,7 +1305,7 @@ describe('distribution tools', () => {
           .mockResolvedValueOnce({
             data: {
               success: true,
-              scheduledAt: '2026-04-21T14:00:00Z',
+              scheduledAt: '2027-04-21T14:00:00Z',
               results: { YouTube: { success: true } },
             },
             error: null,
@@ -769,7 +1420,7 @@ describe('distribution tools', () => {
         mockCallEdge.mockResolvedValueOnce({
           data: {
             success: true,
-            scheduledAt: '2026-04-21T14:00:00Z',
+            scheduledAt: '2027-04-21T14:00:00Z',
             results: { Instagram: { success: true } },
           },
           error: null,
@@ -827,7 +1478,7 @@ describe('distribution tools', () => {
           .mockResolvedValueOnce({
             data: {
               success: true,
-              scheduledAt: '2026-04-21T14:00:00Z',
+              scheduledAt: '2027-04-21T14:00:00Z',
               results: { YouTube: { success: true, jobId: 'j1', postId: 'p1' } },
             },
             error: null,
@@ -879,7 +1530,7 @@ describe('distribution tools', () => {
           .mockResolvedValueOnce({
             data: {
               success: true,
-              scheduledAt: '2026-04-21T14:00:00Z',
+              scheduledAt: '2027-04-21T14:00:00Z',
               results: { YouTube: { success: true } },
             },
             error: null,
@@ -907,7 +1558,7 @@ describe('distribution tools', () => {
           .mockResolvedValueOnce({
             data: {
               success: true,
-              scheduledAt: '2026-04-21T14:00:00Z',
+              scheduledAt: '2027-04-21T14:00:00Z',
               results: { YouTube: { success: true } },
             },
             error: null,
@@ -929,119 +1580,6 @@ describe('distribution tools', () => {
           { timeoutMs: 30_000 }
         );
       });
-
-      it('parses and forwards TikTok delegated disclosure input', async () => {
-        mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
-        mockCallEdge.mockResolvedValueOnce({
-          data: { success: true, results: {}, scheduledAt: '2099-08-15T14:00:00Z' },
-          error: null,
-        });
-
-        const rawArgs = {
-          media_url: 'https://example.com/audit.mp4',
-          media_type: 'VIDEO',
-          caption: 'Inbox draft',
-          platforms: ['tiktok'],
-          platform_metadata: {
-            tiktok: {
-              use_inbox: true,
-              is_ai_generated: true,
-              ai_disclosure_delegated: true,
-            },
-          },
-          auto_rehost: false,
-        };
-        const registration = server.tool.mock.calls.find(
-          call => call[0] === 'schedule_post'
-        );
-        expect(registration).toBeDefined();
-        const parsedArgs = z.object(registration![2]).parse(rawArgs);
-        expect(parsedArgs.platform_metadata.tiktok.ai_disclosure_delegated).toBe(true);
-        const result = await server.getHandler('schedule_post')!(parsedArgs);
-
-        expect(result.isError).toBe(false);
-        expect(mockCallEdge.mock.calls[1][1]).toEqual(
-          expect.objectContaining({
-            platformMetadata: {
-              tiktok: {
-                useInbox: true,
-                isAiGenerated: true,
-                aiDisclosureDelegated: true,
-              },
-            },
-          })
-        );
-      });
-
-      it('renders all disclosure receipt decisions and preserves them in JSON/structured output', async () => {
-        mockCallEdge.mockResolvedValueOnce(
-          mockPreflightAccounts(['TikTok', 'Instagram', 'YouTube', 'Twitter'])
-        );
-        const receipt = (
-          decision: 'caption-applied' | 'suppressed-native-covers' | 'delegated-to-user' | null,
-          native: string | null,
-          value: boolean | null
-        ) => ({
-          schema_version: 1,
-          policy_version: 'article50-fixture-v1',
-          is_ai_generated: true,
-          source_class: 'trained_algorithmic_media',
-          platform_flags: {
-            platform: 'fixture',
-            native_flag_name: native,
-            native_flag_value: value,
-            caption_disclosure_added: decision === 'caption-applied',
-            caption_label_decision: decision,
-          },
-          c2pa_status: 'embedded',
-          signer_identity: null,
-          validation_result: 'not_run',
-          failure_reason: null,
-        });
-        mockCallEdge.mockResolvedValueOnce({
-          data: {
-            success: true,
-            scheduledAt: '2099-08-15T14:00:00Z',
-            results: {
-              TikTok: { success: true, aiDisclosure: receipt('delegated-to-user', null, null) },
-              Instagram: { success: true, aiDisclosure: receipt('suppressed-native-covers', 'isAiGenerated', true) },
-              YouTube: { success: true, aiDisclosure: receipt('caption-applied', null, null) },
-              Twitter: { success: true, aiDisclosure: receipt(null, null, null) },
-            },
-          },
-          error: null,
-        });
-
-        const textResult = await server.getHandler('schedule_post')!({
-          media_url: 'https://example.com/audit.mp4',
-          caption: 'Receipt fixture',
-          platforms: ['tiktok', 'instagram', 'youtube', 'twitter'],
-          auto_rehost: false,
-        });
-        expect(textResult.content[0].text).toContain('caption/AI label NOT sent');
-        expect(textResult.content[0].text).toContain('caption label suppressed');
-        expect(textResult.content[0].text).toContain('caption label appended');
-        expect(textResult.content[0].text).toContain('caption label not appended');
-
-        mockCallEdge.mockResolvedValueOnce(mockPreflightAccounts(['TikTok']));
-        mockCallEdge.mockResolvedValueOnce({
-          data: {
-            success: true,
-            scheduledAt: '2099-08-15T14:00:00Z',
-            results: { TikTok: { success: true, aiDisclosure: receipt('delegated-to-user', null, null) } },
-          },
-          error: null,
-        });
-        const jsonResult = await server.getHandler('schedule_post')!({
-          media_url: 'https://example.com/audit.mp4',
-          caption: 'Receipt fixture',
-          platforms: ['tiktok'],
-          response_format: 'json',
-          auto_rehost: false,
-        });
-        expect(jsonResult.structuredContent).toBeDefined();
-        expect(JSON.stringify(jsonResult.structuredContent)).toContain('delegated-to-user');
-      });
     });
   });
 
@@ -1060,7 +1598,7 @@ describe('distribution tools', () => {
               project_id: '11111111-1111-4111-8111-111111111111',
               status: 'active',
               username: 'mychan',
-              created_at: '2026-01-10T00:00:00Z',
+              created_at: '2027-01-10T00:00:00Z',
             },
           ],
         },
@@ -1076,6 +1614,113 @@ describe('distribution tools', () => {
       );
     });
 
+    it('surfaces the bridge rail + upgrade nudge without any disconnect language', async () => {
+      // 2026-08-04: bridge (Composio) IG accounts can upgrade to native by
+      // reconnecting. The nudge must make clear the bridge keeps working —
+      // live accounts are never disconnected by the migration.
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          accounts: [
+            {
+              id: 'a1',
+              platform: 'Instagram',
+              project_id: '11111111-1111-4111-8111-111111111111',
+              status: 'active',
+              username: 'bridgeacct',
+              created_at: '2027-01-10T00:00:00Z',
+              connection_rail: 'bridge',
+              upgrade_available: true,
+            },
+            {
+              id: 'a2',
+              platform: 'YouTube',
+              project_id: '11111111-1111-4111-8111-111111111111',
+              status: 'active',
+              username: 'nativechan',
+              created_at: '2027-01-10T00:00:00Z',
+              connection_rail: 'native',
+              upgrade_available: false,
+            },
+          ],
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('list_connected_accounts')!;
+      const result = await handler({});
+      const text = result.content[0].text;
+      expect(text).toContain('rail=bridge — reconnect to upgrade to the native rail');
+      expect(text).toContain('the bridge keeps working until then');
+      // Native rows carry no rail note.
+      expect(text).not.toContain('nativechan | id=a2 | rail');
+      // Structured content passes the fields through for programmatic callers.
+      const accounts = (result.structuredContent as any)?.data?.accounts ?? [];
+      expect(accounts[0].connection_rail).toBe('bridge');
+      expect(accounts[0].upgrade_available).toBe(true);
+      expect(accounts[1].connection_rail).toBe('native');
+    });
+
+    it('keeps connection_rail and upgrade_available in the json text consumer', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          accounts: [
+            {
+              id: 'a1',
+              platform: 'Instagram',
+              project_id: '11111111-1111-4111-8111-111111111111',
+              status: 'active',
+              username: 'bridgeacct',
+              created_at: '2027-01-10T00:00:00Z',
+              connection_rail: 'bridge',
+              upgrade_available: true,
+            },
+          ],
+        },
+        error: null,
+      });
+
+      const result = await server.getHandler('list_connected_accounts')!({
+        response_format: 'json',
+      });
+      const parsed = JSON.parse(result.content[0].text) as {
+        data?: { accounts?: Array<Record<string, unknown>> };
+      };
+      expect(parsed.data?.accounts?.[0]?.connection_rail).toBe('bridge');
+      expect(parsed.data?.accounts?.[0]?.upgrade_available).toBe(true);
+      expect(result.content[0].text).toContain('"connection_rail": "bridge"');
+      expect(result.content[0].text).toContain('"upgrade_available": true');
+    });
+
+    it('does not invent connection_rail when the backend omits it', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          accounts: [
+            {
+              id: 'a1',
+              platform: 'YouTube',
+              project_id: '11111111-1111-4111-8111-111111111111',
+              status: 'active',
+              username: 'nativechan',
+              created_at: '2027-01-10T00:00:00Z',
+            },
+          ],
+        },
+        error: null,
+      });
+
+      const result = await server.getHandler('list_connected_accounts')!({
+        response_format: 'json',
+      });
+      const parsed = JSON.parse(result.content[0].text) as {
+        data?: { accounts?: Array<Record<string, unknown>> };
+      };
+      expect(parsed.data?.accounts?.[0]).not.toHaveProperty('connection_rail');
+      expect(parsed.data?.accounts?.[0]).not.toHaveProperty('upgrade_available');
+    });
+
     it('returns lowercase platform names in output', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
@@ -1087,7 +1732,7 @@ describe('distribution tools', () => {
               project_id: '11111111-1111-4111-8111-111111111111',
               status: 'active',
               username: 'mychannel',
-              created_at: '2026-01-15T10:00:00Z',
+              created_at: '2027-01-15T10:00:00Z',
             },
             {
               id: 'a2',
@@ -1095,7 +1740,7 @@ describe('distribution tools', () => {
               project_id: '11111111-1111-4111-8111-111111111111',
               status: 'active',
               username: 'tikuser',
-              created_at: '2026-02-01T08:00:00Z',
+              created_at: '2027-02-01T08:00:00Z',
             },
           ],
         },
@@ -1117,13 +1762,13 @@ describe('distribution tools', () => {
           success: true,
           accounts: [
             {
-              id: 'beta-x',
+              id: 'vpn-x',
               platform: 'Twitter',
               status: 'active',
               effective_status: 'active',
-              username: 'example-brand-two',
-              created_at: '2026-06-01T00:00:00Z',
-              project_id: 'beta-project',
+              username: 'thevpnmatrix',
+              created_at: '2027-06-01T00:00:00Z',
+              project_id: 'vpn-project',
               expires_at: null,
               has_refresh_token: true,
             },
@@ -1133,21 +1778,21 @@ describe('distribution tools', () => {
       });
 
       const handler = server.getHandler('list_connected_accounts')!;
-      const result = await handler({ project_id: 'beta-project' });
+      const result = await handler({ project_id: 'vpn-project' });
 
       expect(mockCallEdge).toHaveBeenCalledWith(
         'mcp-data',
         expect.objectContaining({
           action: 'connected-accounts',
-          projectId: 'beta-project',
-          project_id: 'beta-project',
+          projectId: 'vpn-project',
+          project_id: 'vpn-project',
         })
       );
       const text = result.content[0].text;
-      expect(text).toContain('1 connected account(s) for project beta-project');
-      expect(text).toContain('twitter: example-brand-two');
-      expect(text).toContain('id=beta-x');
-      expect(text).toContain('project_id=beta-project');
+      expect(text).toContain('1 connected account(s) for project vpn-project');
+      expect(text).toContain('twitter: thevpnmatrix');
+      expect(text).toContain('id=vpn-x');
+      expect(text).toContain('project_id=vpn-project');
     });
 
     it('returns "No connected accounts" message when empty', async () => {
@@ -1187,7 +1832,7 @@ describe('distribution tools', () => {
               project_id: '11111111-1111-4111-8111-111111111111',
               status: 'active',
               username: 'brand',
-              created_at: '2026-07-14T00:00:00Z',
+              created_at: '2027-07-14T00:00:00Z',
               access_token: 'must-not-leak',
               refresh_token: 'must-not-leak-either',
               provider_diagnostics: { raw: true },
@@ -1206,99 +1851,6 @@ describe('distribution tools', () => {
       expect(text).not.toContain('provider_diagnostics');
       expect(result.structuredContent).toBeDefined();
     });
-
-    it('preserves bridge rail metadata, including false upgrade availability', async () => {
-      mockCallEdge.mockResolvedValueOnce({
-        data: {
-          success: true,
-          accounts: [
-            {
-              id: 'bridge-account',
-              platform: 'Instagram',
-              status: 'active',
-              username: 'fixture-brand',
-              created_at: '2026-09-22T00:00:00Z',
-              project_id: '11111111-1111-4111-8111-111111111111',
-              connection_rail: 'bridge',
-              upgrade_available: false,
-            },
-          ],
-        },
-        error: null,
-      });
-
-      const result = await server.getHandler('list_connected_accounts')!({});
-      expect(result.content[0].text).toContain('rail=bridge');
-      expect(result.content[0].text).not.toContain('reconnect to upgrade');
-      expect(result.structuredContent).toMatchObject({
-        data: {
-          accounts: [
-            expect.objectContaining({
-              connection_rail: 'bridge',
-              upgrade_available: false,
-            }),
-          ],
-        },
-      });
-    });
-
-    it('does not invent absent rail fields and renders the optional upgrade nudge', async () => {
-      mockCallEdge.mockResolvedValueOnce({
-        data: {
-          success: true,
-          accounts: [
-            {
-              id: 'native-account',
-              platform: 'YouTube',
-              status: 'active',
-              username: 'fixture-native',
-              created_at: '2026-09-22T00:00:00Z',
-              project_id: '11111111-1111-4111-8111-111111111111',
-              upgrade_available: true,
-            },
-            {
-              id: 'plain-account',
-              platform: 'TikTok',
-              status: 'active',
-              username: 'fixture-plain',
-              created_at: '2026-09-22T00:00:00Z',
-              project_id: '11111111-1111-4111-8111-111111111111',
-            },
-            {
-              id: 'bare-account',
-              platform: 'LinkedIn',
-              status: 'active',
-              username: 'fixture-bare',
-              created_at: '2026-09-22T00:00:00Z',
-              project_id: '11111111-1111-4111-8111-111111111111',
-            },
-          ],
-        },
-        error: null,
-      });
-
-      const result = await server.getHandler('list_connected_accounts')!({});
-      expect(result.content[0].text).not.toContain('rail=bridge');
-      expect(result.content[0].text).not.toContain('reconnect to upgrade');
-      expect(result.structuredContent).toMatchObject({
-        data: {
-          accounts: [
-            expect.objectContaining({ id: 'native-account', upgrade_available: true }),
-            expect.objectContaining({ id: 'plain-account' }),
-            expect.objectContaining({ id: 'bare-account' }),
-          ],
-        },
-      });
-      const structuredAccounts = (
-        result.structuredContent as { data: { accounts: Array<Record<string, unknown>> } }
-      ).data.accounts;
-      expect(structuredAccounts).toHaveLength(3);
-      for (const account of structuredAccounts) {
-        expect(account.connection_rail).toBeUndefined();
-      }
-      expect(structuredAccounts[1].upgrade_available).toBeUndefined();
-      expect(structuredAccounts[2].upgrade_available).toBeUndefined();
-    });
   });
 
   // =========================================================================
@@ -1316,9 +1868,9 @@ describe('distribution tools', () => {
               status: 'published',
               title: 'My Video',
               external_post_id: 'yt-123',
-              published_at: '2026-02-08T12:00:00Z',
+              published_at: '2027-02-08T12:00:00Z',
               scheduled_at: null,
-              created_at: '2026-02-07T10:00:00Z',
+              created_at: '2027-02-07T10:00:00Z',
             },
           ],
         },
@@ -1361,9 +1913,9 @@ describe('distribution tools', () => {
               status: 'published',
               title: 'Published Video',
               external_post_id: null,
-              published_at: '2026-02-10T00:00:00Z',
+              published_at: '2027-02-10T00:00:00Z',
               scheduled_at: null,
-              created_at: '2026-02-09T00:00:00Z',
+              created_at: '2027-02-09T00:00:00Z',
             },
             {
               id: '2',
@@ -1372,8 +1924,8 @@ describe('distribution tools', () => {
               title: 'Scheduled Post',
               external_post_id: null,
               published_at: null,
-              scheduled_at: '2026-02-15T09:00:00Z',
-              created_at: '2026-02-09T00:00:00Z',
+              scheduled_at: '2027-02-15T09:00:00Z',
+              created_at: '2027-02-09T00:00:00Z',
             },
             {
               id: '3',
@@ -1383,7 +1935,7 @@ describe('distribution tools', () => {
               external_post_id: null,
               published_at: null,
               scheduled_at: null,
-              created_at: '2026-02-08T00:00:00Z',
+              created_at: '2027-02-08T00:00:00Z',
             },
             {
               id: '4',
@@ -1393,7 +1945,7 @@ describe('distribution tools', () => {
               external_post_id: null,
               published_at: null,
               scheduled_at: null,
-              created_at: '2026-02-08T00:00:00Z',
+              created_at: '2027-02-08T00:00:00Z',
             },
           ],
         },
@@ -1408,6 +1960,230 @@ describe('distribution tools', () => {
       expect(text).toContain('[SCHEDULED] [Instagram] Scheduled Post');
       expect(text).toContain('[DRAFT] [TikTok] Draft Clip');
       expect(text).toContain('[FAILED] [Twitter] Failed Tweet');
+    });
+
+    it('surfaces a failed or truncated Instagram first comment (#4524)', async () => {
+      const row = {
+        platform: 'instagram',
+        status: 'published',
+        external_post_id: null,
+        published_at: '2027-02-10T00:00:00Z',
+        scheduled_at: null,
+        created_at: '2027-02-09T00:00:00Z',
+      };
+      const posts = [
+        {
+          ...row,
+          id: 'a',
+          title: 'Failed Comment',
+          first_comment_status: 'failed',
+          first_comment_error_code: 'rate_limited',
+        },
+        { ...row, id: 'b', title: 'Cut Comment', first_comment_status: 'truncated' },
+        { ...row, id: 'c', title: 'Fine Comment', first_comment_status: 'posted' },
+        {
+          ...row,
+          id: 'd',
+          title: 'Odd Values',
+          first_comment_status: 'bogus',
+          first_comment_error_code: 'raw provider text',
+        },
+      ];
+      mockCallEdge.mockResolvedValueOnce({ data: { success: true, posts }, error: null });
+      const handler = server.getHandler('list_recent_posts')!;
+      const text = (await handler({})).content[0].text as string;
+      expect(text).toContain('Failed Comment (2027-02-10) | first comment failed (rate_limited)');
+      expect(text).toContain('Cut Comment (2027-02-10) | first comment truncated');
+      expect(text).not.toMatch(/Fine Comment.*first comment/);
+      expect(text).not.toMatch(/Odd Values.*first comment/);
+      expect(text).not.toContain('raw provider text');
+
+      mockCallEdge.mockResolvedValueOnce({ data: { success: true, posts }, error: null });
+      const json = await handler({ response_format: 'json' });
+      const out = json.structuredContent.data.posts;
+      expect(out[0]).toMatchObject({
+        first_comment_status: 'failed',
+        first_comment_error_code: 'rate_limited',
+      });
+      expect(out[1].first_comment_status).toBe('truncated');
+      expect(out[1]).not.toHaveProperty('first_comment_error_code');
+      expect(out[2].first_comment_status).toBe('posted');
+      expect(out[3]).not.toHaveProperty('first_comment_status');
+      expect(out[3]).not.toHaveProperty('first_comment_error_code');
+    });
+
+    describe('unknown publish outcome', () => {
+      const base = {
+        platform: 'tiktok',
+        external_post_id: null,
+        published_at: null,
+        scheduled_at: null,
+        created_at: '2027-02-09T00:00:00Z',
+      };
+      const run = async (posts: unknown[], args: Record<string, unknown> = {}) => {
+        mockCallEdge.mockResolvedValueOnce({ data: { success: true, posts }, error: null });
+        return server.getHandler('list_recent_posts')!(args);
+      };
+
+      it('reports a failed post with an ambiguous_publish reason as outcome unknown', async () => {
+        const posts = [
+          {
+            ...base,
+            id: 'u1',
+            status: 'failed',
+            title: 'Sample A',
+            failure_reason: 'ambiguous_publish: platform did not confirm',
+          },
+        ];
+        const json = await run(posts, { response_format: 'json' });
+        expect(json.structuredContent.data.posts[0]).toMatchObject({
+          status: 'failed',
+          outcome: 'unknown',
+          may_be_live: true,
+        });
+        const text = (await run(posts)).content[0].text as string;
+        expect(text).toContain('[FAILED] [tiktok] Sample A');
+        expect(text).toContain('may already be live on tiktok');
+        expect(text).toMatch(/check tiktok before posting the same content again/i);
+        expect(text).toMatch(/only resend if the user confirms it is not there/i);
+      });
+
+      it('reads the reason from metadata.error when failure_reason is absent', async () => {
+        const json = await run(
+          [
+            {
+              ...base,
+              id: 'u2',
+              status: 'failed',
+              title: 'B',
+              metadata: { error: 'ambiguous_publish: x' },
+            },
+          ],
+          { response_format: 'json' }
+        );
+        expect(json.structuredContent.data.posts[0]).toMatchObject({
+          outcome: 'unknown',
+          may_be_live: true,
+        });
+      });
+
+      it('accepts an Error: or [tag] prefix, any case, and surrounding whitespace', async () => {
+        const reasons = [
+          'Error: ambiguous_publish: x',
+          '  [publish] AMBIGUOUS_PUBLISH: x',
+          '[worker] Error: ambiguous_publish: x',
+        ];
+        const posts = reasons.map((failure_reason, i) => ({
+          ...base,
+          id: `p${i}`,
+          status: 'failed',
+          title: `T${i}`,
+          failure_reason,
+        }));
+        const json = await run(posts, { response_format: 'json' });
+        for (const post of json.structuredContent.data.posts) {
+          expect(post.outcome).toBe('unknown');
+        }
+      });
+
+      it('leaves an ordinary failure that mentions the word mid-sentence unchanged', async () => {
+        const posts = [
+          {
+            ...base,
+            id: 'o1',
+            status: 'failed',
+            title: 'Plain failure',
+            failure_reason: 'upload rejected, see note about ambiguous_publish: later',
+          },
+        ];
+        const json = await run(posts, { response_format: 'json' });
+        const post = json.structuredContent.data.posts[0];
+        expect(post).not.toHaveProperty('outcome');
+        expect(post).not.toHaveProperty('may_be_live');
+        const text = (await run(posts)).content[0].text as string;
+        expect(text).not.toMatch(/may already be live/i);
+      });
+
+      it('leaves a published post unchanged even if a stale reason is attached', async () => {
+        const posts = [
+          {
+            ...base,
+            id: 'ok1',
+            status: 'published',
+            title: 'Fine',
+            published_at: '2027-02-10T00:00:00Z',
+            failure_reason: 'ambiguous_publish: x',
+          },
+        ];
+        const json = await run(posts, { response_format: 'json' });
+        expect(json.structuredContent.data.posts[0]).not.toHaveProperty('outcome');
+        const text = (await run(posts)).content[0].text as string;
+        expect(text).toContain('[OK] [tiktok] Fine');
+        expect(text).not.toMatch(/may already be live/i);
+      });
+
+      it('honours a marker the server already computed', async () => {
+        const json = await run(
+          [
+            {
+              ...base,
+              id: 's1',
+              status: 'failed',
+              title: 'S',
+              outcome: 'unknown',
+              may_be_live: true,
+            },
+          ],
+          { response_format: 'json' }
+        );
+        expect(json.structuredContent.data.posts[0]).toMatchObject({
+          outcome: 'unknown',
+          may_be_live: true,
+        });
+      });
+
+      it('ignores a server marker on a post that is not failed or is malformed', async () => {
+        const json = await run(
+          [
+            {
+              ...base,
+              id: 's2',
+              status: 'published',
+              title: 'P',
+              outcome: 'unknown',
+              may_be_live: true,
+            },
+            {
+              ...base,
+              id: 's3',
+              status: 'failed',
+              title: 'Q',
+              outcome: 'other',
+              may_be_live: true,
+            },
+          ],
+          { response_format: 'json' }
+        );
+        for (const post of json.structuredContent.data.posts) {
+          expect(post).not.toHaveProperty('outcome');
+        }
+      });
+
+      it('never relays the raw failure reason', async () => {
+        const json = await run(
+          [
+            {
+              ...base,
+              id: 'r1',
+              status: 'failed',
+              title: 'R',
+              failure_reason: 'ambiguous_publish: internal-detail-xyz',
+            },
+          ],
+          { response_format: 'json' }
+        );
+        expect(JSON.stringify(json)).not.toContain('internal-detail-xyz');
+      });
     });
 
     it('returns empty message with correct lookback days', async () => {
@@ -1436,7 +2212,7 @@ describe('distribution tools', () => {
               external_post_id: null,
               published_at: null,
               scheduled_at: '2099-07-14T12:00:00Z',
-              created_at: '2026-07-14T00:00:00Z',
+              created_at: '2027-07-14T00:00:00Z',
               caption: 'private caption not requested',
               user_id: 'private-user-id',
               metadata: { provider_task_id: 'private-provider-id' },
@@ -1521,12 +2297,43 @@ describe('distribution tools', () => {
       safetyData?: { data: any; error: any },
       updateData?: { data: any; error: any }
     ) {
+      // The approvals backend stores each post as submitted in original_post.
+      // Rows that do not set one explicitly get a copy of the matching stored
+      // plan post — what submitting an unchanged plan for approval produces.
+      const storedPosts: Array<Record<string, unknown>> =
+        planData.data?.plan?.plan_payload?.posts ?? [];
+      const withOriginalPosts = (response: { data: any; error: any }) => {
+        const items = response?.data?.items;
+        if (!Array.isArray(items)) return response;
+        return {
+          ...response,
+          data: {
+            ...response.data,
+            items: items.map((item: Record<string, unknown>) => {
+              if ('original_post' in item) return item;
+              const stored = storedPosts.find(post => post.id === item.post_id);
+              return stored ? { ...item, original_post: structuredClone(stored) } : item;
+            }),
+          },
+        };
+      };
       mockCallEdge.mockImplementation(async (fn: string, body: any) => {
         if (fn === 'mcp-data' && body.action === 'get-content-plan') {
           return planData;
         }
+        // The server's claim feature is switched off in these tests, so every
+        // assertion below is the behaviour before the claim path existed.
+        if (fn === 'mcp-data' && body.action === 'plan-schedule-claim') {
+          return {
+            data: null,
+            error: 'Backend request failed (HTTP 503).',
+            failure: { kind: 'http', status: 503, code: 'plan_schedule_disabled' },
+          };
+        }
         if (fn === 'mcp-data' && body.action === 'list-plan-approvals') {
-          return approvalsData ?? { data: { success: true, items: [] }, error: null };
+          return withOriginalPosts(
+            approvalsData ?? { data: { success: true, items: [] }, error: null }
+          );
         }
         if (fn === 'mcp-data' && body.action === 'content-safety-settings') {
           return (
@@ -1565,8 +2372,14 @@ describe('distribution tools', () => {
           return {
             data: {
               success: true,
-              results: { Twitter: { success: true, postId: 'post-1', jobId: 'job-1' } },
-              scheduledAt: '2026-03-20T10:00:00Z',
+              results: {
+                Twitter: {
+                  success: true,
+                  postId: '88888888-8888-4888-8888-888888888888',
+                  jobId: 'job-1',
+                },
+              },
+              scheduledAt: '2027-03-20T10:00:00Z',
             },
             error: null,
           };
@@ -1605,21 +2418,21 @@ describe('distribution tools', () => {
           id: 'day1-twitter-1',
           caption: 'Approved post caption with enough content to pass baseline checks.',
           platform: 'twitter',
-          schedule_at: '2026-03-20T10:00:00Z',
+          schedule_at: '2027-03-20T10:00:00Z',
           hashtags: ['#one'],
         },
         {
           id: 'day1-linkedin-1',
           caption: 'Original edited caption that should be replaced by edited_post.',
           platform: 'linkedin',
-          schedule_at: '2026-03-20T12:00:00Z',
+          schedule_at: '2027-03-20T12:00:00Z',
           hashtags: ['#two'],
         },
         {
           id: 'day1-facebook-1',
           caption: 'Rejected post should never be sent to schedule-post.',
           platform: 'facebook',
-          schedule_at: '2026-03-20T14:00:00Z',
+          schedule_at: '2027-03-20T14:00:00Z',
           hashtags: ['#three'],
         },
       ];
@@ -1686,7 +2499,7 @@ describe('distribution tools', () => {
                     id: 'p1',
                     caption: 'A caption long enough to pass baseline validation checks.',
                     platform: 'twitter',
-                    schedule_at: '2026-03-20T10:00:00Z',
+                    schedule_at: '2027-03-20T10:00:00Z',
                   },
                 ],
               },
@@ -1727,7 +2540,7 @@ describe('distribution tools', () => {
                     id: 'p1',
                     caption: 'A caption long enough to pass baseline validation checks.',
                     platform: 'twitter',
-                    schedule_at: '2026-03-20T10:00:00Z',
+                    schedule_at: '2027-03-20T10:00:00Z',
                   },
                 ],
               },
@@ -1769,7 +2582,7 @@ describe('distribution tools', () => {
                     id: 'day1-twitter-1',
                     caption: 'Pending post',
                     platform: 'twitter',
-                    schedule_at: '2026-03-20T10:00:00Z',
+                    schedule_at: '2027-03-20T10:00:00Z',
                   },
                 ],
               },
@@ -1815,7 +2628,7 @@ describe('distribution tools', () => {
                   id: 'day1-twitter-1',
                   caption: 'High quality caption with clear CTA for audience growth.',
                   platform: 'twitter',
-                  schedule_at: '2026-03-20T10:00:00Z',
+                  schedule_at: '2027-03-20T10:00:00Z',
                 },
               ],
             },
@@ -1844,6 +2657,517 @@ describe('distribution tools', () => {
           connectedAccountIds: { Twitter: 'twitter-account-1' },
         })
       );
+    });
+
+    describe('approval binding', () => {
+      const PLAN_ID = '66666666-6666-4666-8666-666666666666';
+      const PROJECT_ID = '11111111-1111-1111-1111-111111111111';
+
+      function storedPlan(posts: Array<Record<string, unknown>>, status = 'draft') {
+        return {
+          data: {
+            success: true,
+            plan: { id: PLAN_ID, project_id: PROJECT_ID, status, plan_payload: { posts } },
+          },
+          error: null,
+        };
+      }
+
+      function approvals(items: Array<Record<string, unknown>>) {
+        return { data: { success: true, items }, error: null };
+      }
+
+      function schedulePostBodies(): Array<Record<string, unknown>> {
+        return mockCallEdge.mock.calls
+          .filter(call => call[0] === 'schedule-post')
+          .map(call => call[1] as Record<string, unknown>);
+      }
+
+      function scheduleStoredPlan(overrides: Record<string, unknown> = {}) {
+        return server.getHandler('schedule_content_plan')!({
+          plan_id: PLAN_ID,
+          auto_slot: false,
+          dry_run: false,
+          enforce_quality: false,
+          response_format: 'json',
+          ...overrides,
+        });
+      }
+
+      it('refuses an inline plan when the plan_id has approval records', async () => {
+        const approvedPost = {
+          id: 'p1',
+          caption: 'The caption a reviewer approved for this plan.',
+          platform: 'twitter',
+          schedule_at: '2027-03-20T10:00:00Z',
+        };
+        mockPlanEdgeCalls(
+          { data: null, error: 'stored plan must not be loaded' },
+          approvals([
+            { post_id: 'p1', status: 'approved', original_post: approvedPost, edited_post: null },
+          ])
+        );
+
+        const result = await server.getHandler('schedule_content_plan')!({
+          plan: {
+            posts: [{ ...approvedPost, caption: 'A caption nobody approved, swapped in inline.' }],
+          },
+          plan_id: PLAN_ID,
+          auto_slot: false,
+          dry_run: false,
+          enforce_quality: false,
+          response_format: 'json',
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('inline_plan_not_allowed_with_approvals');
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
+
+      it('keeps scheduling an inline plan when its plan_id has no approval records', async () => {
+        mockPlanEdgeCalls({ data: null, error: 'stored plan must not be loaded' }, approvals([]));
+
+        const result = await server.getHandler('schedule_content_plan')!({
+          plan: {
+            posts: [
+              {
+                id: 'p1',
+                caption: 'An inline post for a plan with no approval workflow.',
+                platform: 'twitter',
+                schedule_at: '2027-03-20T10:00:00Z',
+              },
+            ],
+          },
+          plan_id: PLAN_ID,
+          auto_slot: false,
+          dry_run: false,
+          enforce_quality: false,
+          response_format: 'json',
+        });
+
+        expect(result.isError).toBe(false);
+        const bodies = schedulePostBodies();
+        expect(bodies).toHaveLength(1);
+        expect(bodies[0]).toEqual(
+          expect.objectContaining({
+            caption: 'An inline post for a plan with no approval workflow.',
+            planId: PLAN_ID,
+          })
+        );
+      });
+
+      it('refuses an in-review stored plan when no owner approval rows are visible', async () => {
+        const posts = [
+          {
+            id: 'p1',
+            caption: 'A stored post awaiting human approval.',
+            platform: 'twitter',
+            schedule_at: '2027-03-20T10:00:00Z',
+          },
+          {
+            id: 'p2',
+            caption: 'Another stored post awaiting human approval.',
+            platform: 'twitter',
+            schedule_at: '2027-03-20T14:00:00Z',
+          },
+        ];
+        mockPlanEdgeCalls(storedPlan(posts, 'in_review'), approvals([]));
+
+        const result = await scheduleStoredPlan();
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('in_review');
+        expect(result.content[0].text).toContain('approval');
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
+
+      it('keeps legacy draft plans with no approval rows schedulable', async () => {
+        const posts = [
+          {
+            id: 'p1',
+            caption: 'A legacy draft with no approval workflow.',
+            platform: 'twitter',
+            schedule_at: '2027-03-20T10:00:00Z',
+          },
+        ];
+        mockPlanEdgeCalls(storedPlan(posts, 'draft'), approvals([]));
+
+        const result = await scheduleStoredPlan();
+
+        expect(result.isError).toBe(false);
+        expect(schedulePostBodies()).toHaveLength(1);
+      });
+
+      it('still schedules a stored in-review plan after its owned post is approved', async () => {
+        const approvedPost = {
+          id: 'p1',
+          caption: 'The caption the owner submitted and approved.',
+          platform: 'twitter',
+          schedule_at: '2027-03-20T10:00:00Z',
+        };
+        mockPlanEdgeCalls(
+          storedPlan([approvedPost], 'in_review'),
+          approvals([
+            { post_id: 'p1', status: 'approved', original_post: approvedPost, edited_post: null },
+          ])
+        );
+
+        const result = await scheduleStoredPlan();
+
+        expect(result.isError).toBe(false);
+        expect(schedulePostBodies()).toHaveLength(1);
+        expect(schedulePostBodies()[0].caption).toBe(approvedPost.caption);
+      });
+
+      it('refuses the whole batch when approved posts no longer match the approved snapshot', async () => {
+        const captionApproved = {
+          id: 'p1',
+          caption: 'The caption a reviewer approved for this plan.',
+          platform: 'twitter',
+          schedule_at: '2027-03-20T10:00:00Z',
+        };
+        const untouched = {
+          id: 'p2',
+          caption: 'An approved post that was not edited after approval.',
+          platform: 'twitter',
+          schedule_at: '2027-03-20T14:00:00Z',
+        };
+        const slotApproved = {
+          id: 'p3',
+          caption: 'A post approved for one slot and then moved to another.',
+          platform: 'twitter',
+          schedule_at: '2027-03-21T10:00:00Z',
+        };
+        mockPlanEdgeCalls(
+          storedPlan([
+            { ...captionApproved, caption: 'Edited after approval: a caption nobody reviewed.' },
+            untouched,
+            { ...slotApproved, schedule_at: '2027-03-22T10:00:00Z' },
+          ]),
+          approvals([
+            {
+              post_id: 'p1',
+              status: 'approved',
+              original_post: captionApproved,
+              edited_post: null,
+            },
+            { post_id: 'p2', status: 'approved', edited_post: null },
+            { post_id: 'p3', status: 'approved', original_post: slotApproved, edited_post: null },
+          ])
+        );
+
+        const result = await scheduleStoredPlan();
+
+        expect(result.isError).toBe(true);
+        const envelope = JSON.parse(result.content[0].text);
+        expect(envelope.data.refused).toEqual([
+          { post_id: 'p1', reason: 'approval_snapshot_mismatch', fields: ['caption'] },
+          { post_id: 'p3', reason: 'approval_snapshot_mismatch', fields: ['schedule_at'] },
+        ]);
+        // p2 still matches, but nothing is scheduled while any post is refused.
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
+
+      it('schedules an edited post whose fields equal the original plus the partial edit', async () => {
+        mockPlanEdgeCalls(
+          storedPlan([
+            {
+              id: 'p1',
+              caption: 'The caption as first submitted for review.',
+              title: 'Submitted title',
+              platform: 'twitter',
+              schedule_at: '2027-03-20T10:00:00Z',
+              hashtags: ['#submitted'],
+            },
+          ]),
+          approvals([
+            {
+              post_id: 'p1',
+              status: 'edited',
+              edited_post: {
+                caption: 'The caption the reviewer rewrote.',
+                hashtags: ['#reviewed'],
+              },
+            },
+          ])
+        );
+
+        const result = await scheduleStoredPlan();
+
+        expect(result.isError).toBe(false);
+        expect(JSON.parse(result.content[0].text).data.refused).toBeUndefined();
+        const bodies = schedulePostBodies();
+        expect(bodies).toHaveLength(1);
+        expect(bodies[0]).toEqual(
+          expect.objectContaining({
+            caption: 'The caption the reviewer rewrote.',
+            title: 'Submitted title',
+            hashtags: ['#reviewed'],
+            scheduledAt: '2027-03-20T10:00:00Z',
+          })
+        );
+      });
+
+      it('refuses an edited post when a field the edit did not cover changed after approval', async () => {
+        const original = {
+          id: 'p1',
+          caption: 'The caption as first submitted for review.',
+          title: 'Submitted title',
+          platform: 'twitter',
+          schedule_at: '2027-03-20T10:00:00Z',
+        };
+        mockPlanEdgeCalls(
+          storedPlan([{ ...original, title: 'A title changed after the review' }]),
+          approvals([
+            {
+              post_id: 'p1',
+              status: 'edited',
+              original_post: original,
+              edited_post: { caption: 'The caption the reviewer rewrote.' },
+            },
+          ])
+        );
+
+        const result = await scheduleStoredPlan();
+
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0].text).data.refused).toEqual([
+          { post_id: 'p1', reason: 'approval_snapshot_mismatch', fields: ['title'] },
+        ]);
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
+
+      it('fails closed when an approved row carries no snapshot', async () => {
+        mockPlanEdgeCalls(
+          storedPlan([
+            {
+              id: 'p1',
+              caption: 'A post approved before snapshots were recorded.',
+              platform: 'twitter',
+              schedule_at: '2027-03-20T10:00:00Z',
+            },
+          ]),
+          approvals([{ post_id: 'p1', status: 'approved', original_post: {}, edited_post: null }])
+        );
+
+        const result = await scheduleStoredPlan();
+
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0].text).data.refused).toEqual([
+          { post_id: 'p1', reason: 'approval_snapshot_missing', fields: [] },
+        ]);
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
+
+      it('ignores "#" prefixes, whitespace, platform case and empty optional fields', async () => {
+        mockPlanEdgeCalls(
+          storedPlan([
+            {
+              id: 'p1',
+              caption: 'A caption approved with stray whitespace.',
+              platform: 'twitter',
+              schedule_at: '2027-03-20T10:00:00.000Z',
+              hashtags: ['alpha', '#beta'],
+            },
+            {
+              id: 'p2',
+              caption: 'A post approved without a slot, slotted at scheduling time.',
+              platform: 'twitter',
+            },
+          ]),
+          approvals([
+            {
+              post_id: 'p1',
+              status: 'approved',
+              original_post: {
+                id: 'p1',
+                caption: '  A caption approved with stray whitespace.  ',
+                title: '',
+                platform: 'Twitter',
+                media_url: null,
+                schedule_at: '2027-03-20T10:00:00Z',
+                hashtags: ['#alpha', ' beta '],
+              },
+              edited_post: null,
+            },
+            { post_id: 'p2', status: 'approved', edited_post: null },
+          ])
+        );
+
+        const result = await scheduleStoredPlan({ auto_slot: true });
+
+        expect(result.isError).toBe(false);
+        expect(JSON.parse(result.content[0].text).data.refused).toBeUndefined();
+        expect(schedulePostBodies()).toHaveLength(2);
+      });
+
+      it('schedules nothing while one unslotted post is refused, then all once it is restored', async () => {
+        const approvedFirst = {
+          id: 'p1',
+          caption: 'The first unslotted post a reviewer approved.',
+          platform: 'twitter',
+        };
+        const approvedSecond = {
+          id: 'p2',
+          caption: 'The second unslotted post a reviewer approved.',
+          platform: 'twitter',
+        };
+        const approvalRows = [
+          { post_id: 'p1', status: 'approved', original_post: approvedFirst, edited_post: null },
+          { post_id: 'p2', status: 'approved', original_post: approvedSecond, edited_post: null },
+        ];
+        mockPlanEdgeCalls(
+          storedPlan([
+            { ...approvedFirst, caption: 'Edited after approval: a caption nobody reviewed.' },
+            { ...approvedSecond },
+          ]),
+          approvals(approvalRows)
+        );
+
+        const refusedRun = await scheduleStoredPlan({ auto_slot: true });
+
+        expect(refusedRun.isError).toBe(true);
+        expect(JSON.parse(refusedRun.content[0].text).data.refused).toEqual([
+          { post_id: 'p1', reason: 'approval_snapshot_mismatch', fields: ['caption'] },
+        ]);
+        expect(schedulePostBodies()).toHaveLength(0);
+
+        mockCallEdge.mockClear();
+        mockPlanEdgeCalls(
+          storedPlan([{ ...approvedFirst }, { ...approvedSecond }]),
+          approvals(approvalRows)
+        );
+
+        const restoredRun = await scheduleStoredPlan({ auto_slot: true });
+
+        expect(restoredRun.isError).toBe(false);
+        const bodies = schedulePostBodies();
+        expect(bodies.map(body => body.caption)).toEqual([
+          approvedFirst.caption,
+          approvedSecond.caption,
+        ]);
+        expect(bodies.every(body => typeof body.scheduledAt === 'string')).toBe(true);
+      });
+
+      it('lists refusals in a dry run without an error and previews nothing', async () => {
+        const approvedPost = {
+          id: 'p1',
+          caption: 'The caption a reviewer approved for this plan.',
+          platform: 'twitter',
+          schedule_at: '2027-03-20T10:00:00Z',
+        };
+        const untouched = {
+          id: 'p2',
+          caption: 'An approved post that was not edited after approval.',
+          platform: 'twitter',
+          schedule_at: '2027-03-20T14:00:00Z',
+        };
+        mockPlanEdgeCalls(
+          storedPlan([{ ...approvedPost, caption: 'Edited after approval.' }, untouched]),
+          approvals([
+            { post_id: 'p1', status: 'approved', original_post: approvedPost, edited_post: null },
+            { post_id: 'p2', status: 'approved', edited_post: null },
+          ])
+        );
+
+        const result = await scheduleStoredPlan({ dry_run: true });
+
+        expect(result.isError).toBe(false);
+        const envelope = JSON.parse(result.content[0].text);
+        expect(envelope.data.dry_run).toBe(true);
+        expect(envelope.data.refused).toEqual([
+          { post_id: 'p1', reason: 'approval_snapshot_mismatch', fields: ['caption'] },
+        ]);
+        expect(envelope.data.posts).toEqual([]);
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
+
+      it('uses an embedded plan.plan_id as the plan identity when plan_id is omitted', async () => {
+        const approvedPost = {
+          id: 'p1',
+          caption: 'The caption a reviewer approved for this plan.',
+          platform: 'twitter',
+          schedule_at: '2027-03-20T10:00:00Z',
+        };
+        mockPlanEdgeCalls(
+          { data: null, error: 'stored plan must not be loaded' },
+          approvals([
+            { post_id: 'p1', status: 'approved', original_post: approvedPost, edited_post: null },
+          ])
+        );
+
+        const result = await server.getHandler('schedule_content_plan')!({
+          plan: {
+            plan_id: PLAN_ID,
+            posts: [{ ...approvedPost, caption: 'A caption nobody approved, swapped in inline.' }],
+          },
+          auto_slot: false,
+          dry_run: false,
+          enforce_quality: false,
+          response_format: 'json',
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('inline_plan_not_allowed_with_approvals');
+        const approvalLookups = mockCallEdge.mock.calls.filter(
+          call => call[0] === 'mcp-data' && (call[1] as any)?.action === 'list-plan-approvals'
+        );
+        expect(approvalLookups.map(call => (call[1] as any).plan_id)).toEqual([PLAN_ID]);
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
+
+      it('refuses a top-level plan_id that conflicts with the embedded plan.plan_id', async () => {
+        mockPlanEdgeCalls({ data: null, error: 'stored plan must not be loaded' }, approvals([]));
+
+        const result = await server.getHandler('schedule_content_plan')!({
+          plan: {
+            plan_id: '77777777-7777-4777-8777-777777777777',
+            posts: [
+              {
+                id: 'p1',
+                caption: 'An inline post claiming a different plan than the request.',
+                platform: 'twitter',
+                schedule_at: '2027-03-20T10:00:00Z',
+              },
+            ],
+          },
+          plan_id: PLAN_ID,
+          auto_slot: false,
+          dry_run: false,
+          enforce_quality: false,
+          response_format: 'json',
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('plan_id_conflict');
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
+
+      it('refuses an embedded plan.plan_id that is not a plan UUID', async () => {
+        mockPlanEdgeCalls({ data: null, error: 'stored plan must not be loaded' }, approvals([]));
+
+        const result = await server.getHandler('schedule_content_plan')!({
+          plan: {
+            plan_id: 'week-42',
+            posts: [
+              {
+                id: 'p1',
+                caption: 'An inline post with a made-up plan identifier.',
+                platform: 'twitter',
+                schedule_at: '2027-03-20T10:00:00Z',
+              },
+            ],
+          },
+          auto_slot: false,
+          dry_run: false,
+          enforce_quality: false,
+          response_format: 'json',
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('invalid_plan_id');
+        expect(schedulePostBodies()).toHaveLength(0);
+      });
     });
   });
 });

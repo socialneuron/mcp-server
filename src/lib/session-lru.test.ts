@@ -1,3 +1,4 @@
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { describe, expect, it } from 'vitest';
 import {
   deriveClientKey,
@@ -105,12 +106,9 @@ describe('trackInFlightRequest (real POST-tool-call accounting, not source-grep)
       await openSseStream;
     })();
 
-    // While the "stream" is open and there has been no tool-call activity
-    // for a full minute, the session must already look idle and therefore
-    // reap/reclaim/replace-eligible (see isSessionForceReclaimable /
-    // findOldestIdleSessionId / findReplaceableClientSessionIds — all of
-    // which key off activeRequests === 0, with no exception for an open
-    // stream).
+    // An open receive stream does not block pressure-driven LRU reclamation.
+    // It also does not prove the connection is dead: eager same-client cleanup
+    // must preserve it while capacity is available.
     expect(entry.activeRequests).toBe(0);
     expect(isSessionForceReclaimable(entry)).toBe(true);
     expect(findOldestIdleSessionId(new Map([['abandoned-tab-session', entry]]), 'user-1')).toBe(
@@ -122,7 +120,7 @@ describe('trackInFlightRequest (real POST-tool-call accounting, not source-grep)
         'user-1',
         'client:claude-ai@1.0'
       )
-    ).toEqual(['abandoned-tab-session']);
+    ).toEqual([]);
 
     releaseStream();
     await getHandlerSimulation;
@@ -239,7 +237,7 @@ describe('deriveClientKey', () => {
 });
 
 describe('findReplaceableClientSessionIds', () => {
-  it('finds a same-user, same-client IDLE session to replace (the common reconnect case)', () => {
+  it('preserves a healthy idle session belonging to another instance of the same client', () => {
     const sessions = new Map<string, SessionUsage>([
       [
         'old-session',
@@ -252,9 +250,7 @@ describe('findReplaceableClientSessionIds', () => {
       ],
     ]);
 
-    expect(findReplaceableClientSessionIds(sessions, 'user-1', 'client:claude-ai@1.0')).toEqual([
-      'old-session',
-    ]);
+    expect(findReplaceableClientSessionIds(sessions, 'user-1', 'client:claude-ai@1.0')).toEqual([]);
   });
 
   it('never replaces a genuinely in-flight session from the same client, no matter how stale (P0 fix, 2026-07-15)', () => {
@@ -324,26 +320,50 @@ describe('findReplaceableClientSessionIds', () => {
     const sessions = new Map<string, SessionUsage>([
       [
         'other-user',
-        { userId: 'user-2', lastActivity: 1, activeRequests: 0, clientKey: 'client:claude-ai@1.0' },
+        {
+          userId: 'user-2',
+          lastActivity: 1,
+          activeRequests: 0,
+          streamDead: true,
+          clientKey: 'client:claude-ai@1.0',
+        },
       ],
       [
         'other-client',
-        { userId: 'user-1', lastActivity: 1, activeRequests: 0, clientKey: 'client:cursor@1.0' },
+        {
+          userId: 'user-1',
+          lastActivity: 1,
+          activeRequests: 0,
+          streamDead: true,
+          clientKey: 'client:cursor@1.0',
+        },
       ],
     ]);
 
     expect(findReplaceableClientSessionIds(sessions, 'user-1', 'client:claude-ai@1.0')).toEqual([]);
   });
 
-  it('replaces every matching idle session, not just the first (pre-fix accumulation cleanup)', () => {
+  it('reclaims every matching confirmed-dead idle session, not just the first', () => {
     const sessions = new Map<string, SessionUsage>([
       [
         'dup-1',
-        { userId: 'user-1', lastActivity: 1, activeRequests: 0, clientKey: 'client:claude-ai@1.0' },
+        {
+          userId: 'user-1',
+          lastActivity: 1,
+          activeRequests: 0,
+          streamDead: true,
+          clientKey: 'client:claude-ai@1.0',
+        },
       ],
       [
         'dup-2',
-        { userId: 'user-1', lastActivity: 2, activeRequests: 0, clientKey: 'client:claude-ai@1.0' },
+        {
+          userId: 'user-1',
+          lastActivity: 2,
+          activeRequests: 0,
+          streamDead: true,
+          clientKey: 'client:claude-ai@1.0',
+        },
       ],
     ]);
 
@@ -579,5 +599,115 @@ describe('shouldSweepSession — SSE-breaks-while-POST-is-active concurrency (20
     expect(findReplaceableClientSessionIds(sessions, 'user-1', 'client:claude-ai@1.0')).toEqual([
       's1',
     ]);
+  });
+});
+
+describe('independent MCP sessions sharing client software', () => {
+  it.each([
+    { clientInfo: { name: 'openai-mcp (Codex)', version: '1.0.0' } },
+    { userAgent: 'shared-connector/1.0' },
+    {},
+  ])('keeps all six initialized sessions usable before concurrent reads (%j)', async signal => {
+    const clientKey = `openai-review:${deriveClientKey(signal)}`;
+    type Entry = SessionUsage & { transport: WebStandardStreamableHTTPServerTransport };
+    const sessions = new Map<string, Entry>();
+    const transports: WebStandardStreamableHTTPServerTransport[] = [];
+    const sessionIds: string[] = [];
+    const closed: string[] = [];
+    const request = (body: object, sessionId?: string) =>
+      new Request('https://mcp.example.test/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2025-03-26',
+          ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+    try {
+      for (let i = 0; i < 6; i++) {
+        // Exercise the same eager-cleanup decision used by HTTP admission.
+        // Handshakes finish before the first tools/call: no request is active,
+        // but each session belongs to a distinct connection awaiting its turn.
+        for (const id of findReplaceableClientSessionIds(sessions, 'user-1', clientKey)) {
+          const entry = sessions.get(id)!;
+          sessions.delete(id);
+          await entry.transport.close();
+        }
+        const id = `session-${i}`;
+        const transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: () => id,
+        });
+        transports.push(transport);
+        transport.onclose = () => {
+          closed.push(id);
+        };
+        transport.onmessage = message => {
+          if (!('id' in message)) return;
+          void transport.send({
+            jsonrpc: '2.0',
+            id: message.id,
+            result:
+              'method' in message && message.method === 'initialize'
+                ? {
+                    protocolVersion: '2025-03-26',
+                    capabilities: {},
+                    serverInfo: { name: 'fixture', version: '1' },
+                  }
+                : { content: [{ type: 'text', text: id }] },
+          });
+        };
+        await transport.start();
+        const initialized = await transport.handleRequest(
+          request({
+            jsonrpc: '2.0',
+            id: 0,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-03-26',
+              capabilities: {},
+              clientInfo: { name: 'fixture', version: '1' },
+            },
+          })
+        );
+        await initialized.text();
+        sessions.set(id, {
+          transport,
+          userId: 'user-1',
+          clientKey,
+          activeRequests: 0,
+          lastActivity: Date.now(),
+        });
+        sessionIds.push(id);
+      }
+      const replies = await Promise.all(
+        sessionIds.map(async id => {
+          const entry = sessions.get(id);
+          if (!entry) return 'invalid_session'; // HTTP's existing-session lookup
+          return trackInFlightRequest(entry, async () => {
+            const response = await entry.transport.handleRequest(
+              request(
+                {
+                  jsonrpc: '2.0',
+                  id: 1,
+                  method: 'tools/call',
+                  params: { name: 'read', arguments: {} },
+                },
+                id
+              )
+            );
+            return response.text();
+          });
+        })
+      );
+      // Verify returned tool payloads, not just a map size or source text.
+      for (let i = 0; i < sessionIds.length; i++) {
+        expect(replies[i]).toContain(`"text":"${sessionIds[i]}"`);
+      }
+      expect(closed).toEqual([]);
+    } finally {
+      await Promise.all(transports.map(transport => transport.close()));
+    }
   });
 });

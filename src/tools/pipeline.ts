@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { callEdgeFunction } from '../lib/edge-function.js';
+import { toolError } from '../lib/tool-error.js';
 import { sanitizeError } from '../lib/sanitize-error.js';
 import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
 import { evaluateQuality } from '../lib/quality.js';
@@ -41,7 +42,7 @@ export function registerPipelineTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'check_pipeline_readiness',
-    'Pre-flight check before run_content_pipeline. Verifies: sufficient credits for estimated_posts, active OAuth on target platforms, brand profile exists, no stale insights. Returns pass/fail with specific issues to fix before running the pipeline.',
+    'Pre-flight check before a content pipeline run. Verifies: sufficient credits for estimated_posts, active OAuth on target platforms, brand profile exists, no stale insights. Returns pass/fail with specific issues to fix before running the pipeline.',
     {
       project_id: z
         .string()
@@ -125,7 +126,9 @@ export function registerPipelineTools(server: McpServer): void {
           warnings.push('No brand profile found. Content will use generic voice.');
         }
         if (pendingApprovals > 0) {
-          warnings.push(`${pendingApprovals} pending approval(s) from previous runs.`);
+          warnings.push(
+            `${pendingApprovals} planned post(s) are waiting for approval. Review them before adding more.`
+          );
         }
         if (!insightsFresh) {
           warnings.push(
@@ -204,7 +207,7 @@ export function registerPipelineTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'run_content_pipeline',
-    'Run the full content pipeline: research trends → generate plan → quality check → auto-approve → schedule posts. Chains all stages in one call for maximum efficiency. Set dry_run=true to preview the plan without publishing. To schedule posts, set schedule_confirmed=true after the user explicitly approves publishing. Check check_pipeline_readiness first to verify credits, OAuth, and brand profile are ready.',
+    'Run the full content pipeline: research trends → generate plan → quality check → auto-approve → schedule posts. Chains all stages in one call for maximum efficiency. dry_run=true skips scheduling, but still invokes paid generation and persists pipeline/plan data; it is not a no-spend preview. A supplied max_credits ceiling is currently rejected before any work because an authoritative whole-pipeline cost bound is unavailable. To schedule posts, set schedule_confirmed=true after the user explicitly approves publishing. Check check_pipeline_readiness first to verify credits, OAuth, and brand profile are ready.',
     {
       project_id: z
         .string()
@@ -238,8 +241,20 @@ export function registerPipelineTools(server: McpServer): void {
         .describe(
           'Quality score threshold for auto-approval (used in auto/review_low_confidence modes)'
         ),
-      max_credits: z.number().optional().describe('Credit budget cap'),
-      dry_run: z.boolean().default(false).describe('If true, skip scheduling and return plan only'),
+      max_credits: z
+        .number()
+        .finite()
+        .nonnegative()
+        .optional()
+        .describe(
+          'Requested whole-pipeline credit ceiling. Currently unsupported: any supplied ceiling, including zero, fails closed before work begins.'
+        ),
+      dry_run: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Skip scheduling only; paid generation and pipeline/plan persistence still run. Not a no-spend preview.'
+        ),
       schedule_confirmed: z
         .boolean()
         .default(false)
@@ -268,6 +283,15 @@ export function registerPipelineTools(server: McpServer): void {
       skip_stages,
       response_format,
     }) => {
+      // Estimates cannot reserve or cap the aggregate downstream provider charges.
+      // Keep the caller's ceiling intact by refusing before any reads or writes.
+      if (max_credits !== undefined) {
+        return toolError(
+          'policy_block',
+          'pipeline_credit_limit_unsupported: This pipeline cannot enforce an authoritative whole-pipeline credit ceiling. No generation, persistence, or scheduling started. Do not retry without max_credits unless the user explicitly approves uncapped spend. Keep the requested budget; use separately capped supported operations or prepare a no-spend plan in chat.',
+          { details: { reason: 'pipeline_credit_limit_unsupported' } }
+        );
+      }
       const pipelineId = randomUUID();
       const stagesCompleted: string[] = [];
       const stagesSkipped: string[] = [];
@@ -376,7 +400,7 @@ export function registerPipelineTools(server: McpServer): void {
 
         const availableCredits = budgetData?.credits ?? 0;
         const isUnlimited = budgetData?.is_unlimited === true;
-        const creditLimit = max_credits ?? availableCredits;
+        const creditLimit = availableCredits;
 
         if (!isUnlimited && availableCredits < estimatedCost) {
           return {
@@ -391,8 +415,12 @@ export function registerPipelineTools(server: McpServer): void {
         }
         stagesCompleted.push('budget_check');
 
-        // Create pipeline_runs record
-        await callEdgeFunction(
+        // Create pipeline_runs record. A refused or failed create must stop the
+        // run here: the next stage is the paid planning call.
+        const { data: createData, error: createError } = await callEdgeFunction<{
+          success: boolean;
+          error?: string;
+        }>(
           'mcp-data',
           {
             action: 'run-pipeline',
@@ -417,6 +445,19 @@ export function registerPipelineTools(server: McpServer): void {
           },
           { timeoutMs: 10_000 }
         );
+        if (createError || createData?.success !== true) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text:
+                  `Pipeline did not start: ${createError ?? createData?.error ?? 'the run could not be recorded'}. ` +
+                  'Nothing was generated or charged.',
+              },
+            ],
+            isError: true,
+          };
+        }
 
         // Stage 2: Planning (calls AI to generate plan)
         const resolvedTopic = topic ?? source_url ?? 'Content plan';
@@ -496,22 +537,28 @@ export function registerPipelineTools(server: McpServer): void {
         const postsArray = extractJsonArray(rawText);
         const requestedPlatformSet = new Set<Platform>(platforms);
         const maxPosts = platforms.length * days * posts_per_day;
-        const parsedPosts: ContentPlanPost[] = (postsArray ?? []).map((p: any) => ({
-          id: String(p.id ?? randomUUID().slice(0, 8)),
-          day: Number(p.day ?? 1),
-          date: String(p.date ?? ''),
-          platform: String(p.platform ?? '') as Platform,
-          content_type: (p.content_type ?? 'caption') as ContentPlanPost['content_type'],
-          caption: String(p.caption ?? ''),
-          title: p.title ? String(p.title) : undefined,
-          hashtags: Array.isArray(p.hashtags) ? p.hashtags.map(String) : undefined,
-          hook: String(p.hook ?? ''),
-          angle: String(p.angle ?? ''),
-          visual_direction: p.visual_direction ? String(p.visual_direction) : undefined,
-          media_type: p.media_type
-            ? (String(p.media_type) as ContentPlanPost['media_type'])
-            : undefined,
-        }));
+        const usedPostIds = new Set<string>();
+        const parsedPosts: ContentPlanPost[] = (postsArray ?? []).map((p: any) => {
+          let id = String(p.id ?? randomUUID().slice(0, 8));
+          while (usedPostIds.has(id)) id = randomUUID().slice(0, 8);
+          usedPostIds.add(id);
+          return {
+            id,
+            day: Number(p.day ?? 1),
+            date: String(p.date ?? ''),
+            platform: String(p.platform ?? '') as Platform,
+            content_type: (p.content_type ?? 'caption') as ContentPlanPost['content_type'],
+            caption: String(p.caption ?? ''),
+            title: p.title ? String(p.title) : undefined,
+            hashtags: Array.isArray(p.hashtags) ? p.hashtags.map(String) : undefined,
+            hook: String(p.hook ?? ''),
+            angle: String(p.angle ?? ''),
+            visual_direction: p.visual_direction ? String(p.visual_direction) : undefined,
+            media_type: p.media_type
+              ? (String(p.media_type) as ContentPlanPost['media_type'])
+              : undefined,
+          };
+        });
 
         const platformFilteredPosts = parsedPosts.filter(post =>
           requestedPlatformSet.has(post.platform)
@@ -590,7 +637,9 @@ export function registerPipelineTools(server: McpServer): void {
           const endDate = new Date(startDate);
           endDate.setDate(endDate.getDate() + days - 1);
 
-          await callEdgeFunction(
+          const { data: persistedPlan, error: persistError } = await callEdgeFunction<{
+            success?: boolean;
+          }>(
             'mcp-data',
             {
               action: 'run-pipeline',
@@ -615,6 +664,11 @@ export function registerPipelineTools(server: McpServer): void {
             },
             { timeoutMs: 10_000 }
           );
+          if (persistError || persistedPlan?.success === false) {
+            throw new Error(
+              `Plan persistence was rejected: ${sanitizeError(persistError ?? 'mcp-data rejected the write')}`
+            );
+          }
         }
         stagesCompleted.push('persist_plan');
 
@@ -634,7 +688,9 @@ export function registerPipelineTools(server: McpServer): void {
             }));
 
           if (resolvedApprovalRows.length > 0) {
-            await callEdgeFunction(
+            const { data: approvalWrite, error: approvalWriteError } = await callEdgeFunction<{
+              success?: boolean;
+            }>(
               'mcp-data',
               {
                 action: 'run-pipeline',
@@ -643,6 +699,11 @@ export function registerPipelineTools(server: McpServer): void {
               },
               { timeoutMs: 10_000 }
             );
+            if (approvalWriteError || approvalWrite?.success === false) {
+              throw new Error(
+                `Approval queue persistence was rejected: ${sanitizeError(approvalWriteError ?? 'mcp-data rejected the write')}`
+              );
+            }
           }
         }
 
@@ -662,7 +723,9 @@ export function registerPipelineTools(server: McpServer): void {
             }));
 
           if (autoApprovedRows.length > 0) {
-            await callEdgeFunction(
+            const { data: approvalWrite, error: approvalWriteError } = await callEdgeFunction<{
+              success?: boolean;
+            }>(
               'mcp-data',
               {
                 action: 'run-pipeline',
@@ -671,6 +734,11 @@ export function registerPipelineTools(server: McpServer): void {
               },
               { timeoutMs: 10_000 }
             );
+            if (approvalWriteError || approvalWrite?.success === false) {
+              throw new Error(
+                `Approval queue persistence was rejected: ${sanitizeError(approvalWriteError ?? 'mcp-data rejected the write')}`
+              );
+            }
           }
         }
 
@@ -726,8 +794,7 @@ export function registerPipelineTools(server: McpServer): void {
               continue;
             }
             try {
-              // schedule-post requires a `platforms` ARRAY + camelCase keys
-              // (the schedule-post backend function:301,392). Singular
+              // The hosted scheduling contract requires a `platforms` ARRAY + camelCase keys. Singular
               // `platform` / snake_case keys 400 with "At least one platform is required".
               const { error: schedError } = await callEdgeFunction(
                 'schedule-post',
@@ -1071,7 +1138,9 @@ export function registerPipelineTools(server: McpServer): void {
           auto_approved: post.status === 'approved',
         }));
 
-        await callEdgeFunction(
+        const { data: approvalSave, error: approvalSaveError } = await callEdgeFunction<{
+          success?: boolean;
+        }>(
           'mcp-data',
           {
             action: 'auto-approve-plan',
@@ -1082,6 +1151,11 @@ export function registerPipelineTools(server: McpServer): void {
           },
           { timeoutMs: 10_000 }
         );
+        if (approvalSaveError || approvalSave?.success === false) {
+          throw new Error(
+            `Approval result persistence was rejected: ${sanitizeError(approvalSaveError ?? 'mcp-data rejected the write')}`
+          );
+        }
 
         const resultPayload = {
           plan_id,

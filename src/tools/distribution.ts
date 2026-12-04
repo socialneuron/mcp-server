@@ -1,6 +1,7 @@
+import { toolError } from '../lib/tool-error.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { sanitizeError } from '../lib/sanitize-error.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
@@ -21,12 +22,6 @@ import type {
 } from '../types/index.js';
 import { MCP_VERSION } from '../lib/version.js';
 import { resolveConnectedAccountRouting } from '../lib/connected-account-routing.js';
-
-// Zod 4.6 defaults to seconds; existing scheduling clients also send minutes.
-const ScheduleTimestampSchema = z.union([
-  z.string().datetime({ offset: true }),
-  z.string().datetime({ offset: true, precision: -1 }),
-]);
 
 /** Convert snake_case keys to camelCase (one level deep) */
 function snakeToCamel(obj: Record<string, unknown>): Record<string, unknown> {
@@ -90,9 +85,9 @@ const TIKTOK_AUDIT_APPROVED = !['false', '0', 'no'].includes(
  * Mirror of the registry in `constants/platform/capabilities.ts`
  * (PlatformCapability.posting.live === false). Update both files when
  * platform availability changes:
- *   - LinkedIn: deferred per Phase 0.A — no refresh_token at standard
- *     tier (60-day reconnect cycle), Marketing Developer Platform
- *     application required for Page posting.
+ *   - LinkedIn is NOT in this set: personal-profile posting is live
+ *     (registry posting.live true since 2026-06). Page posting
+ *     needs the Community Management API and is not offered.
  *   - Pinterest: Coming Soon — no direct OAuth wired.
  *   - Reddit: research-only via fetch-reddit-trends; no posting API.
  *
@@ -101,7 +96,352 @@ const TIKTOK_AUDIT_APPROVED = !['false', '0', 'no'].includes(
  * Meta App Review is pending. The schedule-post EF will reject for
  * non-tester users at the connection layer.
  */
-const MCP_NOT_LIVE_FOR_POSTING = new Set(['LinkedIn', 'Pinterest', 'Reddit']);
+const MCP_NOT_LIVE_FOR_POSTING = new Set(['Pinterest', 'Reddit']);
+
+/**
+ * LinkedIn link-card (article) posts are not published yet. A LinkedIn post
+ * carrying an article field is refused before anything is scheduled, never
+ * sent without its link. Same words as the schedule-post service; keep the
+ * two strings identical.
+ */
+export const LINKEDIN_LINK_CARD_UNSUPPORTED_TEXT =
+  "LinkedIn link-card posts aren't supported yet. Put the link in the post text instead.";
+/** Same words as the schedule-post service. */
+export const LINKEDIN_VISIBILITY_INVALID_TEXT =
+  'LinkedIn visibility must be PUBLIC or CONNECTIONS.';
+const LINKEDIN_VISIBILITY_VALUES = new Set(['PUBLIC', 'CONNECTIONS']);
+
+/** platform_metadata keys schedule_post understands; others are dropped, as before. */
+export const SCHEDULE_POST_METADATA_KEYS = new Set([
+  'tiktok',
+  'youtube',
+  'facebook',
+  'instagram',
+  'threads',
+  'bluesky',
+  'linkedin',
+  'twitter',
+]);
+
+function presentValue(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  return typeof value === 'string' ? value.trim().length > 0 : true;
+}
+
+/** A LinkedIn metadata field name compared without case, `_` or `-`. */
+function linkedinFieldKey(field: string): string {
+  return field.toLowerCase().replace(/[_-]/g, '');
+}
+
+/**
+ * Fold every spelling of the LinkedIn key (`linkedin`, `LinkedIn`, ...) into
+ * `linkedin`. Any LinkedIn field whose name starts with "article" (compared
+ * without case, `_` or `-`: `article_url`, `articleUrl`, `article_title`, ...)
+ * with a non-blank value is refused with LINKEDIN_LINK_CARD_UNSUPPORTED_TEXT;
+ * a blank one is dropped. `visibility` (PUBLIC or CONNECTIONS, any case) is
+ * matched the same way and sent upper-case; any other value is refused, never
+ * defaulted to public. With `knownKeysOnly`, keys schedule_post does not know
+ * are dropped, as its schema always did.
+ *
+ * Errors (a link-card field, two different visibilities, an unknown
+ * visibility, a non-object entry) are returned only when the post targets
+ * LinkedIn (`targetsLinkedIn`); for any other target the LinkedIn entry is
+ * unused and is dropped instead.
+ */
+export function normalizeLinkedInMetadata(
+  platformMetadata: unknown,
+  {
+    knownKeysOnly = false,
+    targetsLinkedIn = true,
+  }: { knownKeysOnly?: boolean; targetsLinkedIn?: boolean } = {}
+): { metadata: Record<string, Record<string, unknown>> | undefined } | { error: string } {
+  if (!isPlainRecord(platformMetadata)) return { metadata: undefined };
+  const out: Record<string, Record<string, unknown>> = {};
+  const linkedinEntries: Record<string, unknown>[] = [];
+  let entryError: string | undefined;
+  for (const [key, value] of Object.entries(platformMetadata)) {
+    if (key.toLowerCase() === 'linkedin') {
+      if (value === undefined || value === null) continue;
+      if (!isPlainRecord(value)) {
+        entryError = 'platform_metadata.linkedin must be an object.';
+        continue;
+      }
+      linkedinEntries.push(value);
+      continue;
+    }
+    if (knownKeysOnly && !SCHEDULE_POST_METADATA_KEYS.has(key)) continue;
+    out[key] = value as Record<string, unknown>;
+  }
+  const fail = (error: string) => (targetsLinkedIn ? { error } : { metadata: out });
+  if (entryError) return fail(entryError);
+  if (linkedinEntries.length === 0) return { metadata: out };
+  const visibilities: unknown[] = [];
+  const linkedin: Record<string, unknown> = {};
+  for (const entry of linkedinEntries) {
+    for (const [field, value] of Object.entries(entry)) {
+      const key = linkedinFieldKey(field);
+      if (key.startsWith('article')) {
+        if (presentValue(value)) return fail(LINKEDIN_LINK_CARD_UNSUPPORTED_TEXT);
+        continue;
+      }
+      if (key === 'visibility') {
+        if (presentValue(value)) {
+          visibilities.push(typeof value === 'string' ? value.trim().toUpperCase() : value);
+        }
+        continue;
+      }
+      if (!knownKeysOnly) linkedin[field] = value;
+    }
+  }
+  const distinct = [...new Set(visibilities)];
+  if (distinct.length > 1) {
+    return fail('platform_metadata.linkedin has more than one different visibility; send it once.');
+  }
+  if (distinct.length === 1) {
+    const visibility = distinct[0];
+    if (!(typeof visibility === 'string' && LINKEDIN_VISIBILITY_VALUES.has(visibility))) {
+      return fail(LINKEDIN_VISIBILITY_INVALID_TEXT);
+    }
+    linkedin.visibility = visibility;
+  }
+  out.linkedin = linkedin;
+  return { metadata: out };
+}
+
+/**
+ * platform_metadata exactly as the schedule_post schema parsed it before
+ * LinkedIn posting was live: only the keys schedule_post knows, with the exact
+ * `linkedin` key reduced to its `article_url` (every other LinkedIn field, and
+ * any other spelling of the key, was stripped). The default idempotency key of
+ * a post that does not target LinkedIn is derived from this, so it is
+ * byte-identical to the key from before LinkedIn support and a retry across
+ * the upgrade collapses into the first request. Pure.
+ */
+export function preLinkedInKeyMetadata(
+  platformMetadata: unknown
+): Record<string, Record<string, unknown>> | undefined {
+  if (!isPlainRecord(platformMetadata)) return undefined;
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [key, value] of Object.entries(platformMetadata)) {
+    if (!SCHEDULE_POST_METADATA_KEYS.has(key)) continue;
+    if (key === 'linkedin') {
+      if (!isPlainRecord(value)) continue;
+      out.linkedin =
+        typeof value.article_url === 'string' ? { article_url: value.article_url } : {};
+      continue;
+    }
+    out[key] = value as Record<string, unknown>;
+  }
+  return out;
+}
+
+const PLAN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type ApprovalRefusal = {
+  post_id: string;
+  reason: 'approval_snapshot_missing' | 'approval_snapshot_mismatch';
+  fields: string[];
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** undefined, null and '' compare equal; everything else compares trimmed. */
+/** Plan post fields beyond caption, title and media_url that change what publishes. */
+const PLAN_POST_PUBLISH_FIELDS = [
+  'media_urls',
+  'r2_key',
+  'r2_keys',
+  'job_id',
+  'job_ids',
+  'media_type',
+  'platform_metadata',
+] as const;
+
+const PLANNER_MEDIA_TYPES: Record<string, ScheduleMediaType | undefined> = {
+  image: 'IMAGE',
+  video: 'VIDEO',
+  carousel: 'CAROUSEL_ALBUM',
+  'text-only': undefined,
+};
+
+const PLAN_POST_PUBLISH_SHAPE = {
+  media_urls: z.array(z.string()).min(1).max(10).nullish(),
+  r2_key: z.string().nullish(),
+  r2_keys: z.array(z.string()).min(1).max(10).nullish(),
+  job_id: z.string().nullish(),
+  job_ids: z.array(z.string()).min(1).max(10).nullish(),
+  media_type: z
+    .enum(['IMAGE', 'VIDEO', 'CAROUSEL_ALBUM', 'image', 'video', 'carousel', 'text-only'])
+    .nullish()
+    .describe(
+      'Upper-case values set the type. Planner values are a hint when the file gives none.'
+    ),
+  platform_metadata: z
+    .record(z.string(), z.record(z.string(), z.unknown()))
+    .nullish()
+    .describe('Same fields as schedule_post platform_metadata, for this post only.'),
+};
+
+const StoredPlanPostPublishFields = z.object({
+  media_url: z.string().nullish(),
+  ...PLAN_POST_PUBLISH_SHAPE,
+});
+
+/** Stored nulls become absent; a planner label becomes a hint, and only with media present. */
+function planPostMediaInput(
+  fields: z.infer<typeof StoredPlanPostPublishFields>
+): PublishMediaInput {
+  const hasMedia = Boolean(
+    fields.media_url ||
+    fields.r2_key ||
+    fields.job_id ||
+    fields.media_urls?.length ||
+    fields.r2_keys?.length ||
+    fields.job_ids?.length
+  );
+  const type = fields.media_type ?? undefined;
+  const planner = type !== undefined && type in PLANNER_MEDIA_TYPES;
+  return {
+    media_url: fields.media_url ?? undefined,
+    media_urls: fields.media_urls ?? undefined,
+    r2_key: fields.r2_key ?? undefined,
+    r2_keys: fields.r2_keys ?? undefined,
+    job_id: fields.job_id ?? undefined,
+    job_ids: fields.job_ids ?? undefined,
+    media_type: hasMedia && !planner ? (type as ScheduleMediaType | undefined) : undefined,
+    media_type_hint: hasMedia && planner ? PLANNER_MEDIA_TYPES[type as string] : undefined,
+  };
+}
+
+/** Applies a reviewer's edit, so every field approval compares can actually change. */
+export function applyApprovedEdit<T extends Record<string, unknown>>(
+  post: T,
+  edited: Record<string, unknown>
+): T {
+  const next: Record<string, unknown> = { ...post };
+  for (const field of ['caption', 'title', 'platform', 'media_url', 'schedule_at'] as const) {
+    if (typeof edited[field] === 'string') next[field] = edited[field];
+  }
+  if (Array.isArray(edited.hashtags)) next.hashtags = edited.hashtags.map(String);
+  for (const field of PLAN_POST_PUBLISH_FIELDS) {
+    if (edited[field] !== undefined && edited[field] !== null) next[field] = edited[field];
+  }
+  return next as T;
+}
+
+/** A blocked URL or unknown type needs a different request; anything else may be retried. */
+function isFinalMediaError(message: string): boolean {
+  return /^(Media URL blocked|media_type is required)/.test(message);
+}
+
+/** Backend text reaches the caller: drop control characters and cap the length. */
+function cappedBackendMessage(message: string, max = 300): string {
+  // eslint-disable-next-line no-control-regex
+  const clean = message.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max)}...` : clean;
+}
+
+function planPostPublishFields(post: Record<string, unknown>): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  for (const field of PLAN_POST_PUBLISH_FIELDS) {
+    if (post[field] !== undefined && post[field] !== null) fields[field] = post[field];
+  }
+  return fields;
+}
+
+/** Empty for a post using only the original fields, so its retry key doesn't change. */
+function planPostPublishFieldsHash(post: Record<string, unknown>): string {
+  const fields = planPostPublishFields(post);
+  if (typeof fields.media_type === 'string' && fields.media_type in PLANNER_MEDIA_TYPES) {
+    delete fields.media_type;
+  }
+  if (Object.keys(fields).length === 0) return '';
+  return createHash('sha256')
+    .update(JSON.stringify(sortKeysDeep(fields)))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function approvalText(value: unknown): string {
+  return value === undefined || value === null ? '' : String(value).trim();
+}
+
+/** Trimmed, one leading '#' stripped, order kept. undefined/null/'' → []. */
+function approvalHashtags(value: unknown): string[] {
+  if (value === undefined || value === null || value === '') return [];
+  const tags = Array.isArray(value) ? value : [value];
+  return tags.map(tag => approvalText(tag).replace(/^#/, '').trim());
+}
+
+function sameApprovalInstant(approved: unknown, current: unknown): boolean {
+  const left = approvalText(approved);
+  const right = approvalText(current);
+  if (left === right) return true;
+  const leftMs = Date.parse(left);
+  const rightMs = Date.parse(right);
+  return Number.isFinite(leftMs) && Number.isFinite(rightMs) && leftMs === rightMs;
+}
+
+/**
+ * Compare a post about to be scheduled with what its approval row recorded.
+ * The approved snapshot is the post as submitted for review, overlaid with
+ * the reviewer's (possibly partial) edit. A row without a recorded snapshot
+ * cannot prove what was approved, so it fails closed.
+ */
+export function checkApprovalSnapshot(
+  post: Record<string, unknown>,
+  originalPost: unknown,
+  editedPost: unknown
+): Omit<ApprovalRefusal, 'post_id'> | null {
+  if (!isPlainRecord(originalPost) || Object.keys(originalPost).length === 0) {
+    return { reason: 'approval_snapshot_missing', fields: [] };
+  }
+  const snapshot: Record<string, unknown> = {
+    ...originalPost,
+    ...(isPlainRecord(editedPost) ? editedPost : {}),
+  };
+  const fields: string[] = [];
+  for (const field of ['caption', 'title', 'media_url'] as const) {
+    if (approvalText(snapshot[field]) !== approvalText(post[field])) fields.push(field);
+  }
+  if (approvalText(snapshot.platform).toLowerCase() !== approvalText(post.platform).toLowerCase()) {
+    fields.push('platform');
+  }
+  const approvedTags = approvalHashtags(snapshot.hashtags);
+  const currentTags = approvalHashtags(post.hashtags);
+  if (
+    approvedTags.length !== currentTags.length ||
+    approvedTags.some((tag, index) => tag !== currentTags[index])
+  ) {
+    fields.push('hashtags');
+  }
+  if (
+    approvalText(snapshot.schedule_at) !== '' &&
+    !sameApprovalInstant(snapshot.schedule_at, post.schedule_at)
+  ) {
+    fields.push('schedule_at');
+  }
+  // Approval covers what publishes, so a changed key, job or metadata must refuse.
+  const approvedFields = planPostPublishFields(snapshot);
+  const currentFields = planPostPublishFields(post);
+  for (const field of PLAN_POST_PUBLISH_FIELDS) {
+    if (
+      JSON.stringify(sortKeysDeep(approvedFields[field] ?? null)) !==
+      JSON.stringify(sortKeysDeep(currentFields[field] ?? null))
+    ) {
+      fields.push(field);
+    }
+  }
+  return fields.length > 0 ? { reason: 'approval_snapshot_mismatch', fields } : null;
+}
+
+function formatApprovalRefusal(refusal: ApprovalRefusal): string {
+  return `[REFUSED] ${refusal.post_id} → ${refusal.reason}${
+    refusal.fields.length > 0 ? ` (${refusal.fields.join(', ')})` : ''
+  }`;
+}
 
 function asEnvelope<T>(data: T): ResponseEnvelope<T> {
   return {
@@ -157,7 +497,38 @@ function publicConnectedAccount(value: unknown): ConnectedAccount | null {
   };
 }
 
-function publicPostRecord(value: unknown): PostRecord | null {
+// #4524: the Instagram first-comment outcome the publish paths record.
+const FIRST_COMMENT_STATUSES = ['posted', 'truncated', 'failed'] as const;
+const FIRST_COMMENT_ERROR_CODES = [
+  'rate_limited',
+  'permission',
+  'not_found',
+  'network',
+  'unknown',
+] as const;
+
+/** A listed post, plus the markers for a publish whose outcome is unknown. */
+type ListedPostRecord = PostRecord & { outcome?: 'unknown'; may_be_live?: true };
+
+// The worker stamps `ambiguous_publish:` when the platform may have published
+// the post. Match only at the start (after optional `Error:` / `[tag]` prefixes),
+// so an ordinary failure that merely mentions the word is not flagged.
+const OUTCOME_UNKNOWN_REASON = /^(?:\s*(?:error:|\[[^\]]*\]))*\s*ambiguous_publish:/i;
+
+function hasUnknownOutcome(row: Record<string, unknown>): boolean {
+  if (row.status !== 'failed') return false;
+  // The hosted server computes the marker itself and never sends the reason.
+  if (row.outcome === 'unknown' && row.may_be_live === true) return true;
+  const meta =
+    row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+      ? (row.metadata as Record<string, unknown>)
+      : {};
+  return [row.failure_reason, meta.error].some(
+    reason => typeof reason === 'string' && OUTCOME_UNKNOWN_REASON.test(reason)
+  );
+}
+
+function publicPostRecord(value: unknown): ListedPostRecord | null {
   if (!value || typeof value !== 'object') return null;
   const row = value as Record<string, unknown>;
   if (
@@ -170,6 +541,11 @@ function publicPostRecord(value: unknown): PostRecord | null {
   }
   const nullableString = (field: string): string | null =>
     typeof row[field] === 'string' ? (row[field] as string) : null;
+  const firstCommentStatus = FIRST_COMMENT_STATUSES.find(s => s === row.first_comment_status);
+  const firstCommentErrorCode =
+    firstCommentStatus === 'failed'
+      ? FIRST_COMMENT_ERROR_CODES.find(c => c === row.first_comment_error_code)
+      : undefined;
   return {
     id: row.id,
     platform: row.platform,
@@ -179,10 +555,350 @@ function publicPostRecord(value: unknown): PostRecord | null {
     published_at: nullableString('published_at'),
     scheduled_at: nullableString('scheduled_at'),
     created_at: row.created_at,
+    ...(firstCommentStatus ? { first_comment_status: firstCommentStatus } : {}),
+    ...(firstCommentErrorCode ? { first_comment_error_code: firstCommentErrorCode } : {}),
+    ...(hasUnknownOutcome(row) ? { outcome: 'unknown' as const, may_be_live: true as const } : {}),
   };
 }
 
+function firstCommentNote(post: PostRecord): string | null {
+  if (post.first_comment_status === 'failed') {
+    return `first comment failed${post.first_comment_error_code ? ` (${post.first_comment_error_code})` : ''}`;
+  }
+  if (post.first_comment_status === 'truncated') return 'first comment truncated';
+  return null;
+}
+
+const OUTCOME_UNKNOWN_CODE = 'POSSIBLE_DUPLICATE_OUTCOME_UNKNOWN';
+const UUID_IN_TEXT = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+/**
+ * The server refuses a same-content resend when an earlier post's outcome is
+ * unknown (HTTP 409). Turn that refusal into the next steps for the assistant
+ * instead of a generic failure. Returns null for every other error.
+ */
+function describeOutcomeUnknownRefusal(
+  error: string | null,
+  failure: object | undefined
+): string | null {
+  if (!error) return null;
+  const fields = (failure ?? {}) as { code?: unknown; details?: unknown };
+  if (!error.startsWith(OUTCOME_UNKNOWN_CODE) && fields.code !== OUTCOME_UNKNOWN_CODE) {
+    return null;
+  }
+  const message = error.replace(new RegExp(`^${OUTCOME_UNKNOWN_CODE}:?\\s*`), '').trim();
+  const details =
+    fields.details && typeof fields.details === 'object'
+      ? (fields.details as Record<string, unknown>)
+      : {};
+  const earlierPostId =
+    typeof details.earlier_post_id === 'string' && UUID_IN_TEXT.test(details.earlier_post_id)
+      ? details.earlier_post_id
+      : (message.match(UUID_IN_TEXT)?.[0] ?? null);
+  return [
+    'Not sent: an earlier post with the same content has an unknown outcome and may already be live.',
+    message ? `Server message: ${message}` : null,
+    earlierPostId ? `Earlier post id: ${earlierPostId}` : null,
+    'Check the platform for that post before posting again, and ask the user whether it is there. ' +
+      'Only if the user confirms it is not there, call schedule_post again with confirm_resend_after_unknown=true.',
+  ]
+    .filter((line): line is string => line !== null)
+    .join('\n');
+}
+
 type ScheduleMediaType = 'IMAGE' | 'VIDEO' | 'CAROUSEL_ALBUM';
+
+/**
+ * The schedule service answers 409 idempotency_key_reused when a request
+ * arrives under a key it has already received with a different body (for
+ * example, a retry whose media URL was re-signed or rehosted). That earlier
+ * request may still be pending, or it was accepted or refused, so changing
+ * this one to get past the refusal, or resending it under a new key while
+ * the first is still in progress, could post twice.
+ */
+export const IDEMPOTENCY_KEY_REUSED_TEXT =
+  'A request with this key was already received and may still be in progress, or it was ' +
+  'accepted or refused. Do not resend it now, with this key or a new one. Check ' +
+  'list_recent_posts in a few minutes; if the post still is not there, ask the user before ' +
+  'scheduling it again.';
+
+function describeKeyReusedRefusal(
+  error: string | null,
+  failure: object | undefined
+): string | null {
+  if (!error) return null;
+  const fields = (failure ?? {}) as { code?: unknown };
+  return fields.code === 'idempotency_key_reused' || /\bidempotency_key_reused\b/.test(error)
+    ? IDEMPOTENCY_KEY_REUSED_TEXT
+    : null;
+}
+
+/** An answer about a post that already exists under the request's own key. */
+const REUSED_KEY_ANSWER = /^\s*(?:POSSIBLE_DUPLICATE_OUTCOME_UNKNOWN:?\s*)?EARLIER_ATTEMPT_/;
+const FULL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** The refusal code as a whole token at the start of the error text. */
+const EXACT_RESEND_REFUSAL = /^POSSIBLE_DUPLICATE_OUTCOME_UNKNOWN(?=:|\s|$)/;
+
+/** The server's code: the failure's own field, else the token that starts the error text. */
+function server409Code(error: string | null | undefined, failure: object | undefined): string {
+  const code = (failure as { code?: unknown } | undefined)?.code;
+  if (typeof code === 'string') return code;
+  return /^\s*([A-Za-z][A-Za-z0-9_]{2,63})(?=:|\s|$)/.exec(error ?? '')?.[1] ?? '';
+}
+
+/**
+ * ONE classifier for an HTTP 409 from the schedule service, used by both plan paths.
+ * - `same_content`: the same-content refusal, and only that: the exact code, as a field or as
+ *   the whole first token of the error text, and NOT an answer about a post that already uses
+ *   this request's own key (those start EARLIER_ATTEMPT_, with or without the code in front).
+ * - `refused`: every other 409, whatever its code (a reused-key answer, a code newer than this
+ *   client, no code, an unreadable body). No 409 code is a plain retry on a plan path.
+ * - null: not an HTTP 409.
+ */
+export function classifySchedule409(
+  error: string | null | undefined,
+  failure: object | undefined
+): 'same_content' | 'refused' | null {
+  const answer = failure as { kind?: unknown; status?: unknown; code?: unknown } | undefined;
+  if (answer?.kind !== 'http' || answer.status !== 409) return null;
+  const code = server409Code(error, failure);
+  const reusedKey = REUSED_KEY_ANSWER.test(error ?? '') || code.startsWith('EARLIER_ATTEMPT_');
+  const exact = answer.code === OUTCOME_UNKNOWN_CODE || EXACT_RESEND_REFUSAL.test(error ?? '');
+  return exact && !reusedKey ? 'same_content' : 'refused';
+}
+
+/**
+ * THE sentence of every look-first row and note of a plan answer: a post for which what became of
+ * an earlier or this run's send is not known. It is the same on every row and in every run, names no
+ * platform and no cause, and is true whatever happened: it never says that something was or was not
+ * sent.
+ */
+export const LOOK_FIRST_SENTENCE =
+  'A send of this post may already be live. Do not run this plan again until the person has ' +
+  'looked at what is already scheduled or published for this content.';
+
+/** The one plan-level note of an answer that holds a look-first row. */
+export const LOOK_FIRST_NOTE =
+  'A post in this run may already be live. Do not run this plan again until the person has ' +
+  'looked at what is already scheduled or published for this content.';
+
+/**
+ * A plan post the server refused because an earlier post with the SAME CONTENT may already be
+ * live: the stored fact, the one sentence, and the earlier post id when the server gives a full
+ * uuid. It gives no way to resend. Returns null for everything else.
+ */
+export function planResendRefusalText(
+  error: string | null | undefined,
+  failure: object | undefined
+): string | null {
+  if (classifySchedule409(error, failure) !== 'same_content') return null;
+  const details = (failure as { details?: unknown } | undefined)?.details;
+  const id =
+    details && typeof details === 'object'
+      ? (details as Record<string, unknown>).earlier_post_id
+      : undefined;
+  return (
+    'The server refused this send: an earlier post with the same content has an unknown outcome. ' +
+    LOOK_FIRST_SENTENCE +
+    (typeof id === 'string' && FULL_UUID.test(id) ? ` Earlier post id: ${id}` : '')
+  );
+}
+
+/**
+ * The note of a stored-plan answer whose sends were accepted but whose outcome the server could not
+ * record. The accepted posts still count as scheduled; the note makes the answer look-first.
+ */
+export const SETTLE_UNCONFIRMED_NOTE = `The server could not confirm these posts just now. ${LOOK_FIRST_SENTENCE}`;
+
+/**
+ * The verdicts the settle service answers for each submitted post result.
+ * `settled` is the only one that accepts a scheduled post; every other one refuses it.
+ */
+export const SETTLE_ACCEPTING_VERDICTS: readonly string[] = ['settled'];
+export const SETTLE_REFUSING_VERDICTS: readonly string[] = [
+  'failure_recorded',
+  'conflict_already_settled',
+  'rejected_unverified',
+  'rejected_reused_failed',
+  'claim_lost',
+  'not_claimed',
+  'unknown_post',
+];
+
+/**
+ * Whether a plan post is PROVEN scheduled. The one check every path goes through: a claim answer
+ * that says the post is already scheduled (`already_settled`, `changed`), a stored send, an
+ * unsaved send, and the settlement of a stored send.
+ * - `scheduled`: a post id that is a uuid, and (when a settlement was asked for) the matching
+ *   verdict for this post is an accepting one.
+ * - `unconfirmed`: a usable post id, but the settlement verdict for it is missing, belongs to
+ *   another post, or is not one this client knows. The post still counts; the answer looks first.
+ * - `not_proven`: anything else, including a refusing verdict and any error while reading.
+ * Fields are read with typeof; nothing unknown is turned into text.
+ */
+export type ScheduledProof =
+  | { kind: 'scheduled'; postId: string }
+  | { kind: 'unconfirmed'; postId: string }
+  | { kind: 'not_proven' };
+export function scheduledProof(input: {
+  postId: unknown;
+  settle?: { planPostId: string; verdict: unknown };
+}): ScheduledProof {
+  try {
+    const postId = input.postId;
+    if (typeof postId !== 'string' || !PLAN_UUID_RE.test(postId)) return { kind: 'not_proven' };
+    if (input.settle === undefined) return { kind: 'scheduled', postId };
+    const verdict = input.settle.verdict;
+    const matching =
+      isPlainRecord(verdict) &&
+      typeof verdict.post_id === 'string' &&
+      verdict.post_id === input.settle.planPostId;
+    const result = matching && typeof verdict.result === 'string' ? verdict.result : undefined;
+    if (result !== undefined && SETTLE_ACCEPTING_VERDICTS.includes(result)) {
+      return { kind: 'scheduled', postId };
+    }
+    if (result !== undefined && SETTLE_REFUSING_VERDICTS.includes(result)) {
+      return { kind: 'not_proven' };
+    }
+    return { kind: 'unconfirmed', postId };
+  } catch {
+    return { kind: 'not_proven' };
+  }
+}
+
+/** A claim answer that says the post is already scheduled but names no usable post id. */
+export const SCHEDULED_WITHOUT_ID_TEXT = `The server reports this post as already scheduled but named no usable post id. ${LOOK_FIRST_SENTENCE}`;
+
+/** What a post stopped by its own media check says beside a look-first row: the fix, no rerun. */
+export function planMediaStoppedWords(final: boolean): string {
+  return final
+    ? 'The media of this post cannot be used. Fix the media.'
+    : 'The media of this post could not be prepared.';
+}
+
+/** A send whose answer was lost (no answer, a timeout, a throw): this run's own send may be live. */
+export const SEND_OUTCOME_UNKNOWN_TEXT = `The outcome of this send is not known. ${LOOK_FIRST_SENTENCE}`;
+
+/**
+ * The code that starts the error text the client relays (`CODE: message`, or a lone `CODE`), or
+ * null. The adapter keeps only a few codes as a field, so this is where most server codes survive.
+ * Only the token is read; the message after it is never shown.
+ */
+function leadingCodeToken(error: string | null | undefined): string | null {
+  return /^\s*([A-Za-z][A-Za-z0-9_]{2,63})(?=:|\s*$)/.exec(error ?? '')?.[1] ?? null;
+}
+
+/** A server code token, or null when it is not a plain token (never echoes other text). */
+function sendToken(value: unknown): string | null {
+  return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value) ? value : null;
+}
+
+/**
+ * The words of EVERY plan send that the connector made and that did not come back with a post:
+ * whatever the status, the body or the code, the send's outcome is not known to this client, so
+ * the row is look-first. It states facts only: the server's code token and HTTP status when it
+ * gave them, then the one sentence. The server's own message (and any retry advice in it) is
+ * never shown. A same-content refusal keeps its own words and the earlier post id.
+ */
+export function planSendFailedText(
+  error: string | null | undefined,
+  failure: object | undefined
+): string {
+  const sameContent = planResendRefusalText(error, failure);
+  if (sameContent !== null) return sameContent;
+  const answer = failure as { kind?: unknown; status?: unknown; code?: unknown } | undefined;
+  if (answer?.kind === 'http' && typeof answer.status === 'number') {
+    const status = Math.trunc(answer.status);
+    // The time refusal of an unsaved plan: its code as a field or as the first token of the text.
+    const slotPassed =
+      answer.code === 'PLAN_SLOT_PASSED' || /^\s*PLAN_SLOT_PASSED(?=:|\s|$)/.test(error ?? '');
+    const code = sendToken(answer.code) ?? leadingCodeToken(error);
+    return (
+      `The server answered ${code ? `${code} (HTTP ${status})` : `HTTP ${status}`}. ` +
+      (slotPassed ? `${SLOT_PASSED_FACT} ` : '') +
+      LOOK_FIRST_SENTENCE
+    );
+  }
+  return SEND_OUTCOME_UNKNOWN_TEXT;
+}
+
+/**
+ * The stored fact of a post whose time is too close or gone, on both plan paths. No retime advice:
+ * a new time is a new key, so following it beside a send that may be live could post twice.
+ */
+export const SLOT_PASSED_FACT = 'Its planned time is less than five minutes away or has passed.';
+
+/** The error type of a failed plan send, from the code recorded for it (never from its text). */
+export function planSendErrorType(
+  code: string
+): 'safety' | 'platform_policy' | 'rate_limit' | 'unknown' {
+  if (code === 'RATE_LIMITED') return 'rate_limit';
+  if (code === 'SAFETY_BLOCKED') return 'safety';
+  if (code === 'REFUSED') return 'platform_policy';
+  return 'unknown';
+}
+
+/**
+ * A plan-level note, typed where it is created. `text` is what is shown when no look-first row or
+ * note stands. `fact` is the part that is a stored fact (no advice to run again, no server text);
+ * it is what stays beside a look-first row. null when the note is advice only. `lookFirst` marks a
+ * note that is itself about a post that may be live: it makes the whole answer look-first.
+ */
+export type PlanNote = { text: string; fact: string | null; lookFirst?: true };
+
+/** What a never-attempted row (a deferral, a held-back post) says beside a look-first row. */
+export function lookFirstElsewhereText(kind: string | undefined): string {
+  return `This run did not confirm a send for this post (${kind ?? 'unknown'}). ${LOOK_FIRST_SENTENCE}`;
+}
+
+/**
+ * THE look-first rule of a plan answer, decided ONCE, after every post has its row, on both plan
+ * paths. It reads no text to decide.
+ *
+ * `plain` holds the rows that were never attempted (the server deferred them, the connector held
+ * them back, or its own checks stopped them before any send), each with the words it shows when a
+ * look-first row stands. EVERY other failed row is look-first, so a path added later that does not
+ * register its row fails closed.
+ *
+ * When any failed row is look-first, or any note is marked look-first: every failed row is not
+ * retryable; a plain row shows its stored words (a fix, never "run again"); a look-first row whose
+ * text lacks the one sentence is replaced by fixed words; the notes become the one fixed note and
+ * the fact of each note. Returns true when the answer is look-first.
+ */
+export function applyLookFirstRule(
+  rows: Array<{ success: boolean; error?: string; error_type?: string; retryable?: boolean }>,
+  notes: PlanNote[],
+  plain: ReadonlyMap<object, string>
+): boolean {
+  const lookFirst =
+    rows.some(row => !row.success && !plain.has(row)) || notes.some(note => note.lookFirst);
+  if (!lookFirst) return false;
+  for (const row of rows) {
+    if (row.success) continue;
+    row.retryable = false;
+    const words = plain.get(row);
+    if (words !== undefined) row.error = words;
+    else if (!(row.error ?? '').includes(LOOK_FIRST_SENTENCE)) {
+      row.error = lookFirstElsewhereText(row.error_type);
+    }
+  }
+  if (notes.length > 0) {
+    const facts = notes.flatMap(note => (note.fact ? [{ text: note.fact, fact: note.fact }] : []));
+    notes.splice(0, notes.length, { text: LOOK_FIRST_NOTE, fact: LOOK_FIRST_NOTE }, ...facts);
+  }
+  return true;
+}
+
+/**
+ * The stored fact about a plan post that is already scheduled in a form that differs from what
+ * this request would send, in words. No advice. ONE sentence for every case, and it asserts no
+ * edit: the claim service answers `changed` also when only the requested account differs from
+ * the one the post was scheduled with (the stored plan post is then identical), it hashes the
+ * account together with the content, and it reports only the time when both the time and the
+ * content differ. So nothing is said about which part differs, or why.
+ */
+export const SCHEDULED_POST_DIFFERS_FACT =
+  'the scheduled post differs from what this request would send';
 
 const VIDEO_FILE_EXTENSIONS = new Set(['mp4', 'mov', 'm4v', 'webm', 'avi', 'mkv', 'mpeg', 'mpg']);
 const IMAGE_FILE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'heic']);
@@ -256,12 +972,12 @@ function accountEffectiveStatus(account: ConnectedAccount): string {
 async function rehostExternalUrl(
   mediaUrl: string,
   projectId: string | undefined
-): Promise<{ signedUrl: string; r2Key: string } | { error: string }> {
+): Promise<{ signedUrl: string; r2Key: string } | { error: string; blocked?: boolean }> {
   // Async DNS-resolving validation closes the first-hop DNS-rebinding gap.
   // upload-to-r2 also revalidates every redirect before fetching bytes.
   const ssrf = await validateUrlForSSRF(mediaUrl);
   if (!ssrf.isValid) {
-    return { error: ssrf.error ?? 'URL rejected by SSRF check' };
+    return { error: ssrf.error ?? 'URL rejected by SSRF check', blocked: true };
   }
 
   const { data, error } = await callEdgeFunction<{
@@ -273,10 +989,744 @@ async function rehostExternalUrl(
   }>('upload-to-r2', { url: ssrf.sanitizedUrl ?? mediaUrl, projectId }, { timeoutMs: 60_000 });
 
   if (error || !data?.key || !data?.url) {
-    return { error: error ?? 'upload-to-r2 returned no key' };
+    // A domain the storage service refuses won't change on retry.
+    return {
+      error: error ?? 'upload-to-r2 returned no key',
+      ...(error && /domain not allowed/i.test(error) ? { blocked: true } : {}),
+    };
   }
 
   return { signedUrl: data.url, r2Key: data.key };
+}
+
+export interface PublishMediaInput {
+  media_url?: string;
+  media_urls?: string[];
+  r2_key?: string;
+  r2_keys?: string[];
+  job_id?: string;
+  job_ids?: string[];
+  media_type?: ScheduleMediaType;
+  /** Used only when the type can't be read from the media itself. */
+  media_type_hint?: ScheduleMediaType;
+  auto_rehost?: boolean;
+}
+
+type SingleMediaSelector =
+  { kind: 'media_url' | 'r2_key'; value: string } | { kind: 'job_id'; value: string };
+
+type CollectionMediaSelector =
+  { kind: 'media_urls' | 'r2_keys'; value: string[] } | { kind: 'job_ids'; value: string[] };
+
+/**
+ * Derive a deterministic, non-ephemeral media identity for `schedule_post`
+ * idempotency hashing. Mirrors `resolvePublishMedia` channel precedence
+ * (`media_url > r2_key > job_id` and `media_urls > r2_keys > job_ids`) using
+ * stable caller-supplied selectors so retries collapse even when signed URLs
+ * rotate across `get-signed-url` / `upload-to-r2` calls.
+ */
+export function stableMediaKeyInput(
+  input: Pick<
+    PublishMediaInput,
+    'media_url' | 'media_urls' | 'r2_key' | 'r2_keys' | 'job_id' | 'job_ids'
+  >
+): unknown {
+  const { media_url, media_urls, r2_key, r2_keys, job_id, job_ids } = input;
+
+  const single: SingleMediaSelector | null = media_url
+    ? { kind: 'media_url', value: media_url }
+    : r2_key
+      ? { kind: 'r2_key', value: r2_key }
+      : job_id
+        ? { kind: 'job_id', value: job_id }
+        : null;
+
+  const collection: CollectionMediaSelector | null =
+    media_urls && media_urls.length > 0
+      ? { kind: 'media_urls', value: media_urls }
+      : r2_keys && r2_keys.length > 0 && !media_urls
+        ? { kind: 'r2_keys', value: r2_keys }
+        : job_ids && job_ids.length > 0 && !media_urls && !r2_keys
+          ? { kind: 'job_ids', value: job_ids }
+          : null;
+
+  if (!single && !collection) return null;
+  if (single && !collection) {
+    return single.kind === 'job_id' ? { jobId: single.value } : single.value;
+  }
+  if (!single && collection) {
+    return collection.kind === 'job_ids' ? { jobIds: collection.value } : collection.value;
+  }
+  return {
+    single: { [single!.kind]: single!.value },
+    collection: { [collection!.kind]: collection!.value },
+  };
+}
+
+/**
+ * Derive the `schedule-post` idempotency key for `schedule_post`.
+ * Explicit caller keys pass through verbatim; otherwise hashes the logical
+ * request using stable media selectors rather than ephemeral signed URLs.
+ */
+export function buildSchedulePostIdempotencyKey(params: {
+  explicitKey?: string;
+  projectId: string;
+  platforms: string[];
+  caption?: string;
+  title?: string;
+  media: Pick<
+    PublishMediaInput,
+    'media_url' | 'media_urls' | 'r2_key' | 'r2_keys' | 'job_id' | 'job_ids'
+  >;
+  scheduleAt?: string;
+  platformMetadata?: Record<string, Record<string, unknown>>;
+  confirmResendAfterUnknown?: boolean;
+}): string {
+  if (params.explicitKey) return params.explicitKey;
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        projectId: params.projectId,
+        // Sorted: platform order must not vary the retry key.
+        platforms: [...params.platforms].sort(),
+        caption: params.caption ?? '',
+        title: params.title ?? '',
+        media: stableMediaKeyInput(params.media),
+        scheduleAt: params.scheduleAt ?? null,
+        // The server ledger hashes platform metadata, so a corrected
+        // field (e.g. TikTok privacy_status after a refusal) must
+        // derive a new key. Key order is normalised.
+        // For a post that does not target LinkedIn this is the
+        // pre-LinkedIn shape (see above), so the key is unchanged too.
+        platformMetadata: sortKeysDeep(params.platformMetadata ?? null),
+        // A confirmed resend is a different logical request from the
+        // earlier attempt, so it must not collapse into it.
+        ...(params.confirmResendAfterUnknown ? { confirmResendAfterUnknown: true } : {}),
+      })
+    )
+    .digest('hex')
+    .slice(0, 64);
+}
+
+/**
+ * One media path for every publish route: resolves owned keys and jobs, stores
+ * temporary URLs, infers the type and validates each final URL.
+ */
+async function resolvePublishMedia(
+  input: PublishMediaInput,
+  projectId: string | undefined,
+  surface: 'single' | 'plan' = 'single'
+): Promise<
+  | { error: string; blocked?: boolean }
+  | { mediaUrl?: string; mediaUrls?: string[]; mediaType: ScheduleMediaType | null }
+> {
+  const { media_url, media_urls, r2_key, r2_keys, job_id, job_ids, media_type, auto_rehost } =
+    input;
+  let jobIsFinal = false;
+  let keyIsFinal = false;
+  let resolvedMediaUrl = media_url;
+  let resolvedMediaUrls = media_urls;
+  // Trust R2 provenance only when this process obtained the signed URL by
+  // resolving an owned R2 key. A caller can append X-Amz-Signature to any
+  // host, so the query parameter alone is never an authenticity signal.
+  let resolvedMediaUrlIsTrustedR2 = false;
+  let resolvedMediaUrlsAreTrustedR2 = (media_urls ?? []).map(() => false);
+
+  const signR2Key = async (key: string): Promise<string | null> => {
+    // Strip r2:// prefix if present (job result_urls use this format)
+    const cleanKey = key.startsWith('r2://') ? key.slice(5) : key;
+    const { data: signData, error: signError } = await callEdgeFunction<{
+      signedUrl?: string;
+      url?: string;
+    }>('get-signed-url', { r2Key: cleanKey, operation: 'get' }, { timeoutMs: 10_000 });
+    const signedUrl = signData?.signedUrl ?? signData?.url ?? null;
+    // A refusal or a missing key won't change on retry; a transport failure might.
+    if (!signedUrl && (!signError || /40[34]|forbidden|not found|denied/i.test(signError))) {
+      keyIsFinal = true;
+    }
+    return signedUrl;
+  };
+
+  const resolveJobId = async (jid: string): Promise<{ url: string; trustedR2: boolean } | null> => {
+    const { data: jobData } = await callEdgeFunction<{
+      success: boolean;
+      job?: { result_url: string | null; status: string };
+    }>('mcp-data', { action: 'job-status', jobId: jid }, { timeoutMs: 10_000 });
+    const resultUrl = jobData?.job?.result_url;
+    if (!resultUrl) {
+      // A retry can't help a job that has ended without a result.
+      if (['failed', 'cancelled', 'canceled'].includes(jobData?.job?.status ?? '')) {
+        jobIsFinal = true;
+      }
+      return null;
+    }
+    // R2 keys don't start with http — sign them
+    if (!resultUrl.startsWith('http')) {
+      const signed = await signR2Key(resultUrl);
+      return signed ? { url: signed, trustedR2: true } : null;
+    }
+    return { url: resultUrl, trustedR2: false };
+  };
+
+  try {
+    if (r2_key && !resolvedMediaUrl) {
+      const signed = await signR2Key(r2_key);
+      if (!signed) {
+        return {
+          error: `Failed to sign media key. Verify the key exists and you have access.`,
+          blocked: keyIsFinal,
+        };
+      }
+      resolvedMediaUrl = signed;
+      resolvedMediaUrlIsTrustedR2 = true;
+    } else if (job_id && !resolvedMediaUrl && !r2_key) {
+      const resolved = await resolveJobId(job_id);
+      if (!resolved) {
+        return {
+          error: `Job ${job_id} has no result URL. It may still be processing — use check_status first.`,
+          blocked: jobIsFinal,
+        };
+      }
+      resolvedMediaUrl = resolved.url;
+      resolvedMediaUrlIsTrustedR2 = resolved.trustedR2;
+    }
+
+    if (r2_keys && r2_keys.length > 0 && !resolvedMediaUrls) {
+      const signed = await Promise.all(r2_keys.map(signR2Key));
+      const failIdx = signed.findIndex(s => !s);
+      if (failIdx !== -1) {
+        return {
+          error: `Failed to sign media key at index ${failIdx}. Verify the key exists and you have access.`,
+          blocked: keyIsFinal,
+        };
+      }
+      resolvedMediaUrls = signed as string[];
+      resolvedMediaUrlsAreTrustedR2 = signed.map(() => true);
+    } else if (job_ids && job_ids.length > 0 && !resolvedMediaUrls && !r2_keys) {
+      const resolved = await Promise.all(job_ids.map(resolveJobId));
+      const failIdx = resolved.findIndex(r => !r);
+      if (failIdx !== -1) {
+        return {
+          error: `Job ${job_ids[failIdx]} has no result URL. Use check_status to verify completion.`,
+          blocked: jobIsFinal,
+        };
+      }
+      const resolvedJobs = resolved as Array<{ url: string; trustedR2: boolean }>;
+      resolvedMediaUrls = resolvedJobs.map(item => item.url);
+      resolvedMediaUrlsAreTrustedR2 = resolvedJobs.map(item => item.trustedR2);
+    }
+
+    // --- Persist caller-supplied temporary URLs ---
+    // Keeps scheduled posts alive past ephemeral-URL expiry and feeds
+    // byte-upload platforms (X, LinkedIn, YouTube, Bluesky). Fires for
+    // any URL that is not already R2-signed, regardless of source —
+    // this covers caller-supplied media_url(s) AND kie.ai / other
+    // generators whose job_id result_url is a raw ephemeral URL rather
+    // than a persisted R2 key. URLs already bearing X-Amz-Signature
+    // (signed by our get-signed-url EF) are skipped.
+    // Only URLs signed from an owned R2 key above may skip rehosting.
+    const shouldRehost = auto_rehost !== false;
+    if (shouldRehost && resolvedMediaUrl && !resolvedMediaUrlIsTrustedR2) {
+      const rehost = await rehostExternalUrl(resolvedMediaUrl, projectId);
+      if ('error' in rehost) {
+        return {
+          error:
+            surface === 'plan'
+              ? `Failed to persist media URL into R2: ${rehost.error}. ` +
+                `Try upload_media first and pass r2_key instead.`
+              : `Failed to persist media URL into R2: ${rehost.error}. ` +
+                `Try upload_media first and pass r2_key instead, or set auto_rehost=false ` +
+                `if you're sure the URL is publicly durable and every target platform ` +
+                `accepts URL ingest.`,
+          blocked: rehost.blocked,
+        };
+      }
+      resolvedMediaUrl = rehost.signedUrl;
+      resolvedMediaUrlIsTrustedR2 = true;
+    }
+
+    if (shouldRehost && resolvedMediaUrls && resolvedMediaUrls.length > 0) {
+      const rehosted = await Promise.all(
+        resolvedMediaUrls.map((u, index) =>
+          resolvedMediaUrlsAreTrustedR2[index]
+            ? Promise.resolve({ signedUrl: u, r2Key: '' })
+            : rehostExternalUrl(u, projectId)
+        )
+      );
+      const failIdx = rehosted.findIndex(r => 'error' in r);
+      if (failIdx !== -1) {
+        const failed = rehosted[failIdx] as { error: string; blocked?: boolean };
+        return {
+          error:
+            `Failed to persist media_urls[${failIdx}] into R2: ${failed.error}. ` +
+            (surface === 'plan'
+              ? `Try upload_media first and pass r2_keys instead.`
+              : `Try upload_media first and pass r2_keys instead, or set auto_rehost=false.`),
+          blocked: failed.blocked,
+        };
+      }
+      resolvedMediaUrls = (rehosted as { signedUrl: string; r2Key: string }[]).map(
+        r => r.signedUrl
+      );
+      resolvedMediaUrlsAreTrustedR2 = resolvedMediaUrls.map(() => true);
+    }
+  } catch (resolveErr) {
+    return { error: `Failed to resolve media: ${sanitizeError(resolveErr)}` };
+  }
+
+  const hasResolvedMedia = Boolean(
+    resolvedMediaUrl || (resolvedMediaUrls && resolvedMediaUrls.length > 0)
+  );
+  const inferredMediaType = inferScheduleMediaType(
+    media_type,
+    [resolvedMediaUrl, r2_key],
+    [resolvedMediaUrls, r2_keys]
+  );
+  const resolvedMediaType = inferredMediaType ?? input.media_type_hint ?? null;
+  if (hasResolvedMedia && !resolvedMediaType) {
+    return {
+      error:
+        'media_type is required when the media format cannot be inferred from a file extension. ' +
+        'Set IMAGE, VIDEO, or CAROUSEL_ALBUM explicitly.',
+    };
+  }
+
+  // Validate every final media URL even when auto_rehost=false. Otherwise
+  // the persistence opt-out would also become an SSRF-validation bypass.
+  const finalUrls = [resolvedMediaUrl, ...(resolvedMediaUrls ?? [])].filter(
+    (value): value is string => typeof value === 'string' && value.length > 0
+  );
+  for (const url of finalUrls) {
+    const validationError = await validatePublishMediaUrl(url);
+    if (validationError) {
+      return { error: `Media URL blocked: ${validationError}` };
+    }
+  }
+
+  return {
+    mediaUrl: resolvedMediaUrl,
+    mediaUrls: resolvedMediaUrls,
+    mediaType: resolvedMediaType,
+  };
+}
+
+/**
+ * Publishing defaults for every route. TikTok goes to inbox mode until the audit
+ * is approved, and each platform gets its native AI disclosure unless the caller
+ * set the field.
+ */
+function applyPublishDefaults(
+  platforms: string[],
+  metadata: Record<string, Record<string, unknown>> | undefined
+): {
+  metadata: Record<string, Record<string, unknown>> | undefined;
+  tiktokAutoInboxApplied: boolean;
+} {
+  let normalized = metadata;
+  let tiktokAutoInboxApplied = false;
+  if (!TIKTOK_AUDIT_APPROVED && platforms.includes('TikTok')) {
+    const tiktokMeta = normalized?.tiktok;
+    if (!(tiktokMeta && 'use_inbox' in tiktokMeta)) {
+      normalized = {
+        ...(normalized ?? {}),
+        tiktok: { ...(tiktokMeta ?? {}), use_inbox: true },
+      };
+      tiktokAutoInboxApplied = true;
+    }
+  }
+  const defaultAiDisclosure = (platformKey: string, field: string): void => {
+    const existing = normalized?.[platformKey];
+    if (existing && existing[field] !== undefined) return;
+    normalized = {
+      ...(normalized ?? {}),
+      [platformKey]: { ...(existing ?? {}), [field]: true },
+    };
+  };
+  if (platforms.includes('TikTok')) defaultAiDisclosure('tiktok', 'is_ai_generated');
+  if (platforms.includes('Instagram')) defaultAiDisclosure('instagram', 'is_ai_generated');
+  if (platforms.includes('YouTube')) defaultAiDisclosure('youtube', 'contains_synthetic_media');
+  if (platforms.includes('Twitter')) defaultAiDisclosure('twitter', 'is_ai_generated');
+  return { metadata: normalized, tiktokAutoInboxApplied };
+}
+
+// ---------------------------------------------------------------------------
+// Stored-plan claim path
+//
+// When the server supports it, each post of a stored plan is claimed before it
+// is sent. The claim returns the key, the time and the exact content to send,
+// so a retry of the same plan cannot post twice and what goes out is what the
+// server recorded. The helpers below are pure; the handler wires them up.
+// ---------------------------------------------------------------------------
+
+/** The server takes at most this many entries per claim or settle call. */
+export const PLAN_CLAIM_BATCH = 10;
+/** A key is not used with less than this left before its send-by time. */
+export const PLAN_SEND_BY_MARGIN_MS = 5_000;
+/**
+ * Every error code this tool records for a send. `final` codes say plainly
+ * that nothing was scheduled; the others keep the key so a later run can find
+ * a post that did land.
+ */
+export const PLAN_SEND_CODES = {
+  final: ['RATE_LIMITED', 'REFUSED', 'SAFETY_BLOCKED', 'QUALITY_GATE', 'MEDIA_FINAL'],
+  open: ['SEND_OUTCOME_UNKNOWN', 'SEND_WINDOW_MISSED', 'MEDIA_UNAVAILABLE'],
+} as const;
+const PLAN_SLOT_DEFAULT_UTC_HOUR = 10;
+const PLAN_SLOT_STAGGER_MS = 2 * 60 * 60 * 1000;
+
+export type PlanSlotSource = 'schedule_at' | 'suggested_local_time' | 'default_10utc';
+export type PlanSlot =
+  | { slot: string; slot_source: PlanSlotSource }
+  | { unresolved: 'no_planned_date' | 'suggested_time_unresolved' | 'invalid_schedule_at' };
+
+type PlanTiming = { startDate?: string; endDate?: string; timezone?: string };
+
+function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
+}
+
+function validTimeZone(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value === '') return undefined;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Dates and time zone of a plan: the top level wins, then its `data` object. */
+export function planTiming(plan: Record<string, unknown> | undefined): PlanTiming {
+  const field = (name: string): unknown =>
+    plan?.[name] !== undefined
+      ? plan[name]
+      : isPlainRecord(plan?.data)
+        ? plan.data[name]
+        : undefined;
+  const adapter = field('adapter');
+  const zone =
+    isPlainRecord(adapter) && adapter.timezone !== undefined ? adapter.timezone : field('timezone');
+  const start = field('start_date');
+  const end = field('end_date');
+  return {
+    ...(isCalendarDate(start) ? { startDate: start } : {}),
+    ...(isCalendarDate(end) ? { endDate: end } : {}),
+    ...(validTimeZone(zone) ? { timezone: validTimeZone(zone) } : {}),
+  };
+}
+
+/** A post's own date when it is inside the plan's range, else start date + (day - 1). */
+function planPostDate(post: Record<string, unknown>, timing: PlanTiming): string | undefined {
+  const date = post.date;
+  if (
+    isCalendarDate(date) &&
+    (!timing.startDate || date >= timing.startDate) &&
+    (!timing.endDate || date <= timing.endDate)
+  ) {
+    return date;
+  }
+  const day = post.day;
+  if (timing.startDate && typeof day === 'number' && Number.isInteger(day) && day >= 1) {
+    const derived = new Date(Date.parse(`${timing.startDate}T00:00:00Z`) + (day - 1) * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    if (!timing.endDate || derived <= timing.endDate) return derived;
+  }
+  return undefined;
+}
+
+function timeZoneOffsetMs(timeZone: string, utcMs: number): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(utcMs));
+  const get = (type: string) => Number(parts.find(part => part.type === type)?.value);
+  return (
+    Date.UTC(
+      get('year'),
+      get('month') - 1,
+      get('day'),
+      get('hour') % 24,
+      get('minute'),
+      get('second')
+    ) - utcMs
+  );
+}
+
+/** Wall-clock time on a date in a time zone, as UTC milliseconds. */
+function zonedTimeToUtcMs(date: string, hour: number, minute: number, timeZone: string): number {
+  const [y, m, d] = date.split('-').map(Number);
+  const local = Date.UTC(y, m - 1, d, hour, minute);
+  const first = local - timeZoneOffsetMs(timeZone, local);
+  return local - timeZoneOffsetMs(timeZone, first);
+}
+
+/**
+ * The time each post of a stored plan is claimed for, by post id. Pure, and
+ * computed over the full post list in stored order, so a post's time never
+ * depends on which other posts are approved or already sent.
+ *  - a post with a schedule time uses exactly that time;
+ *  - else its planned date at its suggested local time in the plan's time zone;
+ *  - else its planned date at 10:00 UTC (a second post of the same platform at
+ *    the same instant moves two hours later).
+ * A post whose time cannot be worked out is reported, never guessed.
+ */
+export function planClaimSlots(
+  posts: Array<Record<string, unknown>>,
+  timing: PlanTiming
+): Map<string, PlanSlot> {
+  const slots = new Map<string, PlanSlot>();
+  const used = new Map<string, Set<number>>();
+  for (const post of posts) {
+    const id = typeof post.id === 'string' ? post.id : undefined;
+    if (!id) continue;
+    if (typeof post.schedule_at === 'string' && post.schedule_at !== '') {
+      // A time written without a zone is read as UTC, as the server reads it,
+      // whatever the zone of the machine this runs on.
+      const zoneless = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(post.schedule_at);
+      const ms = Date.parse(zoneless ? `${post.schedule_at}Z` : post.schedule_at);
+      slots.set(
+        id,
+        Number.isFinite(ms)
+          ? { slot: new Date(ms).toISOString(), slot_source: 'schedule_at' }
+          : { unresolved: 'invalid_schedule_at' }
+      );
+      continue;
+    }
+    const date = planPostDate(post, timing);
+    if (!date) {
+      slots.set(id, { unresolved: 'no_planned_date' });
+      continue;
+    }
+    const brief = isPlainRecord(post.draft_brief) ? post.draft_brief : undefined;
+    const suggested = brief?.suggested_local_time;
+    if (typeof suggested === 'string' && suggested !== '') {
+      const match = /^(\d{1,2}):(\d{2})$/.exec(suggested);
+      if (!match || Number(match[1]) > 23 || Number(match[2]) > 59 || !timing.timezone) {
+        slots.set(id, { unresolved: 'suggested_time_unresolved' });
+        continue;
+      }
+      const ms = zonedTimeToUtcMs(date, Number(match[1]), Number(match[2]), timing.timezone);
+      slots.set(id, { slot: new Date(ms).toISOString(), slot_source: 'suggested_local_time' });
+      continue;
+    }
+    let ms = Date.parse(`${date}T00:00:00Z`) + PLAN_SLOT_DEFAULT_UTC_HOUR * 3_600_000;
+    const platform = String(post.platform ?? '').toLowerCase();
+    const taken = used.get(platform) ?? new Set<number>();
+    while (taken.has(ms)) ms += PLAN_SLOT_STAGGER_MS;
+    taken.add(ms);
+    used.set(platform, taken);
+    slots.set(id, { slot: new Date(ms).toISOString(), slot_source: 'default_10utc' });
+  }
+  return slots;
+}
+
+/**
+ * Is the claim feature absent for this account? Two exact answers count: the
+ * server's own "switched off" code, and the answer of a server that does not
+ * have the feature at all (it cannot have handed out a key, so there is
+ * nothing to protect). Any other failure, including "could not tell whether
+ * it is on", is a real failure and must not fall back to sending without a
+ * claim, because that could post twice.
+ */
+export function planClaimFeatureAbsent(
+  error: string | null | undefined,
+  failure: { kind?: string; status?: number; code?: string } | undefined
+): boolean {
+  if (failure?.kind !== 'http') return false;
+  if (failure.status === 503 && failure.code === 'plan_schedule_disabled') return true;
+  return failure.status === 400 && failure.code === undefined && error === 'Unknown action';
+}
+
+/**
+ * The claim answers whose words may say "run again": the post was not looked at in this run
+ * (on the server, entries past the batch size are `deferred`, `batch_limit`, before any read of
+ * the post). Following them changes nothing in the post, so the
+ * next run hands the same post to the same claim decision; they never mint a key outside it.
+ * EVERY other answer, and any answer this client does not know, is LOOK-FIRST: the server decides
+ * it before, or without, a check that no earlier send or claim of the post exists (validation,
+ * approvals and accounts are decided before the earlier-send checks; a released claim is followed
+ * by a fresh key on a later run). Moving a reason onto this list needs the server line as evidence.
+ */
+export const PLAIN_RERUN_REASONS: readonly string[] = ['batch_limit'];
+
+/** True for every claim answer except an already-settled post and a PLAIN_RERUN_REASONS deferral. */
+export function planClaimLookFirst(result: Record<string, unknown>): boolean {
+  const kind = String(result.result ?? '');
+  if (kind === 'already_settled') return false;
+  const reason = typeof result.reason === 'string' ? result.reason : '';
+  return !(kind === 'deferred' && PLAIN_RERUN_REASONS.includes(reason));
+}
+
+/** The row a plan answer shows for a post the server did not hand a key for. */
+export function planClaimRow(
+  entry: { post_id: string; platform: string },
+  result: Record<string, unknown>
+): {
+  id: string;
+  platform: string;
+  success: false;
+  state: 'not_sent';
+  error: string;
+  error_type: 'platform_policy';
+  retryable: boolean;
+} {
+  return {
+    id: entry.post_id,
+    platform: entry.platform,
+    success: false,
+    state: 'not_sent',
+    error: planClaimReasonText(result),
+    error_type: 'platform_policy',
+    // only a deferral on PLAIN_RERUN_REASONS is a plain rerun
+    retryable: !planClaimLookFirst(result),
+  };
+}
+
+/** The reasons planClaimReasonText has words for (a test sorts every one into a list). */
+export const PLAN_CLAIM_KNOWN_REASONS: readonly string[] = [
+  'prior_post_failed',
+  'send_deadline_passed',
+  'retry_after_failure_wait',
+  'slot_passed',
+  'slot_passed_released',
+  'slot_mismatch',
+  'slot_rule_mismatch',
+  'slot_outside_planned_date',
+  'no_planned_date',
+  'invalid_timezone',
+  'approval_stale',
+  'approval_snapshot_missing',
+  'approval_rejected',
+  'awaiting_approval',
+  'post_status_blocked',
+  'approval_changes_platform',
+  'invalid_entry',
+  'invalid_schedule_at',
+  'garbled_state_reset',
+  'claim_unverified',
+  'claim_changed',
+  'invalid_slot',
+  'invalid_slot_source',
+  'batch_limit',
+  'duplicate_post_id',
+  'approvals_unavailable',
+  'claimed_elsewhere',
+  'web_result_unresolved',
+  'untracked_posts_exist',
+  'account_conflict',
+  'account_unavailable',
+  'account_unresolved',
+  'lookup_unavailable',
+  'claim_state_inconsistent',
+  'platform_mismatch',
+  'unknown_post',
+];
+
+/** A server token, or fixed words when it is not a plain token (never echoes other text). */
+function claimToken(value: string): string {
+  return /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : 'an answer this tool has no words for';
+}
+
+/**
+ * The stored fact of a claim answer, in words. No advice and no claim that anything was or was not
+ * sent: every reason except a plain deferral is followed by LOOK_FIRST_SENTENCE.
+ */
+export function planClaimFact(result: Record<string, unknown>): string {
+  const kind = String(result.result ?? '');
+  const reason = typeof result.reason === 'string' ? result.reason : '';
+  if (kind === 'in_flight') {
+    return "An earlier attempt holds this post's claim.";
+  }
+  if (kind === 'state_reset') return 'Its damaged scheduling record was reset.';
+  if (kind === 'unknown_post') return 'The stored plan has no post with this id for this platform.';
+  if (kind === 'changed') {
+    const fields = Array.isArray(result.fields) ? result.fields.map(String).join(', ') : '';
+    return `The post differs from the server's record of it${fields ? ` (${fields})` : ''}.`;
+  }
+  const facts: Record<string, string> = {
+    prior_post_failed:
+      'An earlier send of this post failed or was cancelled; sending it again needs your confirmation.',
+    send_deadline_passed: 'The send window of an earlier claim of this post closed.',
+    retry_after_failure_wait: 'An earlier attempt for this post recorded a failure.',
+    // The server refuses when the slot is less than five minutes away (SLOT_LEAD_MS).
+    slot_passed: SLOT_PASSED_FACT,
+    slot_passed_released:
+      'The server found no post under the earlier key and released the claim. It issued no key ' +
+      'for this post in this run.',
+    slot_mismatch: 'The post is already recorded for a different time.',
+    slot_rule_mismatch: 'Its planned time does not match the plan.',
+    slot_outside_planned_date: 'Its time falls outside its planned date.',
+    no_planned_date: 'It has no planned date.',
+    invalid_timezone: 'The plan has no valid time zone for its suggested time.',
+    approval_stale: 'Its approval no longer matches the post.',
+    approval_snapshot_missing: 'It has no approval record to check against.',
+    approval_rejected: 'It was rejected in review.',
+    awaiting_approval: 'It is still waiting for approval.',
+    post_status_blocked: 'Its status in the plan does not allow sending.',
+    approval_changes_platform: 'Its approved edit names a different platform.',
+    invalid_entry: 'The request for this post was not accepted.',
+    invalid_schedule_at: 'Its schedule time is not a valid date.',
+    garbled_state_reset: 'Its damaged scheduling record was reset.',
+    claim_unverified: 'The server could not confirm its record of this post.',
+    claim_changed: 'The plan changed while this post was being recorded.',
+    invalid_slot: 'The time asked for this post was not accepted.',
+    invalid_slot_source: 'The time asked for this post was not accepted.',
+    batch_limit: 'This post was not processed in this run.',
+    duplicate_post_id: 'The plan holds this post id more than once.',
+    approvals_unavailable: 'Approvals could not be read.',
+    claimed_elsewhere: 'Another run holds this post.',
+    web_result_unresolved: 'A send from the app is still being confirmed for this post.',
+    untracked_posts_exist: 'Posts already exist for this plan that are not recorded against it.',
+    account_conflict: 'The plan names different accounts for this platform.',
+    account_unavailable: 'The chosen account is not connected or not usable.',
+    account_unresolved: 'No single account could be chosen for this post.',
+    lookup_unavailable: 'The server could not check existing posts for this post.',
+    claim_state_inconsistent: 'The stored scheduling record for this post is damaged.',
+    platform_mismatch: 'The post is stored for a different platform.',
+    unknown_post: 'The stored plan has no post with this id.',
+  };
+  return (
+    facts[reason] ??
+    `The server issued no key for this post (${claimToken(reason || kind || 'no reason given')}).`
+  );
+}
+
+/** The words of a post the server did not hand a key for. */
+export function planClaimReasonText(result: Record<string, unknown>): string {
+  if (String(result.result ?? '') === 'already_settled') {
+    return 'Already scheduled by an earlier run; not sent again.';
+  }
+  if (!planClaimLookFirst(result)) return 'Not processed in this run. Run again to continue.';
+  return `${planClaimFact(result)} ${LOOK_FIRST_SENTENCE}`;
+}
+
+/**
+ * The error code recorded for a send that did not succeed. A code the server
+ * treats as final is used only when the publisher clearly refused before
+ * anything was scheduled; every unclear outcome is recorded as unknown, which
+ * keeps the key so a later run can find a post that did land.
+ */
+export function planSendFailureCode(
+  error: string | null | undefined,
+  failure: { kind?: string; status?: number } | undefined
+): string {
+  if (failure?.kind !== 'http') return 'SEND_OUTCOME_UNKNOWN';
+  if (failure.status === 429) return 'RATE_LIMITED';
+  // Not signed in or not allowed: the request never reached the publisher.
+  if (failure.status === 401 || failure.status === 403) return 'REFUSED';
+  if (failure.status === 400 || failure.status === 422) {
+    return (error ?? '').toLowerCase().includes('safety') ? 'SAFETY_BLOCKED' : 'REFUSED';
+  }
+  return 'SEND_OUTCOME_UNKNOWN';
 }
 
 export function registerDistributionTools(server: McpServer): void {
@@ -285,7 +1735,7 @@ export function registerDistributionTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'schedule_post',
-    'Publish or schedule a post to connected social platforms. ALWAYS call `list_connected_accounts` FIRST — if the target platform is not connected, call `start_platform_connection` to get a one-time browser deep link the user opens to complete the platform OAuth (this is a one-time setup on socialneuron.com, not another OAuth in Claude). After they approve, call `wait_for_connection` and only then call schedule_post. For Instagram carousels: use media_type=CAROUSEL_ALBUM with 2-10 media_urls. For YouTube: title is required. schedule_at uses ISO 8601 (e.g. "2026-03-20T14:00:00Z") — omit to post immediately.',
+    'Publish or schedule a post to connected social platforms. Needs a connected account for each target platform (see `list_connected_accounts`). A platform that is not connected needs a one-time browser connection on socialneuron.com (`start_platform_connection`, then `wait_for_connection`); it is not another OAuth in Claude. For Instagram carousels: use media_type=CAROUSEL_ALBUM with 2-10 media_urls. For YouTube: title is required. schedule_at uses ISO 8601 (e.g. "2026-03-20T14:00:00Z") — omit to post immediately. Pass project_id whenever the account has more than one brand/project — see the project_id field for what happens if you omit it on a multi-brand account.',
     {
       media_url: z
         .string()
@@ -332,6 +1782,12 @@ export function registerDistributionTools(server: McpServer): void {
         .optional()
         .describe(
           'Array of async job IDs for carousel posts. Each resolves to stored media. Alternative to media_urls/r2_keys.'
+        ),
+      confirm_resend_after_unknown: z
+        .boolean()
+        .optional()
+        .describe(
+          'Set to true ONLY after the user has checked the platform and confirmed the earlier post is not there, and never on your own initiative. Needed only when a resend was refused because an earlier post with the same content has an unknown outcome and may be live.'
         ),
       platform_metadata: z
         .object({
@@ -411,11 +1867,38 @@ export function registerDistributionTools(server: McpServer): void {
             .optional(),
           linkedin: z
             .object({
-              article_url: z.string().optional(),
+              article_url: z
+                .string()
+                .nullable()
+                .optional()
+                .describe(
+                  'Not supported yet: a LinkedIn post carrying a link card (article_url or article_title) is refused. Put the link in the post text instead.'
+                ),
+              // Any type is accepted here: a LinkedIn post refuses anything but
+              // PUBLIC or CONNECTIONS in the handler, and a post for another
+              // platform drops it unused, as the schema always did.
+              visibility: z
+                .unknown()
+                .optional()
+                .describe(
+                  'Who can see the post: PUBLIC (anyone on LinkedIn, the default when omitted) or CONNECTIONS (1st-degree connections only). Other values are refused.'
+                ),
             })
-            .optional(),
+            // Other spellings (for example articleUrl, article_title) reach the
+            // handler, which refuses any link-card field without regard to case.
+            .catchall(z.unknown())
+            .optional()
+            .describe(
+              'LinkedIn metadata. The key is matched without regard to case (linkedin or LinkedIn).'
+            ),
           twitter: z
             .object({
+              is_ai_generated: z
+                .boolean()
+                .optional()
+                .describe(
+                  'X (Twitter) AI self-disclosure. Forwarded to X as made_with_ai on POST /2/tweets. Defaults to true for MCP posts; explicit false is honoured only for allowlisted first-party accounts — everyone else is coerced to true server-side (EU AI Act Art 50 fail-closed contract).'
+                ),
               paid_partnership: z
                 .boolean()
                 .optional()
@@ -444,9 +1927,12 @@ export function registerDistributionTools(server: McpServer): void {
             .passthrough()
             .optional(),
         })
+        // Other keys reach the handler, which keeps any spelling of LinkedIn
+        // (for example "LinkedIn") and drops the rest, as before.
+        .catchall(z.unknown())
         .optional()
         .describe(
-          'Platform-specific metadata. Example: {"tiktok":{"privacy_status":"PUBLIC_TO_EVERYONE"}, "youtube":{"title":"My Video"}}'
+          'Platform-specific metadata. Example: {"tiktok":{"privacy_status":"PUBLIC_TO_EVERYONE"}, "youtube":{"title":"My Video"}, "linkedin":{"visibility":"CONNECTIONS"}}'
         ),
       media_type: z
         .enum(['IMAGE', 'VIDEO', 'CAROUSEL_ALBUM'])
@@ -471,7 +1957,7 @@ export function registerDistributionTools(server: McpServer): void {
         )
         .min(1)
         .describe(
-          'Target platforms (array). Each must have active OAuth — check list_connected_accounts first. Values: youtube, tiktok, instagram, twitter, linkedin, facebook, threads, bluesky.'
+          'Target platforms (array). Each must have an active connection (see list_connected_accounts). Values: youtube, tiktok, instagram, twitter, linkedin, facebook, threads, bluesky.'
         ),
       title: z
         .string()
@@ -489,6 +1975,12 @@ export function registerDistributionTools(server: McpServer): void {
         .describe(
           'ISO 8601 UTC datetime for scheduled posting (e.g. "2026-03-20T14:00:00Z"). Omit to post immediately. Must be in the future.'
         ),
+      scheduled_at: z
+        .string()
+        .optional()
+        .describe(
+          'Alias of schedule_at (reschedule_post uses this spelling). If both are set, schedule_at wins.'
+        ),
       project_id: z
         .string()
         .uuid()
@@ -496,8 +1988,8 @@ export function registerDistributionTools(server: McpServer): void {
         .describe(
           'Social Neuron brand/project ID to associate this post with. REQUIRED when the account ' +
             'has multiple brands/projects — omitting it only auto-resolves when there is exactly ' +
-            'one accessible project. Call list_connected_accounts first to discover the correct ' +
-            'project_id and confirm the platform is connected for that brand.'
+            "one accessible project. list_connected_accounts shows each brand's project_id and " +
+            'whether the platform is connected for that brand.'
         ),
       response_format: z
         .enum(['text', 'json'])
@@ -552,6 +2044,7 @@ export function registerDistributionTools(server: McpServer): void {
       title,
       hashtags,
       schedule_at,
+      scheduled_at,
       project_id,
       response_format,
       attribution,
@@ -564,8 +2057,39 @@ export function registerDistributionTools(server: McpServer): void {
       account_id,
       account_ids,
       idempotency_key,
+      confirm_resend_after_unknown,
     }) => {
       const format = response_format ?? 'text';
+      // #2601: `scheduled_at` used to be silently STRIPPED (schema only knew
+      // `schedule_at`), so a future-time request published immediately. Accept
+      // both spellings and hard-error on an unusable time — an immediate post
+      // is worse than an error when the caller asked for a future one.
+      const effectiveScheduleAt = schedule_at ?? scheduled_at;
+      if (effectiveScheduleAt !== undefined) {
+        const parsed = new Date(effectiveScheduleAt);
+        if (Number.isNaN(parsed.getTime())) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `schedule_at is not a parseable ISO 8601 datetime: "${effectiveScheduleAt}". Refusing to publish immediately.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        if (parsed.getTime() < Date.now() - 60_000) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `schedule_at is in the past (${parsed.toISOString()}). Refusing to publish immediately — omit schedule_at to post now.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
       if ((!caption || caption.trim().length === 0) && (!title || title.trim().length === 0)) {
         return {
           content: [
@@ -574,6 +2098,16 @@ export function registerDistributionTools(server: McpServer): void {
               text: 'Either caption or title is required.',
             },
           ],
+          isError: true,
+        };
+      }
+      const linkedinMetadata = normalizeLinkedInMetadata(platform_metadata, {
+        knownKeysOnly: true,
+        targetsLinkedIn: platforms.some(p => p.toLowerCase() === 'linkedin'),
+      });
+      if ('error' in linkedinMetadata) {
+        return {
+          content: [{ type: 'text' as const, text: `Cannot post — ${linkedinMetadata.error}` }],
           isError: true,
         };
       }
@@ -632,221 +2166,21 @@ export function registerDistributionTools(server: McpServer): void {
       }
 
       // --- Resolve R2 keys / job IDs to signed URLs ---
-      let resolvedMediaUrl = media_url;
-      let resolvedMediaUrls = media_urls;
-      // Trust R2 provenance only when this process obtained the signed URL by
-      // resolving an owned R2 key. A caller can append X-Amz-Signature to any
-      // host, so the query parameter alone is never an authenticity signal.
-      let resolvedMediaUrlIsTrustedR2 = false;
-      let resolvedMediaUrlsAreTrustedR2 = (media_urls ?? []).map(() => false);
-
-      const signR2Key = async (key: string): Promise<string | null> => {
-        // Strip r2:// prefix if present (job result_urls use this format)
-        const cleanKey = key.startsWith('r2://') ? key.slice(5) : key;
-        const { data: signData } = await callEdgeFunction<{
-          signedUrl?: string;
-          url?: string;
-        }>('get-signed-url', { r2Key: cleanKey, operation: 'get' }, { timeoutMs: 10_000 });
-        return signData?.signedUrl ?? signData?.url ?? null;
-      };
-
-      const resolveJobId = async (
-        jid: string
-      ): Promise<{ url: string; trustedR2: boolean } | null> => {
-        const { data: jobData } = await callEdgeFunction<{
-          success: boolean;
-          job?: { result_url: string | null; status: string };
-        }>('mcp-data', { action: 'job-status', jobId: jid }, { timeoutMs: 10_000 });
-        const resultUrl = jobData?.job?.result_url;
-        if (!resultUrl) return null;
-        // R2 keys don't start with http — sign them
-        if (!resultUrl.startsWith('http')) {
-          const signed = await signR2Key(resultUrl);
-          return signed ? { url: signed, trustedR2: true } : null;
-        }
-        return { url: resultUrl, trustedR2: false };
-      };
-
-      try {
-        if (r2_key && !resolvedMediaUrl) {
-          const signed = await signR2Key(r2_key);
-          if (!signed) {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: `Failed to sign media key. Verify the key exists and you have access.`,
-                },
-              ],
-              isError: true,
-            };
-          }
-          resolvedMediaUrl = signed;
-          resolvedMediaUrlIsTrustedR2 = true;
-        } else if (job_id && !resolvedMediaUrl && !r2_key) {
-          const resolved = await resolveJobId(job_id);
-          if (!resolved) {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: `Job ${job_id} has no result URL. It may still be processing — use check_status first.`,
-                },
-              ],
-              isError: true,
-            };
-          }
-          resolvedMediaUrl = resolved.url;
-          resolvedMediaUrlIsTrustedR2 = resolved.trustedR2;
-        }
-
-        if (r2_keys && r2_keys.length > 0 && !resolvedMediaUrls) {
-          const signed = await Promise.all(r2_keys.map(signR2Key));
-          const failIdx = signed.findIndex(s => !s);
-          if (failIdx !== -1) {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: `Failed to sign media key at index ${failIdx}. Verify the key exists and you have access.`,
-                },
-              ],
-              isError: true,
-            };
-          }
-          resolvedMediaUrls = signed as string[];
-          resolvedMediaUrlsAreTrustedR2 = signed.map(() => true);
-        } else if (job_ids && job_ids.length > 0 && !resolvedMediaUrls && !r2_keys) {
-          const resolved = await Promise.all(job_ids.map(resolveJobId));
-          const failIdx = resolved.findIndex(r => !r);
-          if (failIdx !== -1) {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: `Job ${job_ids[failIdx]} has no result URL. Use check_status to verify completion.`,
-                },
-              ],
-              isError: true,
-            };
-          }
-          const resolvedJobs = resolved as Array<{ url: string; trustedR2: boolean }>;
-          resolvedMediaUrls = resolvedJobs.map(item => item.url);
-          resolvedMediaUrlsAreTrustedR2 = resolvedJobs.map(item => item.trustedR2);
-        }
-
-        // --- Persist caller-supplied temporary URLs ---
-        // Keeps scheduled posts alive past ephemeral-URL expiry and feeds
-        // byte-upload platforms (X, LinkedIn, YouTube, Bluesky). Fires for
-        // any URL that is not already R2-signed, regardless of source —
-        // this covers caller-supplied media_url(s) AND kie.ai / other
-        // generators whose job_id result_url is a raw ephemeral URL rather
-        // than a persisted R2 key. URLs already bearing X-Amz-Signature
-        // (signed by our get-signed-url EF) are skipped.
-        // Only URLs signed from an owned R2 key above may skip rehosting.
-        const shouldRehost = auto_rehost !== false;
-        if (shouldRehost && resolvedMediaUrl && !resolvedMediaUrlIsTrustedR2) {
-          const rehost = await rehostExternalUrl(resolvedMediaUrl, resolvedProjectId);
-          if ('error' in rehost) {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text:
-                    `Failed to persist media URL into R2: ${rehost.error}. ` +
-                    `Try upload_media first and pass r2_key instead, or set auto_rehost=false ` +
-                    `if you're sure the URL is publicly durable and every target platform ` +
-                    `accepts URL ingest.`,
-                },
-              ],
-              isError: true,
-            };
-          }
-          resolvedMediaUrl = rehost.signedUrl;
-          resolvedMediaUrlIsTrustedR2 = true;
-        }
-
-        if (shouldRehost && resolvedMediaUrls && resolvedMediaUrls.length > 0) {
-          const rehosted = await Promise.all(
-            resolvedMediaUrls.map((u, index) =>
-              resolvedMediaUrlsAreTrustedR2[index]
-                ? Promise.resolve({ signedUrl: u, r2Key: '' })
-                : rehostExternalUrl(u, resolvedProjectId)
-            )
-          );
-          const failIdx = rehosted.findIndex(r => 'error' in r);
-          if (failIdx !== -1) {
-            const failed = rehosted[failIdx] as { error: string };
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text:
-                    `Failed to persist media_urls[${failIdx}] into R2: ${failed.error}. ` +
-                    `Try upload_media first and pass r2_keys instead, or set auto_rehost=false.`,
-                },
-              ],
-              isError: true,
-            };
-          }
-          resolvedMediaUrls = (rehosted as { signedUrl: string; r2Key: string }[]).map(
-            r => r.signedUrl
-          );
-          resolvedMediaUrlsAreTrustedR2 = resolvedMediaUrls.map(() => true);
-        }
-      } catch (resolveErr) {
+      const resolvedMedia = await resolvePublishMedia(
+        { media_url, media_urls, r2_key, r2_keys, job_id, job_ids, media_type, auto_rehost },
+        resolvedProjectId
+      );
+      if ('error' in resolvedMedia) {
         return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Failed to resolve media: ${sanitizeError(resolveErr)}`,
-            },
-          ],
+          content: [{ type: 'text' as const, text: resolvedMedia.error }],
           isError: true,
         };
       }
-
-      const hasResolvedMedia = Boolean(
-        resolvedMediaUrl || (resolvedMediaUrls && resolvedMediaUrls.length > 0)
-      );
-      const resolvedMediaType = inferScheduleMediaType(
-        media_type,
-        [resolvedMediaUrl, r2_key],
-        [resolvedMediaUrls, r2_keys]
-      );
-      if (hasResolvedMedia && !resolvedMediaType) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text:
-                'media_type is required when the media format cannot be inferred from a file extension. ' +
-                'Set IMAGE, VIDEO, or CAROUSEL_ALBUM explicitly.',
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      // Validate every final media URL even when auto_rehost=false. Otherwise
-      // the persistence opt-out would also become an SSRF-validation bypass.
-      const finalUrls = [resolvedMediaUrl, ...(resolvedMediaUrls ?? [])].filter(
-        (value): value is string => typeof value === 'string' && value.length > 0
-      );
-      for (const url of finalUrls) {
-        const validationError = await validatePublishMediaUrl(url);
-        if (validationError) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: `Media URL blocked: ${validationError}`,
-              },
-            ],
-            isError: true,
-          };
-        }
-      }
+      const {
+        mediaUrl: resolvedMediaUrl,
+        mediaUrls: resolvedMediaUrls,
+        mediaType: resolvedMediaType,
+      } = resolvedMedia;
 
       // Normalize platform names to DB convention (capitalized) before sending
       const normalizedPlatforms = platforms.map(p => PLATFORM_CASE_MAP[p.toLowerCase()] || p);
@@ -898,98 +2232,74 @@ export function registerDistributionTools(server: McpServer): void {
         finalCaption = `${finalCaption}\n\nCreated with Social Neuron`;
       }
 
-      // Auto-flip TikTok to inbox-mode pre-audit. Direct Post is rate-limited
-      // to 5 users/24h with forced SELF_ONLY privacy until TikTok audit
-      // approves — external users hit a hard cap. Composer applies the same
-      // default via defaultTikTokInboxMode(). User can override by setting
-      // platform_metadata.tiktok.use_inbox=false explicitly.
-      let normalizedPlatformMetadata = platform_metadata as
-        Record<string, Record<string, unknown>> | undefined;
-      const tiktokAutoInboxApplied = (() => {
-        if (TIKTOK_AUDIT_APPROVED) return false;
-        if (!normalizedPlatforms.includes('TikTok')) return false;
-        const tiktokMeta = normalizedPlatformMetadata?.tiktok;
-        // Caller already chose — respect their decision.
-        if (tiktokMeta && 'use_inbox' in tiktokMeta) return false;
-        normalizedPlatformMetadata = {
-          ...(normalizedPlatformMetadata ?? {}),
-          tiktok: {
-            ...(tiktokMeta ?? {}),
-            use_inbox: true,
-          },
-        };
-        return true;
-      })();
+      // TikTok inbox mode and AI disclosure defaults, shared with plan scheduling.
+      // use_inbox=false and an explicit disclosure value remain the caller's choice.
+      // A post that does not target LinkedIn sends (and keys on) its metadata in
+      // exactly the shape it had before LinkedIn support (preLinkedInKeyMetadata),
+      // so the request body, and the server ledger's hash of it, match the
+      // pre-upgrade request byte for byte.
+      const targetsLinkedIn = normalizedPlatforms.some(p => p.toLowerCase() === 'linkedin');
+      const { metadata: normalizedPlatformMetadata, tiktokAutoInboxApplied } = applyPublishDefaults(
+        normalizedPlatforms,
+        targetsLinkedIn ? linkedinMetadata.metadata : preLinkedInKeyMetadata(platform_metadata)
+      );
 
-      // MCP is an AI-assisted publishing surface, so use each platform's
-      // native AI disclosure by default. An explicit false remains available
-      // for verified human-shot/non-AI media.
-      const defaultAiDisclosure = (platformKey: string, field: string): void => {
-        const existing = normalizedPlatformMetadata?.[platformKey];
-        if (existing && existing[field] !== undefined) return;
-        normalizedPlatformMetadata = {
-          ...(normalizedPlatformMetadata ?? {}),
-          [platformKey]: {
-            ...(existing ?? {}),
-            [field]: true,
-          },
-        };
+      // Strict boolean: only a user-confirmed resend carries the key at all.
+      const confirmResend = confirm_resend_after_unknown === true;
+
+      const scheduleBody: Record<string, unknown> = {
+        mediaUrl: resolvedMediaUrl,
+        mediaUrls: resolvedMediaUrls,
+        mediaType: resolvedMediaType ?? undefined,
+        caption: finalCaption,
+        platforms: normalizedPlatforms,
+        title,
+        hashtags,
+        scheduledAt: effectiveScheduleAt,
+        projectId: resolvedProjectId,
+        project_id: resolvedProjectId,
+        connectedAccountIds: routing.connectedAccountIds,
+        ...(confirmResend ? { confirmResendAfterUnknown: true } : {}),
+        ...(normalizedPlatformMetadata
+          ? {
+              platformMetadata: convertPlatformMetadata(normalizedPlatformMetadata),
+            }
+          : {}),
+        // Attribution is assigned by the authenticated gateway. Visual QA
+        // attestations are server-produced evidence and are deliberately not
+        // accepted from an MCP caller.
       };
-      if (normalizedPlatforms.includes('TikTok')) {
-        defaultAiDisclosure('tiktok', 'is_ai_generated');
-      }
-      if (normalizedPlatforms.includes('Instagram')) {
-        defaultAiDisclosure('instagram', 'is_ai_generated');
-      }
-      if (normalizedPlatforms.includes('YouTube')) {
-        defaultAiDisclosure('youtube', 'contains_synthetic_media');
-      }
-
-      const { data, error } = await callEdgeFunction<SchedulePostResult>(
+      // P1-8 (2026-07-15 review): ALWAYS send an idempotency key. A 30s
+      // client timeout followed by an agent retry used to mint a second
+      // live publish; a stable key derived from the logical request makes
+      // retries collapse server-side (the EF already supports it).
+      // LinkedIn uses the same default key as every other platform (its
+      // audience varies it through platformMetadata).
+      const idempotencyKey = buildSchedulePostIdempotencyKey({
+        explicitKey: idempotency_key,
+        projectId: resolvedProjectId,
+        platforms: normalizedPlatforms,
+        caption: finalCaption,
+        title,
+        media: { media_url, media_urls, r2_key, r2_keys, job_id, job_ids },
+        scheduleAt: effectiveScheduleAt,
+        platformMetadata: normalizedPlatformMetadata,
+        confirmResendAfterUnknown: confirmResend,
+      });
+      const { data, error, failure } = await callEdgeFunction<SchedulePostResult>(
         'schedule-post',
-        {
-          mediaUrl: resolvedMediaUrl,
-          mediaUrls: resolvedMediaUrls,
-          mediaType: resolvedMediaType ?? undefined,
-          caption: finalCaption,
-          platforms: normalizedPlatforms,
-          title,
-          hashtags,
-          scheduledAt: schedule_at,
-          projectId: resolvedProjectId,
-          project_id: resolvedProjectId,
-          connectedAccountIds: routing.connectedAccountIds,
-          ...(normalizedPlatformMetadata
-            ? {
-                platformMetadata: convertPlatformMetadata(normalizedPlatformMetadata),
-              }
-            : {}),
-          // P1-8 (2026-07-15 review): ALWAYS send an idempotency key. A 30s
-          // client timeout followed by an agent retry used to mint a second
-          // live publish; a stable key derived from the logical request makes
-          // retries collapse server-side (the EF already supports it).
-          idempotencyKey:
-            idempotency_key ??
-            createHash('sha256')
-              .update(
-                JSON.stringify({
-                  projectId: resolvedProjectId,
-                  // Sorted: platform order must not vary the retry key (#2304).
-                  platforms: [...normalizedPlatforms].sort(),
-                  caption: finalCaption ?? '',
-                  title: title ?? '',
-                  media: media_urls ?? media_url ?? r2_keys ?? r2_key ?? null,
-                  scheduleAt: schedule_at ?? null,
-                })
-              )
-              .digest('hex')
-              .slice(0, 64),
-          // Attribution is assigned by the authenticated gateway. Visual QA
-          // attestations are server-produced evidence and are deliberately not
-          // accepted from an MCP caller.
-        },
+        { ...scheduleBody, idempotencyKey },
         { timeoutMs: 30_000 }
       );
+
+      const outcomeUnknownRefusal =
+        describeOutcomeUnknownRefusal(error, failure) ?? describeKeyReusedRefusal(error, failure);
+      if (outcomeUnknownRefusal) {
+        return {
+          content: [{ type: 'text' as const, text: outcomeUnknownRefusal }],
+          isError: true,
+        };
+      }
 
       if (error) {
         const timeoutHint = /tim(ed)? ?out/i.test(String(error))
@@ -1040,6 +2350,9 @@ export function registerDistributionTools(server: McpServer): void {
       for (const [platform, result] of Object.entries(data.results)) {
         if (result.success) {
           lines.push(`  ${platform}: OK (jobId=${result.jobId}, postId=${result.postId})`);
+          // Disclosure receipt (pilot feedback 2026-07-28): spell out where the
+          // AI disclosure went so `aiDisclosureAdded: false` is never mistaken
+          // for "no disclosure happened".
           const receipt = result.aiDisclosure;
           if (receipt) {
             const flags = receipt.platform_flags;
@@ -1048,6 +2361,11 @@ export function registerDistributionTools(server: McpServer): void {
                   flags.native_flag_value === null ? 'not transmitted' : flags.native_flag_value
                 }`
               : 'no native flag on this platform';
+            // 'delegated-to-user' (2026-08-11) is a distinct outcome from
+            // "not appended" — the caption was never transmittable at all
+            // (TikTok inbox video), so the generic "already present, opted
+            // out, or covered by the native flag" explanation would be
+            // false on this path. Read caption_label_decision FIRST.
             const captionPart =
               flags.caption_label_decision === 'delegated-to-user'
                 ? 'caption/AI label NOT sent — TikTok inbox mode carries neither; enable TikTok\'s own "AI-generated content" toggle in-app before publishing from the draft'
@@ -1099,11 +2417,15 @@ export function registerDistributionTools(server: McpServer): void {
         .uuid()
         .optional()
         .describe(
-          "Brand/project ID that owns the post. Defaults to the authenticated key's project or the account default."
+          'Brand/project ID that owns the post. May be omitted only when exactly one project is accessible.'
         ),
-      scheduled_at: ScheduleTimestampSchema
+      scheduled_at: z
+        .string()
+        .datetime({ offset: true })
         .describe('New future publish time as an ISO 8601 datetime with timezone.'),
-      expected_scheduled_at: ScheduleTimestampSchema
+      expected_scheduled_at: z
+        .string()
+        .datetime({ offset: true })
         .optional()
         .describe(
           'Optional current schedule timestamp. If it changed since you read it, the update is rejected instead of silently overwriting it.'
@@ -1113,45 +2435,34 @@ export function registerDistributionTools(server: McpServer): void {
     async ({ post_id, project_id, scheduled_at, expected_scheduled_at, response_format }) => {
       const next = new Date(scheduled_at);
       if (!Number.isFinite(next.getTime()) || next.getTime() <= Date.now()) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'scheduled_at must be a valid future ISO datetime with timezone.',
-            },
-          ],
-          isError: true,
-        };
+        return toolError(
+          'validation_error',
+          'scheduled_at must be a valid future ISO datetime with timezone.'
+        );
       }
-
-      const resolvedProjectId = project_id ?? (await getDefaultProjectId()) ?? undefined;
-      if (!resolvedProjectId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'No project_id was provided and no default project is configured.',
-            },
-          ],
-          isError: true,
-        };
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
+        return toolError(
+          'validation_error',
+          projectResolution.error ?? 'An explicit project_id is required.'
+        );
       }
+      const resolvedProjectId = projectResolution.projectId;
 
       const userId = await getDefaultUserId();
       const rateLimit = checkRateLimit('posting', `reschedule_post:${userId}`);
       if (!rateLimit.allowed) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
-            },
-          ],
-          isError: true,
-        };
+        return toolError(
+          'rate_limited',
+          `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`
+        );
       }
 
-      const { data: result, error } = await callEdgeFunction<{
+      const {
+        data: result,
+        error,
+        failure,
+      } = await callEdgeFunction<{
         success: boolean;
         error?: string;
         status?: string;
@@ -1172,7 +2483,17 @@ export function registerDistributionTools(server: McpServer): void {
       });
 
       if (error || !result?.success) {
-        const code = result?.error ?? error ?? 'reschedule_failed';
+        const httpCode =
+          failure?.kind === 'http'
+            ? failure.status === 401 || failure.status === 403
+              ? 'permission_denied'
+              : failure.status === 404
+                ? 'not_found'
+                : failure.status === 400
+                  ? 'validation_error'
+                  : undefined
+            : undefined;
+        const code = httpCode ?? result?.error ?? error ?? 'reschedule_failed';
         const recovery =
           code === 'publishing_in_progress'
             ? 'The worker has already started publishing this post.'
@@ -1183,10 +2504,21 @@ export function registerDistributionTools(server: McpServer): void {
                 : code === 'not_reschedulable'
                   ? `This post can no longer be rescheduled${result?.status ? ` (status: ${result.status})` : ''}.`
                   : 'The post could not be rescheduled.';
-        return {
-          content: [{ type: 'text' as const, text: recovery }],
-          isError: true,
-        };
+        return toolError(
+          code === 'not_found'
+            ? 'not_found'
+            : /permission|forbidden|scope/.test(code)
+              ? 'permission_denied'
+              : [
+                    'validation_error',
+                    'publishing_in_progress',
+                    'schedule_conflict',
+                    'not_reschedulable',
+                  ].includes(code)
+                ? 'validation_error'
+                : 'upstream_error',
+          recovery
+        );
       }
 
       const publicResult = {
@@ -1217,14 +2549,14 @@ export function registerDistributionTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'list_connected_accounts',
-    'Check which social platforms have active OAuth connections for posting. Call this before schedule_post to verify credentials. Pass project_id to list the accounts for a specific brand/project, then pass the returned account id as account_id/account_ids when posting. If a platform is missing or expired, the user needs to reconnect at socialneuron.com/settings/connections.',
+    'Check which social platforms have active OAuth connections for posting. schedule_post takes account ids from this list (and picks the account itself when a platform has only one). Pass project_id to list the accounts for a specific brand/project, then pass the returned account id as account_id/account_ids when posting. If a platform is missing or expired, the user needs to reconnect at socialneuron.com/settings/connections. project_id is REQUIRED unless the account/API key has exactly one project — an account with multiple brands/projects and no project_id gets a validation_error listing every project_id to retry with; do not guess, use the value from that error.',
     {
       project_id: z
         .string()
         .uuid()
         .optional()
         .describe(
-          'Brand/project ID to scope connected accounts. Use the same project_id when calling schedule_post.'
+          'Brand/project ID to scope connected accounts. Required for any account with more than one project — omitting it only auto-resolves when there is exactly one accessible project. Use the same project_id when calling schedule_post.'
         ),
       include_all: z
         .boolean()
@@ -1339,7 +2671,9 @@ export function registerDistributionTools(server: McpServer): void {
           ? `project_id=${account.project_id}`
           : 'project_id=unassigned';
         const status = accountEffectiveStatus(account);
-        const railNote = account.connection_rail === 'bridge' && account.upgrade_available
+        // Bridge connections keep working as-is; the upgrade note is a nudge,
+        // never a disconnection. Reconnect = start_platform_connection.
+        const railNote = account.upgrade_available
           ? ' | rail=bridge — reconnect to upgrade to the native rail (start_platform_connection); the bridge keeps working until then'
           : account.connection_rail === 'bridge'
             ? ' | rail=bridge'
@@ -1483,7 +2817,7 @@ export function registerDistributionTools(server: McpServer): void {
 
       const rows = (result.posts ?? [])
         .map(publicPostRecord)
-        .filter((post): post is PostRecord => post !== null);
+        .filter((post): post is ListedPostRecord => post !== null);
 
       if (rows.length === 0) {
         if (format === 'json') {
@@ -1499,6 +2833,7 @@ export function registerDistributionTools(server: McpServer): void {
           };
         }
         return {
+          structuredContent: asEnvelope({ posts: [] }),
           content: [
             {
               type: 'text' as const,
@@ -1508,7 +2843,7 @@ export function registerDistributionTools(server: McpServer): void {
         };
       }
 
-      const posts = rows as PostRecord[];
+      const posts = rows;
       const structuredContent = asEnvelope({ posts });
       if (format === 'json') {
         return {
@@ -1548,6 +2883,13 @@ export function registerDistributionTools(server: McpServer): void {
         if (post.external_post_id) {
           line += ` | ext: ${post.external_post_id}`;
         }
+        const commentNote = firstCommentNote(post);
+        if (commentNote) {
+          line += ` | ${commentNote}`;
+        }
+        if (post.outcome === 'unknown') {
+          line += ` | OUTCOME UNKNOWN: this post may already be live on ${post.platform}. Check ${post.platform} before posting the same content again, and only resend if the user confirms it is not there.`;
+        }
         lines.push(line);
       }
 
@@ -1579,7 +2921,7 @@ export function registerDistributionTools(server: McpServer): void {
         .uuid()
         .optional()
         .describe(
-          "Brand/project ID used for conflict detection. Defaults to the authenticated key's project or the account default."
+          'Brand/project ID used for conflict detection. Omit only when exactly one project is accessible.'
         ),
       platforms: z
         .array(
@@ -1607,18 +2949,14 @@ export function registerDistributionTools(server: McpServer): void {
     },
     async ({ project_id, platforms, count, start_after, min_gap_hours, response_format }) => {
       try {
-        const resolvedProjectId = project_id ?? (await getDefaultProjectId()) ?? undefined;
-        if (!resolvedProjectId) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'No project_id was provided and no default project is configured.',
-              },
-            ],
-            isError: true,
-          };
+        const projectResolution = await resolveProjectStrict(project_id);
+        if (!projectResolution.projectId) {
+          return toolError(
+            'permission_denied',
+            projectResolution.error ?? 'Project access denied.'
+          );
         }
+        const resolvedProjectId = projectResolution.projectId;
         const startDate = start_after ? new Date(start_after) : new Date();
         if (!Number.isFinite(startDate.getTime())) {
           return {
@@ -1644,7 +2982,13 @@ export function registerDistributionTools(server: McpServer): void {
           projectId: resolvedProjectId,
           project_id: resolvedProjectId,
         });
-        const existingPosts = postsError ? [] : (postsResult?.posts ?? []);
+        if (postsError) {
+          return toolError(
+            'upstream_error',
+            'Could not read the project schedule. Retry before selecting a posting slot.'
+          );
+        }
+        const existingPosts = postsResult?.posts ?? [];
 
         const gapMs = min_gap_hours * 60 * 60 * 1000;
         const candidates: PostingSlot[] = [];
@@ -1718,6 +3062,11 @@ export function registerDistributionTools(server: McpServer): void {
         }
 
         return {
+          structuredContent: asEnvelope({
+            slots,
+            total_candidates: candidates.length,
+            conflicts_avoided: conflictsAvoided,
+          }),
           content: [{ type: 'text' as const, text: lines.join('\n') }],
           isError: false,
         };
@@ -1751,7 +3100,23 @@ export function registerDistributionTools(server: McpServer): void {
               connected_account_id: z.string().uuid().optional(),
               title: z.string().optional(),
               media_url: z.string().optional(),
+              ...PLAN_POST_PUBLISH_SHAPE,
               schedule_at: z.string().optional(),
+              date: z
+                .string()
+                .nullish()
+                .describe('Planned calendar day, YYYY-MM-DD. Used when schedule_at is absent.'),
+              day: z
+                .number()
+                .int('day must be a whole number, for example 1')
+                .nullish()
+                .describe(
+                  'Planned day number in the plan (1 = start_date). Used when date is absent.'
+                ),
+              draft_brief: z
+                .record(z.string(), z.unknown())
+                .nullish()
+                .describe('Planner brief. suggested_local_time (HH:MM) sets the posting time.'),
               hashtags: z.array(z.string()).optional(),
             })
           ),
@@ -1823,14 +3188,51 @@ export function registerDistributionTools(server: McpServer): void {
         // and deterministic at the actual batching boundary too.
         const effectiveBatchSize = batch_size ?? 4;
         let workingPlan = plan;
-        let effectivePlanId = plan_id;
+        // One persisted-plan identity: the request plan_id, else the plan's
+        // embedded plan_id (the same id the idempotency key falls back to).
+        // Approvals are always looked up by this id, so omitting the outer
+        // plan_id cannot skip them.
+        const embeddedPlanId = (plan as Record<string, unknown> | undefined)?.plan_id;
+        let inlinePlanId: string | undefined;
+        if (embeddedPlanId !== undefined && embeddedPlanId !== null && embeddedPlanId !== '') {
+          if (typeof embeddedPlanId !== 'string' || !PLAN_UUID_RE.test(embeddedPlanId.trim())) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text:
+                    'invalid_plan_id: plan.plan_id must be the UUID of a persisted plan. ' +
+                    'Omit it to schedule an unsaved inline plan.',
+                },
+              ],
+              isError: true,
+            };
+          }
+          inlinePlanId = embeddedPlanId.trim();
+        }
+        if (plan_id && inlinePlanId && plan_id.toLowerCase() !== inlinePlanId.toLowerCase()) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text:
+                  `plan_id_conflict: plan_id ${plan_id} and plan.plan_id ${inlinePlanId} name ` +
+                  'different plans. Send one plan id.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        let effectivePlanId = plan_id ?? inlinePlanId;
         let effectiveProjectId: string | undefined = project_id;
+        let storedPlanStatus: string | undefined;
         let projectAutoResolvedNote: string | undefined;
         let approvalSummary:
           | {
               total: number;
               eligible: number;
               skipped: number;
+              refused: number;
             }
           | undefined;
 
@@ -1840,6 +3242,7 @@ export function registerDistributionTools(server: McpServer): void {
             plan: {
               id: string;
               project_id?: string;
+              status?: string;
               plan_payload: Record<string, unknown>;
             } | null;
           }>('mcp-data', { action: 'get-content-plan', plan_id });
@@ -1893,6 +3296,7 @@ export function registerDistributionTools(server: McpServer): void {
             posts: postsFromPayload,
           } as typeof plan;
           effectivePlanId = stored.id;
+          storedPlanStatus = stored.status;
           if (effectiveProjectId && stored.project_id && effectiveProjectId !== stored.project_id) {
             return {
               content: [
@@ -1958,6 +3362,10 @@ export function registerDistributionTools(server: McpServer): void {
           }
         }
 
+        // The plan's full post list in stored order, kept for the claim path's
+        // times: they are worked out before approvals filter the list.
+        const allPlanPosts = workingPlan.posts.slice();
+
         // If plan approvals exist for this plan, only approved/edited posts are eligible.
         if (effectivePlanId) {
           const { data: approvalsResult, error: approvalsError } = await callEdgeFunction<{
@@ -1965,6 +3373,7 @@ export function registerDistributionTools(server: McpServer): void {
             items: Array<{
               post_id: string;
               status: string;
+              original_post?: Record<string, unknown> | null;
               edited_post?: Record<string, unknown> | null;
             }>;
           }>('mcp-data', {
@@ -2002,10 +3411,42 @@ export function registerDistributionTools(server: McpServer): void {
             };
           }
           const approvals = approvalsResult.items;
+          if (storedPlanStatus === 'in_review' && approvals.length === 0) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text:
+                    `Stored plan ${effectivePlanId} is in_review but has no owner approval records. ` +
+                    'Refusing to schedule until its approval rows can be verified.',
+                },
+              ],
+              isError: true,
+            };
+          }
           if (approvals.length > 0) {
+            // Approvals bind the STORED plan. An inline plan would be checked
+            // against the approval rows while publishing content nobody
+            // reviewed, so it is refused rather than silently swapped out.
+            if (plan) {
+              return {
+                content: [
+                  {
+                    type: 'text' as const,
+                    text:
+                      `inline_plan_not_allowed_with_approvals: plan ${effectivePlanId} has ` +
+                      'approval records, so it can only be scheduled from the stored plan. ' +
+                      'Call schedule_content_plan again with plan_id only (omit plan).',
+                  },
+                ],
+                isError: true,
+              };
+            }
+
             type ApprovalRow = {
               post_id: string;
               status: 'pending' | 'approved' | 'rejected' | 'edited';
+              original_post?: Record<string, unknown> | null;
               edited_post?: Record<string, unknown> | null;
             };
 
@@ -2037,22 +3478,7 @@ export function registerDistributionTools(server: McpServer): void {
                   approval.edited_post &&
                   typeof approval.edited_post === 'object'
                 ) {
-                  const edited = approval.edited_post as Record<string, unknown>;
-                  return {
-                    ...post,
-                    ...(typeof edited.caption === 'string' ? { caption: edited.caption } : {}),
-                    ...(typeof edited.title === 'string' ? { title: edited.title } : {}),
-                    ...(typeof edited.platform === 'string' ? { platform: edited.platform } : {}),
-                    ...(typeof edited.media_url === 'string'
-                      ? { media_url: edited.media_url }
-                      : {}),
-                    ...(typeof edited.schedule_at === 'string'
-                      ? { schedule_at: edited.schedule_at }
-                      : {}),
-                    ...(Array.isArray(edited.hashtags)
-                      ? { hashtags: edited.hashtags.map(String) }
-                      : {}),
-                  };
+                  return applyApprovedEdit(post, approval.edited_post as Record<string, unknown>);
                 }
                 return post;
               });
@@ -2069,17 +3495,104 @@ export function registerDistributionTools(server: McpServer): void {
               };
             }
 
+            // Runs before auto_slot so a slot assigned below is never compared.
+            // Any refusal withholds the WHOLE batch: scheduling the rest with
+            // auto-assigned slots would re-send them under new idempotency
+            // keys when the plan is retried after the fix.
+            const approvalRefusals: ApprovalRefusal[] = [];
+            for (const post of approvedPosts) {
+              const approval = approvedMap.get(post.id);
+              const refusal = checkApprovalSnapshot(
+                post as Record<string, unknown>,
+                approval?.original_post,
+                approval?.edited_post
+              );
+              if (refusal) approvalRefusals.push({ post_id: post.id, ...refusal });
+            }
+
             approvalSummary = {
               total: approvals.length,
-              eligible: approvedPosts.length,
+              eligible: approvedPosts.length - approvalRefusals.length,
               skipped: Math.max(0, workingPlan.posts.length - approvedPosts.length),
+              refused: approvalRefusals.length,
             };
+
+            if (approvalRefusals.length > 0) {
+              const refusalText =
+                `Plan ${effectivePlanId}: nothing was scheduled — ${approvalRefusals.length} ` +
+                'approved post(s) differ from what was approved or have no approval snapshot. ' +
+                'Restore them to the approved content, then retry.';
+              return {
+                content: [
+                  {
+                    type: 'text' as const,
+                    text:
+                      response_format === 'json'
+                        ? JSON.stringify(
+                            asEnvelope({
+                              ...(dry_run ? { dry_run: true } : {}),
+                              plan_id: effectivePlanId,
+                              approvals: approvalSummary,
+                              refused: approvalRefusals,
+                              posts: [],
+                              summary: { total_posts: 0, scheduled: 0, failed: 0 },
+                              error: refusalText,
+                            }),
+                            null,
+                            2
+                          )
+                        : [
+                            ...(dry_run ? ['DRY RUN — no posts would be scheduled.'] : []),
+                            refusalText,
+                            ...approvalRefusals.map(formatApprovalRefusal),
+                          ].join('\n'),
+                  },
+                ],
+                // A dry run only previews; it reports refusals without failing.
+                isError: !dry_run,
+              };
+            }
+
             workingPlan = {
               ...workingPlan,
               posts: approvedPosts,
             };
           }
         }
+
+        // Claim-path times, from the plan's own dates. Worked out here, before
+        // auto_slot below writes its tomorrow-based times onto the posts.
+        // A plan that was never saved takes its times from the same rule.
+        if (!effectivePlanId) {
+          const seen = new Set<string>();
+          const repeated = new Set<string>();
+          for (const post of allPlanPosts) {
+            if (seen.has(post.id)) repeated.add(post.id);
+            seen.add(post.id);
+          }
+          if (repeated.size > 0) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text:
+                    `Nothing was scheduled: more than one post has the id ${[...repeated].map(id => `"${id}"`).join(', ')}. ` +
+                    'Give every post its own id, then run again.',
+                },
+              ],
+              isError: true,
+            };
+          }
+        }
+        const planClaimSlotById = (() => {
+          const current = new Map(workingPlan.posts.map(post => [post.id, post]));
+          return planClaimSlots(
+            allPlanPosts.map(
+              post => (current.get(post.id) ?? post) as unknown as Record<string, unknown>
+            ),
+            planTiming(workingPlan as unknown as Record<string, unknown>)
+          );
+        })();
 
         // Auto-assign sequential slots for posts missing schedule_at
         if (auto_slot) {
@@ -2090,6 +3603,14 @@ export function registerDistributionTools(server: McpServer): void {
 
           for (const post of workingPlan.posts) {
             if (!post.schedule_at) {
+              if (!effectivePlanId) {
+                // A plan that was never saved keeps each post's own planned
+                // date. A post with no usable date stays without a time and is
+                // reported as not scheduled, never moved to "tomorrow".
+                const planned = planClaimSlotById.get(post.id);
+                if (planned && 'slot' in planned) post.schedule_at = planned.slot;
+                continue;
+              }
               const platform = post.platform.toLowerCase();
               if (!platformNextSlot[platform]) {
                 platformNextSlot[platform] = new Date(tomorrow);
@@ -2290,6 +3811,801 @@ export function registerDistributionTools(server: McpServer): void {
           requestedPlanAccountIds[key] = post.connected_account_id;
         }
         const planPlatforms = Array.from(new Set(workingPlan.posts.map(post => post.platform)));
+        // Same refusal as schedule_post, before any account or media work.
+        const blockedPlanPlatforms = planPlatforms
+          .map(platform => PLATFORM_CASE_MAP[platform.toLowerCase()] ?? platform)
+          .filter(platform => MCP_NOT_LIVE_FOR_POSTING.has(platform));
+        if (blockedPlanPlatforms.length > 0) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Cannot schedule plan — these platforms are not live for posting yet: ${blockedPlanPlatforms.join(', ')}. Remove those posts and retry.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        // Stored plan: claim each post before sending it, when the server
+        // supports that. `absent` means it does not, and the code below runs
+        // exactly as before.
+        if (effectivePlanId) {
+          const claimPlanId = effectivePlanId;
+          const claimId = randomUUID();
+          type ClaimRow = {
+            id: string;
+            platform: string;
+            success: boolean;
+            state: 'scheduled' | 'already_scheduled' | 'not_sent' | 'failed';
+            post_id?: string;
+            job_id?: string;
+            /** True when the post is already scheduled in a form that differs from this request. */
+            scheduled_post_differs?: true;
+            error?: string;
+            error_type?:
+              'quality' | 'safety' | 'platform_policy' | 'rate_limit' | 'transport' | 'unknown';
+            retryable?: boolean;
+          };
+          const rows: ClaimRow[] = [];
+          const notes: PlanNote[] = [];
+          // The PLAIN rows, each with its words beside a look-first row: a post that was never
+          // attempted (a plain deferral, a batch held back here, or one this tool's own checks
+          // stopped before any send). EVERY other failed row is look-first (decided once, after
+          // the last batch, by applyLookFirstRule), so a path added later fails closed.
+          const plain = new Map<object, string>();
+          // Set when recording the outcome of any batch failed.
+          let settleFailed = false;
+          let outstanding: unknown[] = [];
+          // The server takes a batch of ten, but a key must be used within a
+          // short window, so no more is claimed than is sent at once.
+          const claimBatch = Math.max(1, Math.min(PLAN_CLAIM_BATCH, effectiveBatchSize));
+          const fallbackSlot = (): string => {
+            const tomorrow = new Date(Date.now() + 86_400_000);
+            tomorrow.setUTCHours(PLAN_SLOT_DEFAULT_UTC_HOUR, 0, 0, 0);
+            return tomorrow.toISOString();
+          };
+          const entries: Array<{
+            post_id: string;
+            platform: string;
+            slot: string;
+            slot_source: PlanSlotSource;
+            connected_account_id?: string;
+          }> = [];
+          for (const post of postsWithResults) {
+            if (enforce_quality && !post.quality.passed) {
+              const qualityRow: ClaimRow = {
+                id: post.id,
+                platform: post.platform,
+                success: false,
+                state: 'failed',
+                error:
+                  post.quality.blockers.length > 0
+                    ? `Quality gate failed: ${post.quality.blockers.join('; ')}`
+                    : `Quality gate failed: ${post.quality.score}/35`,
+                error_type: 'quality',
+                retryable: false,
+              };
+              rows.push(qualityRow);
+              plain.set(qualityRow, qualityRow.error as string);
+              continue;
+            }
+            const planned = planClaimSlotById.get(post.id);
+            if (
+              planned &&
+              'unresolved' in planned &&
+              planned.unresolved === 'invalid_schedule_at'
+            ) {
+              const timeRow: ClaimRow = {
+                id: post.id,
+                platform: post.platform,
+                success: false,
+                state: 'not_sent',
+                error: 'Its schedule time is not a valid date. Fix the time, then run again.',
+                error_type: 'platform_policy',
+                retryable: false,
+              };
+              rows.push(timeRow);
+              plain.set(timeRow, 'Its schedule time is not a valid date. Fix the time.');
+              continue;
+            }
+            const accountKey =
+              post.platform.toLowerCase() === 'x' ? 'twitter' : post.platform.toLowerCase();
+            const accountId = post.connected_account_id ?? requestedPlanAccountIds[accountKey];
+            entries.push({
+              post_id: post.id,
+              platform: post.platform,
+              // A post whose time cannot be worked out here is still put to
+              // the server, which rules on it against the stored plan: it
+              // accepts only a time on the post's own planned date. The
+              // auto_slot time is never used on this path.
+              ...(planned && 'slot' in planned
+                ? { slot: planned.slot, slot_source: planned.slot_source }
+                : {
+                    slot: fallbackSlot(),
+                    // Asked under the rule the post is stored for, so the
+                    // server names the real cause (for example a plan with
+                    // no time zone for a suggested local time).
+                    slot_source:
+                      planned &&
+                      'unresolved' in planned &&
+                      planned.unresolved === 'suggested_time_unresolved'
+                        ? ('suggested_local_time' as const)
+                        : ('default_10utc' as const),
+                  }),
+              ...(accountId ? { connected_account_id: accountId } : {}),
+            });
+          }
+
+          let featureAbsent = false;
+          let stopped: string | undefined;
+          // A batch never put to the server, because an earlier claim call of this run failed:
+          // never attempted, so plain (and always beside that look-first batch).
+          const heldBack = (batch: typeof entries): void => {
+            for (const entry of batch) {
+              const row: ClaimRow = {
+                id: entry.post_id,
+                platform: entry.platform,
+                success: false,
+                state: 'not_sent',
+                error: 'Not processed in this run. Run again to continue.',
+                error_type: 'transport',
+                retryable: true,
+              };
+              rows.push(row);
+              plain.set(row, lookFirstElsewhereText(row.error_type));
+            }
+          };
+          // A claim answer that says "already scheduled" with no usable post id: not proven, so it
+          // is a look-first row (never registered as plain).
+          const scheduledWithoutId = (entry: (typeof entries)[number]): ClaimRow => ({
+            id: entry.post_id,
+            platform: entry.platform,
+            success: false,
+            state: 'failed',
+            error: SCHEDULED_WITHOUT_ID_TEXT,
+            error_type: 'unknown',
+            retryable: false,
+          });
+          // A post the server handed no usable key for: look-first (an earlier send may be open).
+          const notSent = (batch: typeof entries, fact: string): void => {
+            for (const entry of batch) {
+              rows.push({
+                id: entry.post_id,
+                platform: entry.platform,
+                success: false,
+                state: 'not_sent',
+                error: `${fact} ${LOOK_FIRST_SENTENCE}`,
+                error_type: 'transport',
+                retryable: false,
+              });
+            }
+          };
+
+          for (let at = 0; at < entries.length; at += claimBatch) {
+            const batch = entries.slice(at, at + claimBatch);
+            if (stopped) {
+              heldBack(batch);
+              continue;
+            }
+            type ClaimAnswer = Awaited<
+              ReturnType<
+                typeof callEdgeFunction<{
+                  success?: boolean;
+                  results?: unknown;
+                  outstanding?: unknown;
+                }>
+              >
+            >;
+            // An earlier batch may already be sent, so a throw here must not end the answer:
+            // it is a failed claim, and this batch and every later one are reported like one.
+            let claim: ClaimAnswer;
+            try {
+              claim = await callEdgeFunction<{
+                success?: boolean;
+                results?: unknown;
+                outstanding?: unknown;
+              }>(
+                'mcp-data',
+                {
+                  action: 'plan-schedule-claim',
+                  plan_id: claimPlanId,
+                  claim_id: claimId,
+                  posts: batch,
+                },
+                { timeoutMs: 30_000 }
+              );
+            } catch {
+              claim = { data: null, error: 'claim call threw', failure: { kind: 'network' } };
+            }
+            if (claim.error || claim.failure) {
+              if (at === 0 && planClaimFeatureAbsent(claim.error, claim.failure)) {
+                featureAbsent = true;
+                break;
+              }
+              stopped =
+                claim.failure?.kind === 'http' && claim.failure.code === 'plan_busy'
+                  ? 'The plan is being changed by another request.'
+                  : 'The server could not record this post before sending.';
+              notSent(batch, stopped);
+              continue;
+            }
+            const claimResults = claim.data?.results;
+            if (claim.data?.success !== true || !Array.isArray(claimResults)) {
+              stopped = 'The server gave an unexpected answer when recording this post.';
+              notSent(batch, stopped);
+              continue;
+            }
+            if (Array.isArray(claim.data.outstanding)) outstanding = claim.data.outstanding;
+            const byId = new Map<string, Record<string, unknown>>();
+            for (const raw of claimResults) {
+              if (isPlainRecord(raw) && typeof raw.post_id === 'string') byId.set(raw.post_id, raw);
+            }
+
+            // A post already recorded for another time keeps that time: the
+            // server names it, and the post is asked for once more at it.
+            const retimed = batch.flatMap(entry => {
+              const result = byId.get(entry.post_id);
+              const recorded =
+                result?.result === 'refused' &&
+                result.reason === 'slot_mismatch' &&
+                typeof result.slot === 'string'
+                  ? Date.parse(result.slot)
+                  : NaN;
+              return Number.isFinite(recorded)
+                ? [{ ...entry, slot: new Date(recorded).toISOString() }]
+                : [];
+            });
+            if (retimed.length > 0) {
+              // A throw is a failed second ask: the first answer stays in place.
+              let again: ClaimAnswer;
+              try {
+                again = await callEdgeFunction<{
+                  success?: boolean;
+                  results?: unknown;
+                  outstanding?: unknown;
+                }>(
+                  'mcp-data',
+                  {
+                    action: 'plan-schedule-claim',
+                    plan_id: claimPlanId,
+                    claim_id: claimId,
+                    posts: retimed,
+                  },
+                  { timeoutMs: 30_000 }
+                );
+              } catch {
+                again = { data: null, error: 'claim call threw', failure: { kind: 'network' } };
+              }
+              // A failed second ask leaves the first answer (not sent) in place.
+              if (
+                !again.error &&
+                again.data?.success === true &&
+                Array.isArray(again.data.results)
+              ) {
+                if (Array.isArray(again.data.outstanding)) outstanding = again.data.outstanding;
+                for (const raw of again.data.results) {
+                  if (isPlainRecord(raw) && typeof raw.post_id === 'string') {
+                    byId.set(raw.post_id, raw);
+                  }
+                }
+              }
+            }
+
+            type Granted = {
+              entry: (typeof entries)[number];
+              key: string;
+              slot: string;
+              sendBy: number;
+              send: Record<string, unknown>;
+              accountId: string;
+            };
+            const granted: Granted[] = [];
+            for (const entry of batch) {
+              const result = byId.get(entry.post_id);
+              if (!result) {
+                notSent([entry], 'The server gave no answer for this post.');
+                continue;
+              }
+              const kind = String(result.result ?? '');
+              if (kind === 'claimed' || kind === 'stale_claim_taken_over') {
+                const send = isPlainRecord(result.send) ? result.send : undefined;
+                const sendBy =
+                  typeof result.send_by === 'string' ? Date.parse(result.send_by) : NaN;
+                const slotMs = typeof result.slot === 'string' ? Date.parse(result.slot) : NaN;
+                if (
+                  typeof result.key !== 'string' ||
+                  result.key === '' ||
+                  !Number.isFinite(slotMs) ||
+                  !Number.isFinite(sendBy) ||
+                  !send ||
+                  typeof send.caption !== 'string' ||
+                  typeof send.platform !== 'string' ||
+                  typeof send.connected_account_id !== 'string' ||
+                  send.connected_account_id === ''
+                ) {
+                  notSent([entry], 'The server answer for this post was incomplete.');
+                  continue;
+                }
+                granted.push({
+                  entry,
+                  key: result.key,
+                  slot: result.slot as string,
+                  sendBy,
+                  send,
+                  accountId: send.connected_account_id,
+                });
+                continue;
+              }
+              // "changed" with a scheduled post id: the post went out earlier in a form that
+              // differs from this request. It is scheduled, not waiting.
+              if (kind === 'changed' && result.post_id_scheduled !== undefined) {
+                const proof = scheduledProof({ postId: result.post_id_scheduled });
+                if (proof.kind !== 'scheduled') {
+                  rows.push(scheduledWithoutId(entry));
+                  continue;
+                }
+                rows.push({
+                  id: entry.post_id,
+                  platform: entry.platform,
+                  success: true,
+                  state: 'already_scheduled',
+                  post_id: proof.postId,
+                  scheduled_post_differs: true,
+                });
+                const versionFact = `${entry.post_id}: already scheduled; ${SCHEDULED_POST_DIFFERS_FACT}.`;
+                notes.push({
+                  text: `${versionFact} To change it, edit or cancel the scheduled post.`,
+                  fact: versionFact,
+                });
+                continue;
+              }
+              if (kind === 'already_settled') {
+                const proof = scheduledProof({ postId: result.post_id_scheduled });
+                rows.push(
+                  proof.kind === 'scheduled'
+                    ? {
+                        id: entry.post_id,
+                        platform: entry.platform,
+                        success: true,
+                        state: 'already_scheduled',
+                        post_id: proof.postId,
+                      }
+                    : scheduledWithoutId(entry)
+                );
+                continue;
+              }
+              const claimRow: ClaimRow = planClaimRow(entry, result);
+              rows.push(claimRow);
+              if (!planClaimLookFirst(result)) {
+                plain.set(claimRow, lookFirstElsewhereText(claimRow.error_type));
+              }
+            }
+
+            type SettleEntry =
+              | { post_id: string; platform: string; outcome: 'success'; scheduled_post_id: string }
+              | { post_id: string; platform: string; outcome: 'failure'; error_code: string };
+            const sendOne = async (
+              grant: Granted
+            ): Promise<{ row: ClaimRow; settle: SettleEntry }> => {
+              const { entry } = grant;
+              const fail = (
+                code: string,
+                error: string,
+                error_type: ClaimRow['error_type'],
+                retryable: boolean,
+                state: ClaimRow['state'] = 'failed'
+              ) => ({
+                row: {
+                  id: entry.post_id,
+                  platform: entry.platform,
+                  success: false,
+                  state,
+                  error,
+                  error_type,
+                  retryable,
+                } satisfies ClaimRow,
+                settle: {
+                  post_id: entry.post_id,
+                  platform: entry.platform,
+                  outcome: 'failure' as const,
+                  error_code: code,
+                },
+              });
+              // Stopped by this tool's own checks before any send: never attempted, so plain.
+              const stoppedHere = (failed: ReturnType<typeof fail>, words: string) => {
+                plain.set(failed.row, words);
+                return failed;
+              };
+              const windowClosed = () => Date.now() >= grant.sendBy - PLAN_SEND_BY_MARGIN_MS;
+              const windowText = `The send window of this run's claim closed before the send. ${LOOK_FIRST_SENTENCE}`;
+              if (windowClosed()) {
+                return fail('SEND_WINDOW_MISSED', windowText, 'transport', false, 'not_sent');
+              }
+              // The quality and brand rules are applied to the text that is
+              // sent, which is the server's record, not this tool's copy.
+              if (enforce_quality) {
+                const sendQuality = evaluateQuality({
+                  caption: String(grant.send.caption),
+                  title: typeof grant.send.title === 'string' ? grant.send.title : undefined,
+                  platforms: [String(grant.send.platform)],
+                  threshold: effectiveQualityThreshold,
+                  brandAvoidPatterns,
+                  customBannedTerms,
+                });
+                if (!sendQuality.passed) {
+                  const words =
+                    sendQuality.blockers.length > 0
+                      ? `Quality gate failed: ${sendQuality.blockers.join('; ')}`
+                      : `Quality gate failed: ${sendQuality.total}/35`;
+                  return stoppedHere(fail('QUALITY_GATE', words, 'quality', false), words);
+                }
+              }
+              const parsedFields = StoredPlanPostPublishFields.safeParse(grant.send);
+              if (!parsedFields.success) {
+                const fields = [...new Set(parsedFields.error.issues.map(i => String(i.path[0])))];
+                const words = `Invalid media fields on this plan post: ${fields.join(', ')}.`;
+                return stoppedHere(fail('MEDIA_FINAL', words, 'platform_policy', false), words);
+              }
+              // The recorded post is what is sent, so its LinkedIn metadata
+              // (link card, audience) is checked here, before any media is stored.
+              const sendMetadata = normalizeLinkedInMetadata(parsedFields.data.platform_metadata, {
+                targetsLinkedIn: String(grant.send.platform).toLowerCase() === 'linkedin',
+              });
+              if ('error' in sendMetadata) {
+                const words = sendMetadata.error;
+                return stoppedHere(fail('MEDIA_FINAL', words, 'platform_policy', false), words);
+              }
+              const media = await resolvePublishMedia(
+                planPostMediaInput(parsedFields.data),
+                effectiveProjectId,
+                'plan'
+              );
+              if ('error' in media) {
+                const final = media.blocked === true || isFinalMediaError(media.error);
+                return stoppedHere(
+                  fail(
+                    final ? 'MEDIA_FINAL' : 'MEDIA_UNAVAILABLE',
+                    cappedBackendMessage(media.error),
+                    final ? 'platform_policy' : 'transport',
+                    !final
+                  ),
+                  planMediaStoppedWords(final)
+                );
+              }
+              if (windowClosed()) {
+                return fail('SEND_WINDOW_MISSED', windowText, 'transport', false, 'not_sent');
+              }
+              const sendPlatform =
+                PLATFORM_CASE_MAP[String(grant.send.platform).toLowerCase()] ??
+                String(grant.send.platform);
+              // Defaults only fill fields the recorded post leaves out (the
+              // AI-content labels and the TikTok inbox rule); a recorded value
+              // is never replaced.
+              // A recorded post that does not target LinkedIn is sent as before
+              // LinkedIn support (its metadata unchanged), so the body matches.
+              const { metadata: publishMetadata } = applyPublishDefaults(
+                [sendPlatform],
+                sendPlatform === 'LinkedIn'
+                  ? sendMetadata.metadata
+                  : (parsedFields.data.platform_metadata as
+                      Record<string, Record<string, unknown>> | undefined)
+              );
+              const { data, error, failure } = await callEdgeFunction<SchedulePostResult>(
+                'schedule-post',
+                {
+                  platforms: [sendPlatform],
+                  caption: grant.send.caption,
+                  title: grant.send.title ?? undefined,
+                  mediaUrl: media.mediaUrl,
+                  mediaUrls: media.mediaUrls,
+                  mediaType: media.mediaType ?? undefined,
+                  scheduledAt: grant.slot,
+                  hashtags: grant.send.hashtags ?? undefined,
+                  ...(publishMetadata
+                    ? { platformMetadata: convertPlatformMetadata(publishMetadata) }
+                    : {}),
+                  ...(effectiveProjectId
+                    ? { projectId: effectiveProjectId, project_id: effectiveProjectId }
+                    : {}),
+                  // Exactly the account the server recorded; never worked out again here.
+                  connectedAccountIds: { [sendPlatform]: grant.accountId },
+                  planId: claimPlanId,
+                  idempotencyKey: grant.key,
+                },
+                { timeoutMs: 30_000 }
+              );
+              if (error || !data?.success) {
+                // The send was made: whatever came back, its outcome is not known here, so the
+                // row is look-first (never registered as plain) and never retryable.
+                const code = planSendFailureCode(error, failure);
+                return fail(
+                  code,
+                  planSendFailedText(error, failure),
+                  planSendErrorType(code),
+                  false
+                );
+              }
+              const firstKey = Object.keys(data.results ?? {})[0];
+              const sent = firstKey ? data.results[firstKey] : undefined;
+              const proof = scheduledProof({ postId: sent?.postId });
+              if (proof.kind !== 'scheduled') {
+                // The send answered OK but named no usable post: its outcome is unknown.
+                return {
+                  row: {
+                    id: entry.post_id,
+                    platform: entry.platform,
+                    success: false,
+                    state: 'failed',
+                    error: `The send answered without a post id. ${LOOK_FIRST_SENTENCE}`,
+                    error_type: 'unknown',
+                    retryable: false,
+                  },
+                  settle: {
+                    post_id: entry.post_id,
+                    platform: entry.platform,
+                    outcome: 'failure',
+                    error_code: 'SEND_OUTCOME_UNKNOWN',
+                  },
+                };
+              }
+              return {
+                row: {
+                  id: entry.post_id,
+                  platform: entry.platform,
+                  success: true,
+                  state: 'scheduled',
+                  post_id: proof.postId,
+                  ...(typeof sent?.jobId === 'string' ? { job_id: sent.jobId } : {}),
+                },
+                settle: {
+                  post_id: entry.post_id,
+                  platform: entry.platform,
+                  outcome: 'success',
+                  scheduled_post_id: proof.postId,
+                },
+              };
+            };
+
+            const settles: SettleEntry[] = [];
+            const settleRow = new Map<SettleEntry, ClaimRow>();
+            for (let s = 0; s < granted.length; s += effectiveBatchSize) {
+              const outcomes = await Promise.all(
+                granted.slice(s, s + effectiveBatchSize).map(grant =>
+                  sendOne(grant).catch(() => ({
+                    row: {
+                      id: grant.entry.post_id,
+                      platform: grant.entry.platform,
+                      success: false,
+                      state: 'failed',
+                      error: SEND_OUTCOME_UNKNOWN_TEXT,
+                      error_type: 'unknown',
+                      retryable: false,
+                    } satisfies ClaimRow,
+                    settle: {
+                      post_id: grant.entry.post_id,
+                      platform: grant.entry.platform,
+                      outcome: 'failure' as const,
+                      error_code: 'SEND_OUTCOME_UNKNOWN',
+                    },
+                  }))
+                )
+              );
+              for (const outcome of outcomes) {
+                rows.push(outcome.row);
+                settles.push(outcome.settle);
+                settleRow.set(outcome.settle, outcome.row);
+              }
+            }
+            if (settles.length > 0) {
+              // Recording the outcome never triggers another send. The sends are already made, so
+              // a throw here is a settle that failed: the answer still comes back, look-first.
+              type SettleAnswer = {
+                data: { success?: boolean; results?: unknown; outstanding?: unknown } | null;
+                error: string | null;
+              };
+              let settled: SettleAnswer;
+              try {
+                settled = await callEdgeFunction<{
+                  success?: boolean;
+                  results?: unknown;
+                  outstanding?: unknown;
+                }>(
+                  'mcp-data',
+                  {
+                    action: 'plan-schedule-settle',
+                    plan_id: claimPlanId,
+                    claim_id: claimId,
+                    results: settles,
+                  },
+                  { timeoutMs: 30_000 }
+                );
+              } catch {
+                settled = { data: null, error: 'settle call threw' };
+              }
+              if (settled.error || settled.data?.success !== true) {
+                // The note is chosen after the LAST batch, from all results (see below).
+                settleFailed = true;
+              } else {
+                if (Array.isArray(settled.data.outstanding)) outstanding = settled.data.outstanding;
+                // The server has the last word on each post. Each submitted result is matched with
+                // its own verdict by post id, and only scheduledProof decides what it proves.
+                const answers = Array.isArray(settled.data.results) ? settled.data.results : [];
+                for (const entry of settles) {
+                  const row = settleRow.get(entry);
+                  if (!row) continue;
+                  const answer = answers.find(
+                    a =>
+                      isPlainRecord(a) &&
+                      typeof a.post_id === 'string' &&
+                      a.post_id === entry.post_id
+                  );
+                  const verdictText =
+                    isPlainRecord(answer) && typeof answer.result === 'string' ? answer.result : '';
+                  if (entry.outcome === 'success') {
+                    const proof = scheduledProof({
+                      postId: entry.scheduled_post_id,
+                      settle: { planPostId: entry.post_id, verdict: answer },
+                    });
+                    if (proof.kind === 'unconfirmed') {
+                      // Accepted with a usable id, but no recognised verdict: it still counts,
+                      // and the answer says the server could not confirm it.
+                      settleFailed = true;
+                    } else if (proof.kind === 'not_proven') {
+                      // The server has no live post for it (it failed, was cancelled,
+                      // or could not be matched). It is never reported as scheduled.
+                      row.success = false;
+                      row.state = 'failed';
+                      row.error = `The send was accepted but the server could not confirm a live scheduled post (${claimToken(verdictText || 'no answer')}). ${LOOK_FIRST_SENTENCE}`;
+                      row.error_type = 'unknown';
+                      row.retryable = false;
+                      delete row.post_id;
+                      delete row.job_id;
+                    }
+                    continue;
+                  }
+                  // A failure was submitted. A verdict of `settled` means the send landed after
+                  // all; it counts only when its post id is proven.
+                  if (verdictText === 'settled') {
+                    const proof = scheduledProof({
+                      postId: isPlainRecord(answer) ? answer.post_id_scheduled : undefined,
+                      settle: { planPostId: entry.post_id, verdict: answer },
+                    });
+                    if (proof.kind === 'scheduled') {
+                      row.success = true;
+                      row.state = 'already_scheduled';
+                      row.post_id = proof.postId;
+                      delete row.error;
+                      delete row.error_type;
+                      delete row.retryable;
+                    } else {
+                      settleFailed = true;
+                    }
+                  } else if (verdictText === 'failure_recorded') {
+                    // recorded as asked: nothing to change
+                  } else if (SETTLE_REFUSING_VERDICTS.includes(verdictText)) {
+                    // The server holds no accepted result for this post: look-first.
+                    const fact = `${entry.post_id}: the server did not accept this run's result for the post.`;
+                    notes.push({ text: fact, fact, lookFirst: true });
+                  } else {
+                    // No verdict, or one this client does not know: not recorded.
+                    settleFailed = true;
+                  }
+                }
+              }
+            }
+          }
+
+          // With nothing to claim and nothing held back here, the code below
+          // runs and sends nothing either; a post held back here is reported
+          // now so it never reaches a send without a claim.
+          if (!featureAbsent && (entries.length > 0 || rows.some(r => r.state === 'not_sent'))) {
+            const scheduled = rows.filter(row => row.state === 'scheduled').length;
+            const alreadyScheduled = rows.filter(row => row.state === 'already_scheduled').length;
+            const failed = rows.filter(row => !row.success).length;
+            try {
+              await callEdgeFunction('mcp-data', {
+                action: 'update-plan-status',
+                plan_id: claimPlanId,
+                quality_summary: qualitySummary,
+                schedule_summary: {
+                  total_posts: workingPlan.posts.length,
+                  scheduled: scheduled + alreadyScheduled,
+                  failed,
+                },
+              });
+            } catch {
+              // Non-fatal; the server records each post's outcome itself.
+            }
+            if (settleFailed) {
+              // The posts sent in that batch may be live and the server holds no record of it:
+              // look-first for the whole answer, even when every send row is a success.
+              notes.push({
+                text: SETTLE_UNCONFIRMED_NOTE,
+                fact: SETTLE_UNCONFIRMED_NOTE,
+                lookFirst: true,
+              });
+            }
+            // Decided once, after every batch, over every row and note (see applyLookFirstRule).
+            const lookFirstRefusal = applyLookFirstRule(rows, notes, plain);
+            const stillToSchedule = outstanding.flatMap(item =>
+              isPlainRecord(item) && typeof item.post_id === 'string'
+                ? [
+                    {
+                      post_id: item.post_id,
+                      // the server's reason text is withheld beside a standing refusal
+                      ...(typeof item.reason === 'string' && !lookFirstRefusal
+                        ? { reason: item.reason }
+                        : {}),
+                    },
+                  ]
+                : []
+            );
+            if (response_format === 'json') {
+              return {
+                content: [
+                  {
+                    type: 'text' as const,
+                    text: JSON.stringify(
+                      asEnvelope({
+                        plan_id: claimPlanId,
+                        approvals: approvalSummary,
+                        posts: rows,
+                        summary: {
+                          total_posts: workingPlan.posts.length,
+                          scheduled,
+                          already_scheduled: alreadyScheduled,
+                          failed,
+                        },
+                        still_to_schedule: stillToSchedule,
+                        ...(notes.length > 0 ? { notes: notes.map(note => note.text) } : {}),
+                        ...(projectAutoResolvedNote
+                          ? { project_auto_resolved: projectAutoResolvedNote }
+                          : {}),
+                      }),
+                      null,
+                      2
+                    ),
+                  },
+                ],
+                isError: failed > 0,
+              };
+            }
+            const lines: string[] = [];
+            for (const row of rows) {
+              if (row.state === 'scheduled') {
+                lines.push(
+                  `[OK] ${row.id} | ${row.platform} → Scheduled${row.post_id ? ` (postId=${row.post_id})` : ''}`
+                );
+              } else if (row.state === 'already_scheduled') {
+                lines.push(
+                  `[OK] ${row.id} | ${row.platform} → Already scheduled, not sent again${row.post_id ? ` (postId=${row.post_id})` : ''}${row.scheduled_post_differs ? ` [${SCHEDULED_POST_DIFFERS_FACT}]` : ''}`
+                );
+              } else {
+                lines.push(`[FAIL] ${row.id} | ${row.platform} → ${row.error}`);
+              }
+            }
+            lines.push('');
+            lines.push(
+              `Scheduled: ${scheduled}/${workingPlan.posts.length} | Already scheduled: ${alreadyScheduled} | Failed: ${failed}/${workingPlan.posts.length}`
+            );
+            if (stillToSchedule.length > 0) {
+              lines.push(
+                `Still to schedule: ${stillToSchedule
+                  .map(item => (item.reason ? `${item.post_id} (${item.reason})` : item.post_id))
+                  .join(', ')}`
+              );
+            }
+            for (const note of notes) lines.push('', `Note: ${note.text}`);
+            if (projectAutoResolvedNote) {
+              lines.push('', `Note: ${projectAutoResolvedNote}`);
+            }
+            return {
+              content: [{ type: 'text' as const, text: lines.join('\n') }],
+              isError: failed > 0,
+            };
+          }
+        }
+
         const planRouting = await resolveConnectedAccountRouting({
           projectId: effectiveProjectId,
           platforms: planPlatforms,
@@ -2329,6 +4645,8 @@ export function registerDistributionTools(server: McpServer): void {
               ? String((workingPlan as Record<string, unknown>).plan_id)
               : 'inline');
           const captionHash = createHash('sha256').update(post.caption).digest('hex').slice(0, 16);
+          // Absent for original-field posts: a changed key would duplicate them on retry.
+          const publishFieldsHash = planPostPublishFieldsHash(post);
           const raw = [
             'schedule_content_plan',
             planId,
@@ -2337,96 +4655,191 @@ export function registerDistributionTools(server: McpServer): void {
             post.schedule_at ?? '',
             captionHash,
             idempotency_seed ?? '',
+            ...(publishFieldsHash ? [publishFieldsHash] : []),
           ].join(':');
           return `plan-${createHash('sha256').update(raw).digest('hex').slice(0, 48)}`;
         };
 
+        // The PLAIN rows of this path, each with its words beside a look-first row: a post this
+        // tool's own checks stopped before any send. EVERY other failed row (every send that did
+        // not come back with a post, a throw) is look-first, decided once by applyLookFirstRule.
+        const unsavedPlain = new Map<object, string>();
+        const stoppedHere = (
+          row: (typeof results)[number],
+          words: string = row.error ?? ''
+        ): (typeof results)[number] => {
+          unsavedPlain.set(row, words);
+          return row;
+        };
         const scheduleOne = async (
           post: (typeof postsWithResults)[number]
         ): Promise<(typeof results)[number]> => {
           if (!post.schedule_at) {
-            return {
+            const planned = planClaimSlotById.get(post.id);
+            if (
+              planned &&
+              'unresolved' in planned &&
+              planned.unresolved === 'suggested_time_unresolved'
+            ) {
+              return stoppedHere({
+                id: post.id,
+                platform: post.platform,
+                success: false,
+                error:
+                  'The post asks for a local time (draft_brief.suggested_local_time), but it cannot be used. Give the plan a valid timezone, write the time as HH:MM, or set schedule_at.',
+                error_type: 'platform_policy',
+                retryable: false,
+              });
+            }
+            return stoppedHere({
               id: post.id,
               platform: post.platform,
               success: false,
-              error: 'No schedule time assigned',
+              error:
+                'No schedule time assigned. Give the post a schedule_at, or a date (or a day with a plan start_date).',
               error_type: 'platform_policy',
               retryable: false,
-            };
+            });
           }
 
           const normalizedPlatform =
             PLATFORM_CASE_MAP[post.platform.toLowerCase()] ?? post.platform;
+          const parsedFields = StoredPlanPostPublishFields.safeParse(post);
+          if (!parsedFields.success) {
+            const fields = [...new Set(parsedFields.error.issues.map(i => String(i.path[0])))];
+            return stoppedHere({
+              id: post.id,
+              platform: post.platform,
+              success: false,
+              error: `Invalid media fields on this plan post: ${fields.join(', ')}.`,
+              error_type: 'platform_policy',
+              retryable: false,
+            });
+          }
+          const postMetadata = normalizeLinkedInMetadata(parsedFields.data.platform_metadata, {
+            targetsLinkedIn: normalizedPlatform === 'LinkedIn',
+          });
+          if ('error' in postMetadata) {
+            return stoppedHere({
+              id: post.id,
+              platform: post.platform,
+              success: false,
+              error: postMetadata.error,
+              error_type: 'platform_policy',
+              retryable: false,
+            });
+          }
+          const media = await resolvePublishMedia(
+            planPostMediaInput(parsedFields.data),
+            effectiveProjectId,
+            'plan'
+          );
+          if ('error' in media) {
+            const final = media.blocked === true || isFinalMediaError(media.error);
+            return stoppedHere(
+              {
+                id: post.id,
+                platform: post.platform,
+                success: false,
+                error: cappedBackendMessage(media.error),
+                error_type: final ? 'platform_policy' : 'transport',
+                retryable: !final,
+              },
+              planMediaStoppedWords(final)
+            );
+          }
+          // A plan post that does not target LinkedIn is sent as before LinkedIn
+          // support (its metadata unchanged), so the body matches.
+          const { metadata: publishMetadata } = applyPublishDefaults(
+            [normalizedPlatform],
+            normalizedPlatform === 'LinkedIn'
+              ? postMetadata.metadata
+              : (parsedFields.data.platform_metadata as
+                  Record<string, Record<string, unknown>> | undefined)
+          );
           const idempotencyKey = buildIdempotencyKey(post);
 
-          const { data, error } = await callEdgeFunction<SchedulePostResult>(
+          const { data, error, failure } = await callEdgeFunction<SchedulePostResult>(
             'schedule-post',
             {
               platforms: [normalizedPlatform],
               caption: post.caption,
               title: post.title,
-              mediaUrl: post.media_url,
+              mediaUrl: media.mediaUrl,
+              mediaUrls: media.mediaUrls,
+              mediaType: media.mediaType ?? undefined,
               scheduledAt: post.schedule_at,
               hashtags: post.hashtags,
+              ...(publishMetadata
+                ? { platformMetadata: convertPlatformMetadata(publishMetadata) }
+                : {}),
               ...(effectiveProjectId
                 ? { projectId: effectiveProjectId, project_id: effectiveProjectId }
                 : {}),
               connectedAccountIds: {
                 [normalizedPlatform]: verifiedPlanAccountIds[normalizedPlatform],
               },
-              ...(effectivePlanId ? { planId: effectivePlanId } : {}),
+              // A saved plan is identified by planId; one that was never saved
+              // says so, so the server can tell it from an older client.
+              ...(effectivePlanId ? { planId: effectivePlanId } : { unsavedPlanRun: true }),
               idempotencyKey,
             },
             { timeoutMs: 30_000 }
           );
 
           if (error || !data?.success) {
-            const normalizedError = (error ?? 'Schedule failed').toLowerCase();
+            // The send was made: whatever came back (any status, any body, a lost connection),
+            // its outcome is not known here. Look-first, never retryable, no server words.
             return {
               id: post.id,
               platform: post.platform,
               success: false,
-              error: error ?? 'Schedule failed',
-              error_type: normalizedError.includes('rate limit')
-                ? 'rate_limit'
-                : normalizedError.includes('safety')
-                  ? 'safety'
-                  : normalizedError.includes('media')
-                    ? 'platform_policy'
-                    : 'transport',
-              retryable: normalizedError.includes('rate limit')
-                ? true
-                : normalizedError.includes('safety') || normalizedError.includes('media')
-                  ? false
-                  : true,
+              error: planSendFailedText(error, failure),
+              error_type: planSendErrorType(planSendFailureCode(error, failure)),
+              retryable: false,
             };
           }
 
           const firstKey = Object.keys(data.results ?? {})[0];
           const result = firstKey ? data.results[firstKey] : undefined;
+          const proof = scheduledProof({ postId: result?.postId });
+          if (proof.kind !== 'scheduled') {
+            // The send answered OK but named no usable post (the same receipt check as the stored
+            // path): its outcome is not known. Not scheduled.
+            return {
+              id: post.id,
+              platform: post.platform,
+              success: false,
+              error: `The send answered without a post id. ${LOOK_FIRST_SENTENCE}`,
+              error_type: 'unknown',
+              retryable: false,
+            };
+          }
           return {
             id: post.id,
             platform: post.platform,
             success: true,
-            post_id: result?.postId,
-            job_id: result?.jobId,
+            post_id: proof.postId,
+            ...(typeof result?.jobId === 'string' ? { job_id: result.jobId } : {}),
           };
         };
 
         const postsEligible: typeof postsWithResults = [];
         for (const post of postsWithResults) {
           if (enforce_quality && !post.quality.passed) {
-            results.push({
-              id: post.id,
-              platform: post.platform,
-              success: false,
-              error:
-                post.quality.blockers.length > 0
-                  ? `Quality gate failed: ${post.quality.blockers.join('; ')}`
-                  : `Quality gate failed: ${post.quality.score}/35`,
-              error_type: 'quality',
-              retryable: false,
-            });
+            results.push(
+              stoppedHere({
+                id: post.id,
+                platform: post.platform,
+                success: false,
+                error:
+                  post.quality.blockers.length > 0
+                    ? `Quality gate failed: ${post.quality.blockers.join('; ')}`
+                    : `Quality gate failed: ${post.quality.score}/35`,
+                error_type: 'quality',
+                retryable: false,
+              })
+            );
             failed++;
             continue;
           }
@@ -2454,23 +4867,21 @@ export function registerDistributionTools(server: McpServer): void {
             const batches = chunk(platformPosts, effectiveBatchSize);
             for (const batch of batches) {
               const settled = await Promise.allSettled(batch.map(post => scheduleOne(post)));
-              for (const outcome of settled) {
+              settled.forEach((outcome, index) => {
                 if (outcome.status === 'fulfilled') {
                   platformResults.push(outcome.value);
-                } else {
-                  platformResults.push({
-                    id: 'unknown',
-                    platform,
-                    success: false,
-                    error:
-                      outcome.reason instanceof Error
-                        ? outcome.reason.message
-                        : String(outcome.reason),
-                    error_type: 'unknown',
-                    retryable: true,
-                  });
+                  return;
                 }
-              }
+                // A send that threw: look-first, named by the post it was for.
+                platformResults.push({
+                  id: batch[index]?.id ?? 'unknown',
+                  platform: batch[index]?.platform ?? platform,
+                  success: false,
+                  error: SEND_OUTCOME_UNKNOWN_TEXT,
+                  error_type: 'unknown',
+                  retryable: false,
+                });
+              });
             }
             return platformResults;
           }
@@ -2484,6 +4895,8 @@ export function registerDistributionTools(server: McpServer): void {
             else failed++;
           }
         }
+        // The same rule as the stored-plan path, decided once after every post has its result.
+        applyLookFirstRule(results, [], unsavedPlain);
 
         if (effectivePlanId) {
           try {
@@ -2567,4 +4980,16 @@ export function registerDistributionTools(server: McpServer): void {
       }
     }
   );
+}
+
+function sortKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => [k, sortKeysDeep(v)])
+    );
+  }
+  return value;
 }

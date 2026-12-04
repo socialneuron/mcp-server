@@ -140,9 +140,14 @@ describe('backend result failure privacy', () => {
     const server = createMockServer();
     registerPlanApprovalTools(server as any);
     mockCallEdge.mockResolvedValueOnce({
-      data: { success: false, error: backendError }, error: null,
+      data: { success: false, error: backendError },
+      error: null,
     } as any);
-    const result = await server.getHandler('create_plan_approvals')!({ plan_id: '11111111-1111-4111-8111-111111111111', project_id: '22222222-2222-4222-8222-222222222222', posts: [{ id: 'synthetic-post' }] });
+    const result = await server.getHandler('create_plan_approvals')!({
+      plan_id: '11111111-1111-4111-8111-111111111111',
+      project_id: '22222222-2222-4222-8222-222222222222',
+      posts: [{ id: 'synthetic-post' }],
+    });
     expect(result.isError).toBe(true);
     expect(result.content).toEqual([{ type: 'text', text: 'Failed to create plan approvals.' }]);
     expect(typeof result.content[0].text).toBe('string');

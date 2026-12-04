@@ -3,7 +3,7 @@ import { buildCheckStatusPayload } from './checkStatusShape.js';
 import type { CheckStatusAsyncJobLike, CheckStatusLiveStatusLike } from './checkStatusShape.js';
 
 // ---------------------------------------------------------------------------
-// Bug fix 2026-07-13 (live-probe notes): check_status's JSON shape
+// Bug fix 2026-07-13 (PR #2186 live-probe notes): check_status's JSON shape
 // differed depending on which branch served the poll — camelCase
 // (`resultUrl`, `credits`) mid-transition vs snake_case (`result_url`,
 // `credits_cost`) once the DB row flipped to completed. This suite asserts
@@ -185,5 +185,40 @@ describe('buildCheckStatusPayload', () => {
   it('all_urls is null when result_metadata has none', () => {
     const payload = buildCheckStatusPayload(completedJob);
     expect(payload.all_urls).toBeNull();
+  });
+
+  // ---------------------------------------------------------------------------
+  // rehost_pending (#2568): a job can flip to "completed" with only a
+  // provider result_url (http/https, not yet copied to durable R2 storage).
+  // get_media_url's normal r2_key signing path 404s for that job until the
+  // async re-host completes. check_status must flag the gap so a caller
+  // knows to expect get_media_url's ephemeral-fallback response instead of
+  // treating the missing r2_key as an error.
+  // ---------------------------------------------------------------------------
+  it('rehost_pending is true for a completed job whose result_url is still a bare provider URL', () => {
+    const payload = buildCheckStatusPayload(completedJob);
+    expect(payload.status).toBe('completed');
+    expect(payload.r2_key).toBeNull();
+    expect(payload.rehost_pending).toBe(true);
+  });
+
+  it('rehost_pending is false once the job has a durable r2_key', () => {
+    const r2Job: CheckStatusAsyncJobLike = {
+      ...completedJob,
+      result_url: 'org_1/user_1/videos/2026-04-03/vid.mp4',
+    };
+    const payload = buildCheckStatusPayload(r2Job);
+    expect(payload.rehost_pending).toBe(false);
+  });
+
+  it('rehost_pending is false while the job is still pending/processing', () => {
+    const payload = buildCheckStatusPayload(pendingJob);
+    expect(payload.status).toBe('processing');
+    expect(payload.rehost_pending).toBe(false);
+  });
+
+  it('rehost_pending is false when a completed job has no result_url at all', () => {
+    const payload = buildCheckStatusPayload({ ...completedJob, result_url: null });
+    expect(payload.rehost_pending).toBe(false);
   });
 });

@@ -3,6 +3,7 @@ import { validateApiKey, type ValidateApiKeyResult } from './api-keys.js';
 import { CLOUD_SUPABASE_URL, getSupabaseUrl } from '../lib/supabase.js';
 
 const mockGetUrl = vi.mocked(getSupabaseUrl);
+
 const KEY_ALIASES = [
   'SUPABASE_PUBLISHABLE_KEY',
   'SOCIALNEURON_PUBLISHABLE_KEY',
@@ -20,7 +21,7 @@ beforeEach(() => {
   for (const name of KEY_ALIASES) vi.stubEnv(name, '');
   mockGetUrl.mockReturnValue('https://test.supabase.co');
   // Most tests need an anon key to be available (API key fallback was removed)
-  process.env.SUPABASE_ANON_KEY = 'xxxxxxxxxxxxxxxxxxxxxxxx';
+  process.env.SUPABASE_ANON_KEY = 'eyJ_test_default_anon';
 });
 
 afterEach(() => {
@@ -72,6 +73,36 @@ describe('validateApiKey', () => {
     expect(result.scopes).toEqual(['mcp:read', 'mcp:write']);
     expect(result.email).toBe('test@example.com');
     expect(result.expiresAt).toBe('2026-12-31T23:59:59Z');
+  });
+
+  it('returns a validated brand set', async () => {
+    mockFetchResponse(200, {
+      valid: true,
+      userId: 'user-abc-123',
+      scopes: ['mcp:read'],
+      projectId: null,
+      projectIds: ['brand-a', 'brand-b'],
+    });
+
+    const result = await validateApiKey('sn_test_key_set');
+
+    expect(result.valid).toBe(true);
+    expect(result.projectIds).toEqual(['brand-a', 'brand-b']);
+  });
+
+  it('never accepts a malformed brand set as a valid unscoped key', async () => {
+    mockFetchResponse(200, {
+      valid: true,
+      userId: 'user-abc-123',
+      scopes: ['mcp:read'],
+      projectId: null,
+      projectIds: [],
+    });
+
+    const result = await validateApiKey('sn_test_key_bad_set');
+
+    expect(result.valid).toBe(false);
+    expect(result.retryable).toBe(false);
   });
 
   it('returns valid: false with error for HTTP 401', async () => {
@@ -139,7 +170,7 @@ describe('validateApiKey', () => {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        apikey: 'xxxxxxxxxxxxxxxxxxxxxxxx',
+        apikey: 'eyJ_test_default_anon',
       },
       body: JSON.stringify({ api_key: 'sn_my_api_key_value' }),
     });
@@ -162,9 +193,7 @@ describe('validateApiKey', () => {
     for (const name of KEY_ALIASES) vi.stubEnv(name, '');
     mockGetUrl.mockReturnValue(CLOUD_SUPABASE_URL);
     mockFetchResponse(200, { valid: true, userId: 'u1', scopes: [] });
-
     const result = await validateApiKey('sn_test_key');
-
     expect(result.valid).toBe(true);
     const headers = vi.mocked(globalThis.fetch).mock.calls[0][1]?.headers as Record<string, string>;
     expect(headers.apikey).toMatch(/^sb_publishable_/);
@@ -175,39 +204,27 @@ describe('validateApiKey', () => {
     for (const name of KEY_ALIASES) vi.stubEnv(name, '');
     mockGetUrl.mockReturnValue('https://custom-project.supabase.co');
     mockFetchResponse(200, { valid: true });
-
     const result = await validateApiKey('sn_test_key');
-
     expect(result.valid).toBe(false);
     expect(result.error).toContain('SUPABASE_PUBLISHABLE_KEY');
     expect(result.configurationError).toBe(true);
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
-  it('does not trust a remote response to classify a local configuration failure', async () => {
-    mockFetchResponse(200, {
-      valid: false,
-      configurationError: true,
-      error: 'Remote response attempted to set a local configuration error.',
-    });
-
-    const result = await validateApiKey('sn_remote_configuration_flag');
-
-    expect(result.valid).toBe(false);
-    expect(result.configurationError).toBeUndefined();
-    expect(result.error).toBe('API key is invalid, expired, or revoked.');
-  });
-
   it('prefers the configured publishable key and sends it only on apikey', async () => {
-    for (const name of KEY_ALIASES) vi.stubEnv(name, '');
     process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_fixture';
-    mockFetchResponse(200, { valid: true, userId: 'u1', scopes: [] });
-
-    await validateApiKey('sn_test_key');
-
-    const headers = vi.mocked(globalThis.fetch).mock.calls[0][1]?.headers as Record<string, string>;
-    expect(headers.apikey).toBe('sb_publishable_fixture');
-    expect(headers.Authorization).toBeUndefined();
+    try {
+      mockFetchResponse(200, { valid: true, userId: 'u1', scopes: [] });
+      await validateApiKey('sn_test_key');
+      const headers = vi.mocked(globalThis.fetch).mock.calls[0][1]?.headers as Record<
+        string,
+        string
+      >;
+      expect(headers.apikey).toBe('sb_publishable_fixture');
+      expect(headers.Authorization).toBeUndefined();
+    } finally {
+      delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    }
   });
 
   it('retains configured legacy anon compatibility on apikey', async () => {

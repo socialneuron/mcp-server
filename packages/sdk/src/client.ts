@@ -32,6 +32,7 @@ import type {
   SavePlanParams,
   SchedulePlanParams,
   SchedulePostParams,
+  SchedulePostResult,
   ToolContentBlock,
   ToolResponse,
   UpdatePlanParams,
@@ -277,7 +278,10 @@ class ContentResource {
 class PostsResource {
   constructor(private readonly http: HttpClient) {}
   schedule(params: SchedulePostParams) {
-    return this.http.callTool('schedule_post', json(params as unknown as Record<string, unknown>));
+    return this.http.callTool<SchedulePostResult>(
+      'schedule_post',
+      json(params as unknown as Record<string, unknown>)
+    );
   }
   reschedule(params: ReschedulePostParams) {
     return this.http.callTool(

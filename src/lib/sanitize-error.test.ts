@@ -2,8 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   sanitizeDbError,
   sanitizeError,
+  sanitizeUpstreamClientError,
   scrubPII,
-  redactSensitiveIdentifiers,
 } from './sanitize-error.js';
 
 describe('sanitizeDbError', () => {
@@ -120,11 +120,11 @@ describe('sanitizeError', () => {
     });
   });
 
-  // ── Media provider ────────────────────────────────────────────────
+  // ── Kie.ai ────────────────────────────────────────────────────────
 
-  describe('media provider errors', () => {
-    it('sanitizes upstream media provider errors', () => {
-      const result = sanitizeError(new Error('upstream k1e_api returned 500'));
+  describe('Kie.ai errors', () => {
+    it('sanitizes kie.ai errors', () => {
+      const result = sanitizeError(new Error('kie.ai returned 500'));
       expect(result).toBe('Media generation failed. Please try again.');
     });
   });
@@ -251,6 +251,54 @@ describe('actionable client-error passthrough (1e)', () => {
   });
 });
 
+/** Database codes are matched as whole tokens, never inside ids. */
+describe('database codes match as whole tokens', () => {
+  const ids = [
+    'post 3f1a23505b7c-4d2e-9a10-5c6d7e8f9012',
+    'post 9923505',
+    'post a23505',
+    'post 23505x',
+  ];
+
+  for (const code of ['23505', '23503', '42P01', 'PGRST301']) {
+    for (const id of ids) {
+      const idWithCode = id.replace('23505', code);
+      it(`keeps a message whose id contains ${code}: ${idWithCode}`, () => {
+        const message = `${idWithCode} is invalid for this platform`;
+        expect(sanitizeUpstreamClientError('validation_error', message)).toBe(
+          `validation_error: ${message}`
+        );
+        expect(sanitizeError(new Error(message))).toBe(message);
+      });
+    }
+  }
+
+  const real: Array<[string, string]> = [
+    [
+      'duplicate key value violates unique constraint (23505)',
+      'A duplicate record already exists.',
+    ],
+    ['error code 23505: failed', 'A duplicate record already exists.'],
+    ['SQLSTATE=23503.', 'Referenced record not found.'],
+    ['[42P01]', 'Service temporarily unavailable. Please try again.'],
+    ['code PGRST301, invalid', 'Access denied. Check your account permissions.'],
+  ];
+
+  for (const [message, expected] of real) {
+    it(`still sanitizes a real code: ${message}`, () => {
+      expect(sanitizeUpstreamClientError('x', message)).toBeNull();
+      expect(sanitizeError(new Error(message))).toBe(expected);
+      expect(sanitizeDbError({ message })).toBe(expected);
+    });
+  }
+
+  it('still matches a bare code field', () => {
+    expect(sanitizeDbError({ code: '23505', message: 'x' })).toBe(
+      'A duplicate record already exists.'
+    );
+  });
+});
+
 describe('scrubPII', () => {
   it('scrubs emails, bearer tokens, JWTs, and 32+ char hex tokens', () => {
     expect(scrubPII('mail a@b.co')).not.toContain('a@b.co');
@@ -265,26 +313,5 @@ describe('scrubPII', () => {
     expect(scrubPII('project_id is required — pass one of: Brand A')).toBe(
       'project_id is required — pass one of: Brand A'
     );
-  });
-});
-
-describe('redactSensitiveIdentifiers', () => {
-  it('strips internal row IDs from an upstream error message', () => {
-    const out = redactSensitiveIdentifiers(
-      'render failed for asset 550e8400-e29b-41d4-a716-446655440000'
-    );
-    expect(out).toBe('render failed for asset [redacted-id]');
-  });
-
-  it('strips emails as well as IDs, keeping the diagnostic readable', () => {
-    const out = redactSensitiveIdentifiers(
-      'quota exceeded for user@example.com on job 550e8400-e29b-41d4-a716-446655440000'
-    );
-    expect(out).toBe('quota exceeded for [redacted-email] on job [redacted-id]');
-  });
-
-  it('leaves a message with no identifiers untouched', () => {
-    const msg = 'Upstream provider timed out after 60s';
-    expect(redactSensitiveIdentifiers(msg)).toBe(msg);
   });
 });

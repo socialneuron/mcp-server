@@ -6,6 +6,7 @@
  */
 
 import { getSupabaseUrl, getSupabasePublicKey } from '../lib/supabase.js';
+import { parseCredentialProjectIds } from '../lib/request-context.js';
 
 export interface ValidateApiKeyResult {
   valid: boolean;
@@ -23,6 +24,8 @@ export interface ValidateApiKeyResult {
    * so a project-scoped key never has its own project guessed incorrectly.
    */
   projectId?: string | null;
+  /** The brands this key may act on. Absent or null means no set. */
+  projectIds?: string[] | null;
   /**
    * True when the failure was TRANSIENT (network blip, 429 rate-limit, 5xx) —
    * the key is not necessarily invalid. Callers should NOT push the user to
@@ -93,7 +96,18 @@ export async function validateApiKey(apiKey: string, _attempt = 0): Promise<Vali
         error: 'API key is invalid, expired, or revoked.',
       };
     }
-    return result;
+    // A malformed set is a refusal, not an outage, and is never read as unscoped.
+    let projectIds: string[] | null;
+    try {
+      projectIds = parseCredentialProjectIds(result.projectIds);
+    } catch {
+      return {
+        valid: false,
+        retryable: false,
+        error: 'API key is invalid, expired, or revoked.',
+      };
+    }
+    return projectIds ? { ...result, projectIds } : result;
   } catch {
     // Network/transport error — transient; retry with backoff before giving up.
     if (_attempt < VALIDATE_MAX_RETRIES) {

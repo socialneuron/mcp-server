@@ -67,7 +67,7 @@ export function registerInsightsTools(server: McpServer): void {
     },
     async ({ insight_type, days, limit, project_id, response_format }) => {
       const format = response_format ?? 'text';
-      const lookbackDays = days ?? 30;
+      const lookbackDays = Math.min(days ?? 30, MAX_INSIGHT_AGE_DAYS);
       const maxRows = limit ?? 10;
       const effectiveDays = Math.min(lookbackDays, MAX_INSIGHT_AGE_DAYS);
       // 1g (2026-07-17 sweep): standardized missing-project error — list the
@@ -146,6 +146,11 @@ export function registerInsightsTools(server: McpServer): void {
           };
         }
         return {
+          structuredContent: asEnvelope({
+            insights: [],
+            days: lookbackDays,
+            insightType: insight_type ?? null,
+          }),
           content: [
             {
               type: 'text' as const,

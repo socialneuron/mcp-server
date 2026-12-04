@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { detectAnomalies, type MetricDataPoint } from './anomaly-detector.js';
+import { detectAnomalies, hasNoBaseline, type MetricDataPoint } from './anomaly-detector.js';
 
 function makeData(
   platform: string,
@@ -119,6 +119,20 @@ describe('anomaly-detector', () => {
           Math.abs(anomalies[i].magnitude)
         );
       }
+    });
+
+    // An account whose first posts fall in the current window must not be told
+    // its views are "up 100%" with full confidence.
+    it('reports no spike when the earlier period has no posts to compare with', () => {
+      const current = [makeData('instagram', 180, 12, 1)];
+      expect(detectAnomalies(current, [], 'high')).toEqual([]);
+      expect(detectAnomalies(current, [makeData('instagram', 0, 0, 0)], 'high')).toEqual([]);
+    });
+
+    it('hasNoBaseline is true only when the earlier period holds no posts', () => {
+      expect(hasNoBaseline([])).toBe(true);
+      expect(hasNoBaseline([makeData('instagram', 0, 0, 0)])).toBe(true);
+      expect(hasNoBaseline([makeData('instagram', 50, 2, 1)])).toBe(false);
     });
 
     it('handles empty data gracefully', () => {

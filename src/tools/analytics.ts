@@ -4,7 +4,14 @@ import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
 import { MCP_VERSION } from '../lib/version.js';
-import type { AnalyticsSummary, AnalyticsPost, ResponseEnvelope } from '../types/index.js';
+import type {
+  AnalyticsSummary,
+  AnalyticsPost,
+  AnalyticsMetric,
+  ResponseEnvelope,
+} from '../types/index.js';
+
+const ANALYTICS_METRICS = ['views', 'likes', 'comments', 'shares'] as const;
 
 function asEnvelope<T>(data: T): ResponseEnvelope<T> {
   return {
@@ -22,7 +29,7 @@ export function registerAnalyticsTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'fetch_analytics',
-    'Get project-scoped post performance metrics — views, likes, comments, shares, and engagement rate. Filter by platform, time range (default 30 days), or specific content_id. Call refresh_platform_analytics first if data seems stale. Results sorted by most recent capture.',
+    'Read stored project-scoped performance. Returns the latest cumulative snapshot per post selected by capture time (default 30 days), with capture/publication dates and missing-metric coverage. Totals are not growth during that window. Filter by platform or content_id. Refresh analytics only when authorized.',
     {
       platform: z
         .enum([
@@ -43,7 +50,7 @@ export function registerAnalyticsTools(server: McpServer): void {
         .max(365)
         .optional()
         .describe(
-          'Lookback window in days (1-365). Default 30. Use 7 for weekly review, 30 for monthly summary, 90 for quarterly trends.'
+          'Capture-time lookback in days (1-365), default 30. Selects cumulative snapshots, not posts published in the window or engagement earned during it.'
         ),
       content_id: z
         .string()
@@ -105,7 +112,7 @@ export function registerAnalyticsTools(server: McpServer): void {
             id: string;
             title: string | null;
             platform: string;
-            published_at: string;
+            published_at: string | null;
             content_id: string | null;
             content_history: { content_type: string | null; model_used: string | null } | null;
           };
@@ -145,43 +152,16 @@ export function registerAnalyticsTools(server: McpServer): void {
         })
         .slice(0, maxPosts);
 
-      if (rows.length === 0) {
-        if (format === 'json') {
-          const structuredContent = asEnvelope({
-            platform: platform ?? null,
-            days: lookbackDays,
-            totalViews: 0,
-            totalEngagement: 0,
-            postCount: 0,
-            posts: [],
-            ...(projectAutoResolvedNote ? { project_auto_resolved: projectAutoResolvedNote } : {}),
-          });
-          return {
-            structuredContent,
-            content: [
-              {
-                type: 'text' as const,
-                text: JSON.stringify(structuredContent, null, 2),
-              },
-            ],
-          };
-        }
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text:
-                `No analytics data found for the last ${lookbackDays} days${platform ? ` on ${platform}` : ''}.` +
-                (projectAutoResolvedNote ? `\n\nNote: ${projectAutoResolvedNote}` : ''),
-            },
-          ],
-        };
-      }
-
       // Aggregate
       let totalViews = 0;
       let totalEngagement = 0;
       const posts: AnalyticsPost[] = [];
+      const missingMetricCounts: Record<AnalyticsMetric, number> = {
+        views: 0,
+        likes: 0,
+        comments: 0,
+        shares: 0,
+      };
 
       for (const row of rows) {
         const views = row.views ?? 0;
@@ -189,6 +169,8 @@ export function registerAnalyticsTools(server: McpServer): void {
         totalViews += views;
         totalEngagement += engagement;
 
+        const missingMetrics = ANALYTICS_METRICS.filter(metric => row[metric] == null);
+        for (const metric of missingMetrics) missingMetricCounts[metric] += 1;
         const post = row.posts;
         posts.push({
           id: row.post_id,
@@ -196,7 +178,12 @@ export function registerAnalyticsTools(server: McpServer): void {
           title: post?.title || null,
           views,
           engagement,
+          // Preserve the historical fallback for existing consumers. New consumers
+          // must use published_at for a publication cohort and captured_at for freshness.
           posted_at: post?.published_at || row.captured_at,
+          captured_at: row.captured_at,
+          published_at: post?.published_at || null,
+          missing_metrics: missingMetrics,
           content_type: post?.content_history?.content_type ?? null,
           model_used: post?.content_history?.model_used ?? null,
         });
@@ -208,6 +195,18 @@ export function registerAnalyticsTools(server: McpServer): void {
         totalEngagement,
         postCount: posts.length,
         posts,
+        measurement_basis: 'latest_cumulative_snapshots_by_capture_window',
+        metric_coverage:
+          posts.length === 0
+            ? 'empty'
+            : Object.values(missingMetricCounts).some(count => count > 0)
+              ? 'partial'
+              : 'complete',
+        missing_metric_counts: missingMetricCounts,
+        total_views_partial: missingMetricCounts.views > 0,
+        total_engagement_partial: ['likes', 'comments', 'shares'].some(
+          metric => missingMetricCounts[metric as AnalyticsMetric] > 0
+        ),
       };
 
       return formatAnalytics(summary, lookbackDays, format, projectAutoResolvedNote);
@@ -219,7 +218,7 @@ export function registerAnalyticsTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'refresh_platform_analytics',
-    'Queue analytics refresh jobs for posts from the last 7 days in one project across its connected platforms. Call this before fetch_analytics if you need fresh data. Returns immediately — data updates asynchronously over the next 1-5 minutes.',
+    'Queue analytics refresh jobs for posts from the last 7 days in one project across its connected platforms. fetch_analytics reads the refreshed data once the jobs finish. Returns immediately — data updates asynchronously over the next 1-5 minutes.',
     {
       project_id: z
         .string()
@@ -237,22 +236,6 @@ export function registerAnalyticsTools(server: McpServer): void {
       const projectResolution = await resolveProjectStrict(project_id);
       const resolvedProjectId = projectResolution.projectId;
       const projectAutoResolvedNote = projectResolution.autoResolvedNote;
-      // Key the limit by user only. project_id is caller-supplied and NOT
-      // ownership-validated here, so including it let an attacker mint a fresh
-      // token bucket per random id (limit bypass) and grow the shared-process
-      // bucket Map unboundedly. Every other tool keys by userId alone.
-      const rateLimit = checkRateLimit('posting', `refresh_platform_analytics:${userId}`);
-      if (!rateLimit.allowed) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
-            },
-          ],
-          isError: true,
-        };
-      }
       if (!resolvedProjectId) {
         return {
           content: [
@@ -267,6 +250,18 @@ export function registerAnalyticsTools(server: McpServer): void {
         };
       }
 
+      const rateLimit = checkRateLimit('posting', `refresh_platform_analytics:${userId}`);
+      if (!rateLimit.allowed) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
+            },
+          ],
+          isError: true,
+        };
+      }
       const { data, error } = await callEdgeFunction('fetch-analytics', {
         userId,
         projectId: resolvedProjectId,
@@ -286,7 +281,7 @@ export function registerAnalyticsTools(server: McpServer): void {
         results: Array<{ postId: string; status: string }>;
       };
 
-      if (!result.success) {
+      if (!result?.success) {
         return {
           content: [{ type: 'text' as const, text: 'Analytics refresh failed.' }],
           isError: true,
@@ -308,15 +303,16 @@ export function registerAnalyticsTools(server: McpServer): void {
         lines.push('', `Note: ${projectAutoResolvedNote}`);
       }
 
+      const structuredContent = asEnvelope({
+        success: true,
+        postsProcessed: result.postsProcessed,
+        queued,
+        errored,
+        projectId: resolvedProjectId ?? null,
+        ...(projectAutoResolvedNote ? { project_auto_resolved: projectAutoResolvedNote } : {}),
+      });
+
       if (format === 'json') {
-        const structuredContent = asEnvelope({
-          success: true,
-          postsProcessed: result.postsProcessed,
-          queued,
-          errored,
-          projectId: resolvedProjectId ?? null,
-          ...(projectAutoResolvedNote ? { project_auto_resolved: projectAutoResolvedNote } : {}),
-        });
         return {
           structuredContent,
           content: [
@@ -327,7 +323,7 @@ export function registerAnalyticsTools(server: McpServer): void {
           ],
         };
       }
-      return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
+      return { structuredContent, content: [{ type: 'text' as const, text: lines.join('\n') }] };
     }
   );
 }
@@ -351,12 +347,21 @@ function formatAnalytics(
     };
   }
 
+  const partialNote = ' (partial; missing values are unknown)';
   const lines: string[] = [
-    `Analytics Summary (last ${days} days${summary.platform ? `, ${summary.platform}` : ''}):`,
+    summary.postCount === 0
+      ? `No analytics data found with captures in the last ${days} days${summary.platform ? ` on ${summary.platform}` : ''}. This is not evidence of zero performance.`
+      : `Analytics Summary (captures in last ${days} days${summary.platform ? `, ${summary.platform}` : ''}):`,
+    'Basis: latest cumulative snapshots selected by capture window; not engagement or view growth during the window.',
+    'Publication cohorts must use published_at; legacy posted_at may fall back to capture time.',
     '',
-    `  Total Views: ${summary.totalViews.toLocaleString()}`,
-    `  Total Engagement: ${summary.totalEngagement.toLocaleString()}`,
+    `  Total Views: ${summary.totalViews.toLocaleString()}${summary.total_views_partial ? partialNote : ''}`,
+    `  Total Engagement: ${summary.totalEngagement.toLocaleString()}${summary.total_engagement_partial ? partialNote : ''}`,
     `  Posts Analyzed: ${summary.postCount}`,
+    `  Metric coverage for returned posts: ${summary.metric_coverage ?? 'unknown'}`,
+    `  Missing metrics: ${ANALYTICS_METRICS.map(
+      metric => `${metric}=${summary.missing_metric_counts?.[metric] ?? 'unknown'}`
+    ).join(', ')}`,
     '',
   ];
 
@@ -366,10 +371,16 @@ function formatAnalytics(
     const sorted = [...summary.posts].sort((a, b) => b.views - a.views);
     for (const post of sorted.slice(0, 10)) {
       const title = post.title || '(untitled)';
-      let line =
-        `  [${post.platform}] ${title}` +
-        ` - ${post.views.toLocaleString()} views` +
-        `, ${post.engagement} engagement`;
+      const missing = post.missing_metrics ?? [];
+      const views = missing.includes('views') ? 'unknown' : post.views.toLocaleString();
+      const missingEngagement = missing.filter(metric => metric !== 'views').length;
+      const engagement =
+        missingEngagement === 3
+          ? 'unknown engagement'
+          : `${post.engagement} engagement${missingEngagement > 0 ? ' (partial)' : ''}`;
+      let line = `  [${post.platform}] ${title} - ${views} views, ${engagement}`;
+      line += `; captured: ${post.captured_at ?? 'unknown'}; published: ${post.published_at ?? 'unknown'}`;
+      if (missing.length > 0) line += `; missing: ${missing.join(', ')}`;
       if (post.content_type || post.model_used) {
         const meta = [post.content_type, post.model_used].filter(Boolean).join(', ');
         line += ` (${meta})`;

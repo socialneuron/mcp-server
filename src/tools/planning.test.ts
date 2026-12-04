@@ -1,9 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockServer } from '../test-setup.js';
-import { registerPlanningTools } from './planning.js';
+import { planNotFoundMessage, registerPlanningTools } from './planning.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { getDefaultProjectId, getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
+import { extractUrlContent, YOUTUBE_UNSUPPORTED_MESSAGE } from '../lib/urlExtraction.js';
+import { validateUrlForSSRF } from '../lib/ssrf.js';
 
+vi.mock('../lib/urlExtraction.js', { spy: true });
 vi.mock('../lib/edge-function.js');
 vi.mock('../lib/supabase.js');
 vi.mock('../lib/ssrf.js', () => ({
@@ -44,9 +47,43 @@ describe('planning tools', () => {
     registerPlanningTools(server as any);
     mockGetUserId.mockResolvedValue('test-user-id');
     mockGetProjectId.mockResolvedValue('11111111-1111-1111-1111-111111111111');
-    mockResolveStrict.mockImplementation(async explicitProjectId => ({
-      projectId: explicitProjectId ?? '11111111-1111-1111-1111-111111111111',
-    }));
+    mockResolveStrict.mockImplementation(async (explicitProjectId?: string) => {
+      const projectId = explicitProjectId ?? (await mockGetProjectId());
+      if (projectId) return { projectId };
+      return {
+        error:
+          'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
+      };
+    });
+  });
+
+  it('omits source_url from the OpenAI review planning schema and description', () => {
+    const reviewServer = createMockServer();
+    registerPlanningTools(reviewServer as any, 'openai-review');
+    const registration = reviewServer.tool.mock.calls.find(
+      ([name]) => name === 'plan_content_week'
+    )!;
+    expect(registration[2]).not.toHaveProperty('source_url');
+    expect(registration[1]).not.toContain('source_url');
+  });
+
+  it('ignores an extra source_url in the OpenAI review handler', async () => {
+    const reviewServer = createMockServer();
+    registerPlanningTools(reviewServer as any, 'openai-review');
+    mockCallEdge.mockResolvedValue({ data: { text: JSON.stringify(MOCK_POSTS) }, error: null });
+    const result = await reviewServer.getHandler('plan_content_week')!({
+      topic: 'Content tips',
+      platforms: ['linkedin'],
+      days: 1,
+      posts_per_day: 1,
+      source_url: 'https://example.com/article',
+      response_format: 'json',
+    });
+    expect(result.isError).toBe(false);
+    expect(extractUrlContent).not.toHaveBeenCalled();
+    expect(validateUrlForSSRF).not.toHaveBeenCalled();
+    expect(result.structuredContent.data.source_url).toBeUndefined();
+    expect(result.structuredContent.data.estimated_credits).toBe(15);
   });
 
   it('plan_content_week fails closed before extraction or AI spend when project scope is ambiguous', async () => {
@@ -134,30 +171,141 @@ describe('planning tools', () => {
     expect(envelope.data.context_used?.loop_summary?.loopHealth).toBe('good');
   });
 
-  it('plan_content_week skips a YouTube source_url without calling the backend for it', async () => {
-    // YouTube extraction is not supported via MCP: the plan is still generated
-    // (source context is non-fatal) and no YouTube backend function is called.
-    mockCallEdge.mockImplementation(((fn: string) => {
-      if (fn === 'social-neuron-ai') {
-        return Promise.resolve({ data: { text: JSON.stringify(MOCK_POSTS) }, error: null });
-      }
-      // brand-profile / ideation-context / loop-summary / save-content-plan
-      return Promise.resolve({ data: { success: true, plan_id: 'plan-1' }, error: null });
-    }) as never);
+  describe('plan_content_week source_url', () => {
+    const YOUTUBE_ERROR = YOUTUBE_UNSUPPORTED_MESSAGE;
 
-    const handler = server.getHandler('plan_content_week')!;
-    const result = await handler({
-      source_url: 'https://youtube.com/watch?v=abc123',
-      platforms: ['linkedin'],
-      posts_per_day: 1,
-      days: 1,
-      response_format: 'json',
+    // Every edge function answers, including scrape-youtube and fetch-url-content,
+    // so source material only goes missing if the tool declines to extract it.
+    function mockAllEdgeFunctionsAnswering() {
+      mockCallEdge.mockImplementation(((fn: string, body: Record<string, unknown>) => {
+        if (fn === 'scrape-youtube') {
+          const data =
+            body.action === 'metadata' ? { title: 'Vid' } : { segments: [{ text: 'hello world' }] };
+          return Promise.resolve({ data: { success: true, data }, error: null });
+        }
+        if (fn === 'fetch-url-content') {
+          return Promise.resolve({
+            data: { success: true, data: { name: 'Article Title', description: 'Summary' } },
+            error: null,
+          });
+        }
+        if (fn === 'social-neuron-ai') {
+          return Promise.resolve({ data: { text: JSON.stringify(MOCK_POSTS) }, error: null });
+        }
+        // brand-profile / ideation-context / loop-summary / save-content-plan
+        return Promise.resolve({ data: { success: true, plan_id: 'plan-1' }, error: null });
+      }) as never);
+    }
+
+    function aiPrompt(): string {
+      const aiCall = mockCallEdge.mock.calls.find(c => c[0] === 'social-neuron-ai');
+      return String((aiCall?.[1] as Record<string, unknown> | undefined)?.prompt ?? '');
+    }
+
+    it('a YouTube source_url is not scraped; the plan is still generated and says the source was not used', async () => {
+      mockAllEdgeFunctionsAnswering();
+      const result = await server.getHandler('plan_content_week')!({
+        topic: 'AI tips',
+        source_url: 'https://youtube.com/watch?v=abc123',
+        platforms: ['linkedin'],
+        posts_per_day: 1,
+        days: 1,
+        response_format: 'json',
+      });
+
+      expect(result.isError).toBe(false);
+      expect(mockCallEdge.mock.calls.map(c => c[0])).not.toContain('scrape-youtube');
+      expect(mockCallEdge.mock.calls.map(c => c[0])).not.toContain('fetch-url-content');
+      expect(aiPrompt()).toContain('AI tips');
+      expect(aiPrompt()).not.toContain('Source material:');
+      const envelope = JSON.parse(result.content[0].text);
+      expect(envelope.data.posts).toHaveLength(1);
+      expect(envelope.data.context_used.source_used).toBe(false);
+      expect(envelope.data.context_used.source_error).toBe(YOUTUBE_ERROR);
     });
 
-    expect(result.isError).toBe(false);
-    const calledFns = mockCallEdge.mock.calls.map(c => c[0]);
-    expect(calledFns).not.toContain('scrape-youtube');
-    expect(calledFns).not.toContain('fetch-url-content');
+    it('the text output says a YouTube source_url was not used', async () => {
+      mockAllEdgeFunctionsAnswering();
+      const result = await server.getHandler('plan_content_week')!({
+        topic: 'AI tips',
+        source_url: 'https://youtube.com/watch?v=abc123',
+        platforms: ['linkedin'],
+        posts_per_day: 1,
+        days: 1,
+        response_format: 'text',
+      });
+
+      expect(result.isError).toBe(false);
+      expect(result.content[0].text).toContain(`Source URL not used: ${YOUTUBE_ERROR}`);
+    });
+
+    it('an article source_url is extracted into the prompt and reported as used', async () => {
+      mockAllEdgeFunctionsAnswering();
+      const fullServer = createMockServer();
+      registerPlanningTools(fullServer as any, 'full');
+      const registration = fullServer.tool.mock.calls.find(
+        ([name]) => name === 'plan_content_week'
+      )!;
+      expect(registration[2].source_url.parse('https://example.com/blog/post')).toBe(
+        'https://example.com/blog/post'
+      );
+      const result = await fullServer.getHandler('plan_content_week')!({
+        topic: 'AI tips',
+        source_url: 'https://example.com/blog/post',
+        platforms: ['linkedin'],
+        posts_per_day: 1,
+        days: 1,
+        response_format: 'json',
+      });
+
+      expect(result.isError).toBe(false);
+      expect(extractUrlContent).toHaveBeenCalledExactlyOnceWith('https://example.com/blog/post');
+      expect(aiPrompt()).toContain('Source material:');
+      expect(aiPrompt()).toContain('Article Title');
+      const envelope = JSON.parse(result.content[0].text);
+      expect(envelope.data.context_used.source_used).toBe(true);
+      expect(envelope.data.context_used).not.toHaveProperty('source_error');
+    });
+
+    it.each([
+      [
+        'blocked by the SSRF check',
+        () =>
+          vi.mocked(validateUrlForSSRF).mockResolvedValueOnce({
+            isValid: false,
+            error: 'Access to internal addresses not allowed',
+          }),
+        'URL blocked: Access to internal addresses not allowed',
+      ],
+      [
+        'whose check throws',
+        () =>
+          vi
+            .mocked(validateUrlForSSRF)
+            .mockRejectedValueOnce(new Error('getaddrinfo ENOTFOUND example.com')),
+        'External service unavailable. Please try again.',
+      ],
+    ])(
+      'a source_url %s is reported as not used and the plan is still generated',
+      async (_case, arrange, expectedError) => {
+        mockAllEdgeFunctionsAnswering();
+        arrange();
+        const result = await server.getHandler('plan_content_week')!({
+          topic: 'AI tips',
+          source_url: 'https://example.com/blog/post',
+          platforms: ['linkedin'],
+          posts_per_day: 1,
+          days: 1,
+          response_format: 'json',
+        });
+
+        expect(result.isError).toBe(false);
+        expect(mockCallEdge.mock.calls.map(c => c[0])).not.toContain('fetch-url-content');
+        const envelope = JSON.parse(result.content[0].text);
+        expect(envelope.data.context_used.source_used).toBe(false);
+        expect(envelope.data.context_used.source_error).toBe(expectedError);
+      }
+    );
   });
 
   it('save_content_plan persists a provided plan payload', async () => {
@@ -274,13 +422,71 @@ describe('backend result failure privacy', () => {
     const server = createMockServer();
     registerPlanningTools(server as any);
     mockCallEdge.mockResolvedValueOnce({
-      data: { success: false, error: backendError }, error: null,
+      data: { success: false, error: backendError },
+      error: null,
     } as any);
-    const result = await server.getHandler('submit_content_plan_for_approval')!({ plan_id: '11111111-1111-4111-8111-111111111111' });
+    const result = await server.getHandler('submit_content_plan_for_approval')!({
+      plan_id: '11111111-1111-4111-8111-111111111111',
+    });
     expect(result.isError).toBe(true);
     expect(result.content).toEqual([{ type: 'text', text: 'Failed to submit plan for approval.' }]);
     expect(typeof result.content[0].text).toBe('string');
     expect(JSON.stringify(result)).not.toContain('synthetic diagnostic');
     expect(JSON.stringify(result)).not.toContain('internal.example.invalid');
+  });
+});
+
+describe('plan errors name the next step', () => {
+  const PLAN_ID = '11111111-2222-4333-8444-555555555555';
+
+  it('planNotFoundMessage says where a valid plan_id comes from', () => {
+    const text = planNotFoundMessage(PLAN_ID);
+    expect(text).toContain(`No content plan found for plan_id=${PLAN_ID}.`);
+    expect(text).toContain('Next step: use the plan_id returned by plan_content_week');
+  });
+
+  it('get_content_plan turns a backend not-found into that message', async () => {
+    const server = createMockServer();
+    registerPlanningTools(server as never);
+    vi.mocked(callEdgeFunction).mockResolvedValue({
+      data: null,
+      error:
+        'Not found (HTTP 404). The item does not exist or is not available to this connection.',
+    });
+    const result = await server.getHandler('get_content_plan')!({ plan_id: PLAN_ID });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe(planNotFoundMessage(PLAN_ID));
+    expect(result.content[0].text).not.toContain('HTTP 404');
+  });
+
+  it('get_content_plan keeps other backend failures as they are', async () => {
+    const server = createMockServer();
+    registerPlanningTools(server as never);
+    vi.mocked(callEdgeFunction).mockResolvedValue({
+      data: null,
+      error: 'Backend request failed (HTTP 500).',
+    });
+    const result = await server.getHandler('get_content_plan')!({ plan_id: PLAN_ID });
+    expect(result.content[0].text).toBe(
+      'Failed to load content plan: Backend request failed (HTTP 500).'
+    );
+  });
+
+  it('save_content_plan failure points to the draft the planner already stored', async () => {
+    const server = createMockServer();
+    registerPlanningTools(server as never);
+    vi.mocked(resolveProjectStrict).mockResolvedValue({ projectId: 'proj-1' } as never);
+    vi.mocked(callEdgeFunction).mockResolvedValue({
+      data: null,
+      error: 'PLAN_NOT_DRAFT: This plan is already saved and is past draft.',
+    });
+    const result = await server.getHandler('save_content_plan')!({
+      plan: { plan_id: PLAN_ID, topic: 't', posts: [] },
+    });
+    expect(result.isError).toBe(true);
+    const text = result.content[0].text as string;
+    expect(text).toContain('Failed to save content plan: PLAN_NOT_DRAFT');
+    expect(text).toContain('Next step: if this plan came from plan_content_week');
+    expect(text).toContain('update_content_plan');
   });
 });

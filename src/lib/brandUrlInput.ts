@@ -1,16 +1,16 @@
 /**
  * Brand-extract input normalizer — handle/URL detection.
  *
- * This is a hand-maintained twin of the frontend normalizer; the MCP server
- * is a separate deployable package with its own build, so the logic is
- * duplicated rather than imported. Keep the two in sync.
+ * Ported from the frontend URL normalizer module. Because this package has its
+ * own build and release boundary, this copy is maintained in sync separately.
  *
- * A bare handle like "acmefoods" was previously blind-
+ * Incident (2026-07-13): a bare handle like "littleworldloops" was blind-
  * prepended with `https://`, producing a syntactically valid but
  * unresolvable URL. That URL sailed past every downstream check (EF SSRF
  * format check, worker DNS lookup) until the DNS lookup itself failed with
  * a raw `getaddrinfo ENOTFOUND` — which then leaked to the user via the
- * global activity-feed toast.
+ * global activity-feed toast. See
+ * internal audit notes.
  *
  * Rule: NEVER synthesize a guessed URL from a string that doesn't already
  * look like a real domain (a dot in the hostname). Bare/@-prefixed handles
@@ -88,7 +88,7 @@ function hasScheme(s: string): boolean {
 const UNICODE_DOT_VARIANTS = /[。．｡]/g;
 
 /** Normalize Unicode dot variants to '.', then strip trailing dots — a
- * trailing root-label dot ("acmefoods." / "acmefoods。")
+ * trailing root-label dot ("littleworldloops." / "littleworldloops。")
  * must NOT let a bare handle pass the dotted-hostname test. */
 function canonicalizeHost(hostname: string): string {
   return hostname.replace(UNICODE_DOT_VARIANTS, '.').replace(/\.+$/, '');
@@ -156,7 +156,7 @@ export function normalizeBrandUrlInput(
       return { url: parsed.toString(), handle: null, platform: null, ambiguous: false };
     }
     // Scheme present but the hostname is handle-shaped (e.g.
-    // "https://acmefoods" or "https://acmefoods." — a caller,
+    // "https://littleworldloops" or "https://littleworldloops." — a caller,
     // human or LLM, guessed a scheme onto a bare handle). Do NOT trust it
     // as a real domain; resolve as a handle instead, using the dot-cleaned
     // hostname as the candidate.
@@ -187,7 +187,7 @@ export function normalizeBrandUrlInput(
   //    onto a non-domain string (the incident fix). The URL parser
   //    IDNA-maps Unicode dot variants (。．｡) to '.', so an IDN like
   //    "例子。测试" correctly parses as a real two-label (punycode) domain,
-  //    while "acmefoods." demotes to a handle.
+  //    while "littleworldloops." demotes to a handle.
   if (!/\s/.test(trimmed)) {
     try {
       const parsed = new URL(`https://${trimmed}`);

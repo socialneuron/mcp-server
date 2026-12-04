@@ -15,10 +15,11 @@ export function registerQualityTools(server: McpServer): void {
     {
       caption: z
         .string()
+        .max(20000)
         .describe(
           'The post text to score. Include hashtags if they will be published — they affect Platform Fit and Safety/Claims scores.'
         ),
-      title: z.string().optional().describe('Post title (important for YouTube)'),
+      title: z.string().max(1000).optional().describe('Post title (important for YouTube)'),
       platforms: z
         .array(
           z.enum([
@@ -42,9 +43,21 @@ export function registerQualityTools(server: McpServer): void {
         .describe(
           'Minimum total score to pass (max 35, scored across 7 categories at 0-5 each). Default 26 (~75%). Use 20 for rough drafts, 28+ for final posts going to large audiences.'
         ),
-      brand_keyword: z.string().optional().describe('Brand keyword for alignment check'),
+      brand_keyword: z
+        .string()
+        .optional()
+        .describe(
+          'Brand keyword for the Brand Alignment axis — this affects pass/fail: with it, brand mentions earn +1 and missing second-person voice costs -1; without it the axis scores a neutral 3 (brand fit unjudged).'
+        ),
       brand_avoid_patterns: z.array(z.string()).optional(),
       custom_banned_terms: z.array(z.string()).optional(),
+      recent_captions: z
+        .array(z.string().max(5000))
+        .max(50)
+        .optional()
+        .describe(
+          'The brand’s published or approved captions from the last 30 days, up to 50. Used for novelty comparison; an empty history scores neutral, while omitted history uses the base rubric.'
+        ),
       response_format: z.enum(['text', 'json']).default('text'),
     },
     async ({
@@ -55,6 +68,7 @@ export function registerQualityTools(server: McpServer): void {
       brand_keyword,
       brand_avoid_patterns,
       custom_banned_terms,
+      recent_captions,
       response_format,
     }) => {
       const result = evaluateQuality({
@@ -65,6 +79,7 @@ export function registerQualityTools(server: McpServer): void {
         brandKeyword: brand_keyword,
         brandAvoidPatterns: brand_avoid_patterns,
         customBannedTerms: custom_banned_terms,
+        recentCaptions: recent_captions,
       });
 
       if (response_format === 'json') {
@@ -98,15 +113,15 @@ export function registerQualityTools(server: McpServer): void {
 
   server.tool(
     'quality_check_plan',
-    'Batch quality check all posts in a content plan. Returns per-post scores and aggregate pass/fail summary. Use after plan_content_week and before schedule_content_plan to catch low-quality posts before publishing.',
+    'Batch quality check all posts in a content plan. Returns per-post scores and aggregate pass/fail summary. Catches low-quality posts in a plan from plan_content_week before the plan is scheduled.',
     {
       plan: z
         .object({
           posts: z.array(
             z.object({
               id: z.string(),
-              caption: z.string(),
-              title: z.string().optional(),
+              caption: z.string().max(20000),
+              title: z.string().max(1000).optional(),
               platform: z.string(),
             })
           ),
@@ -138,6 +153,11 @@ export function registerQualityTools(server: McpServer): void {
             max_score: result.maxTotal,
             passed: result.passed,
             blockers: result.blockers,
+            categories: result.categories.map(c => ({
+              name: c.name,
+              score: c.score,
+              max_score: c.maxScore,
+            })),
           },
         };
       });
@@ -177,6 +197,21 @@ export function registerQualityTools(server: McpServer): void {
         if (post.quality.blockers.length > 0) {
           for (const b of post.quality.blockers) {
             lines.push(`       - ${b}`);
+          }
+        }
+        if (!post.quality.passed) {
+          // A failed post with one blocker line gave no way to see where the
+          // other points went. Show every category so the draft can be revised.
+          lines.push(
+            `       Scores: ${post.quality.categories.map(c => `${c.name} ${c.score}/${c.max_score}`).join(', ')}`
+          );
+          const weakest = [...post.quality.categories].sort(
+            (a, b) => a.score / a.max_score - b.score / b.max_score
+          )[0];
+          if (weakest) {
+            lines.push(
+              `       Revise ${weakest.name} first, then run quality_check on that post for the detail.`
+            );
           }
         }
       }

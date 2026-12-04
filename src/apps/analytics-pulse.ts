@@ -1,10 +1,12 @@
+import { toolError } from '../lib/tool-error.js';
+import { appUiMetadata } from './ui-metadata.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { callEdgeFunction } from '../lib/edge-function.js';
-import { getDefaultProjectId } from '../lib/supabase.js';
+import { resolveProjectStrict } from '../lib/supabase.js';
 
 const RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
 
@@ -135,6 +137,7 @@ async function readAnalyticsHtml(): Promise<string> {
 }
 
 export function registerAnalyticsPulseApp(server: McpServer): void {
+  const resourceMeta = appUiMetadata(ANALYTICS_CSP);
   server.registerTool(
     'open_analytics_pulse',
     {
@@ -147,7 +150,7 @@ export function registerAnalyticsPulseApp(server: McpServer): void {
           .uuid()
           .optional()
           .describe(
-            "Brand/project ID. Defaults to the authenticated key's project or account default."
+            'Brand/project ID. May be omitted only when exactly one project is accessible.'
           ),
         platform: z.enum(PLATFORM_VALUES).optional().describe('Optional platform filter.'),
         days: z
@@ -184,18 +187,14 @@ export function registerAnalyticsPulseApp(server: McpServer): void {
       },
     },
     async ({ project_id, platform, days }) => {
-      const resolvedProjectId = project_id ?? (await getDefaultProjectId());
-      if (!resolvedProjectId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'No project_id was provided and no default project is configured.',
-            },
-          ],
-          isError: true,
-        };
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
+        return toolError(
+          'validation_error',
+          projectResolution.error ?? 'An explicit project_id is required.'
+        );
       }
+      const resolvedProjectId = projectResolution.projectId;
       const lookbackDays = days ?? 30;
       const { data: result, error } = await callEdgeFunction<{
         success: boolean;
@@ -242,8 +241,10 @@ export function registerAnalyticsPulseApp(server: McpServer): void {
         const engagement = post.likes + post.comments + post.shares;
         totalViews += post.views;
         totalEngagement += engagement;
-        const aggregate = totals.get(post.platform) ?? {
-          platform: post.platform,
+        // #3307 step 2: lowercase — mixed platform casings aggregate as one.
+        const plat = post.platform.toLowerCase();
+        const aggregate = totals.get(plat) ?? {
+          platform: plat,
           views: 0,
           engagement: 0,
           posts: 0,
@@ -251,7 +252,7 @@ export function registerAnalyticsPulseApp(server: McpServer): void {
         aggregate.views += post.views;
         aggregate.engagement += engagement;
         aggregate.posts += 1;
-        totals.set(post.platform, aggregate);
+        totals.set(plat, aggregate);
       }
 
       const structuredContent = {
@@ -287,7 +288,7 @@ export function registerAnalyticsPulseApp(server: McpServer): void {
     {
       mimeType: RESOURCE_MIME_TYPE,
       description: 'Self-contained Social Neuron project analytics dashboard.',
-      _meta: { ui: { csp: ANALYTICS_CSP } },
+      _meta: resourceMeta,
     },
     async () => {
       try {
@@ -298,7 +299,7 @@ export function registerAnalyticsPulseApp(server: McpServer): void {
               uri: ANALYTICS_URI,
               mimeType: RESOURCE_MIME_TYPE,
               text: html,
-              _meta: { ui: { csp: ANALYTICS_CSP } },
+              _meta: resourceMeta,
             },
           ],
         };
@@ -309,7 +310,7 @@ export function registerAnalyticsPulseApp(server: McpServer): void {
               uri: ANALYTICS_URI,
               mimeType: RESOURCE_MIME_TYPE,
               text: '<!doctype html><html><body><h2>Analytics Pulse unavailable</h2><p>The interactive bundle is unavailable on this deployment. Please contact Social Neuron support.</p></body></html>',
-              _meta: { ui: { csp: ANALYTICS_CSP } },
+              _meta: resourceMeta,
             },
           ],
         };

@@ -1,20 +1,19 @@
+import { withToolIdempotency } from '../lib/idempotency.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
 import {
-  getSupabaseClient,
   getDefaultUserId,
   getDefaultProjectId,
   listAccessibleProjectsWithAccountStatus,
   resolveProjectStrict,
 } from '../lib/supabase.js';
-import { sanitizeDbError, redactSensitiveIdentifiers } from '../lib/sanitize-error.js';
-import { toolError } from '../lib/tool-error.js';
+import { sanitizeDbError } from '../lib/sanitize-error.js';
+import { toolError, stripInternalRefs, withNextStep } from '../lib/tool-error.js';
 import type {
   GenerateVideoResponse,
   GenerateImageResponse,
-  GenerateMusicResponse,
   JobStatusResponse,
   ResponseEnvelope,
 } from '../types/index.js';
@@ -29,9 +28,9 @@ import {
   getCurrentBudgetStatus,
 } from '../lib/budget.js';
 import {
-  IMAGE_CREDIT_ESTIMATES,
-  MUSIC_CREDIT_ESTIMATES,
+  VIDEO_CREDIT_ESTIMATES,
   estimateVideoCredits,
+  IMAGE_CREDIT_ESTIMATES,
   formatCreditRange,
 } from '../lib/creditEstimates.js';
 
@@ -65,7 +64,7 @@ function buildFallbackDisclosureLine(meta: AsyncJob['result_metadata']): string 
   const delivered = meta?.model_delivered;
   if (!requested || !delivered || requested === delivered) return null;
   const reason = meta?.fallback_reason ? ` (upstream failure: ${meta.fallback_reason})` : '';
-  return `Note: requested "${requested}" but delivered "${delivered}"${reason} — cost never exceeds the requested model's price.`;
+  return `Note: requested "${requested}" but delivered "${delivered}"${reason} — cost never exceeds the requested model's credit estimate.`;
 }
 
 function asEnvelope<T>(data: T): ResponseEnvelope<T> {
@@ -79,8 +78,8 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
 }
 
 // The MCP-exposed model set, in quality-ladder order (best->worst for steering). Hidden by design: runway-aleph (upstream sunsets
-// 2026-07-30), sora2/sora2-pro (C-tier + OpenAI API shutdown 2026-09-24), luma +
-// midjourney-video (dead kie endpoints). Kept in sync with the server's exposure flags.
+// 2026-07-30), luma + midjourney-video (dead kie endpoints). sora2/sora2-pro were removed from the
+// server catalogue entirely (OpenAI API shutdown 2026-09-24). Kept in sync with the server's exposure flags.
 const VIDEO_MODEL_ENUM = [
   'seedance-2-fast',
   'kling-3',
@@ -99,17 +98,12 @@ const VIDEO_MODEL_ENUM = [
 
 // Composed once at module load so `generate_image`'s description can never
 // hand-drift from IMAGE_CREDIT_ESTIMATES, the same table the estimate lookup
-// below uses to budget-check every call. See ../lib/creditEstimates.ts.
+// below uses to budget-check every call. See ../lib/creditEstimates.ts (#3839).
 const IMAGE_CREDIT_RANGE = formatCreditRange(IMAGE_CREDIT_ESTIMATES);
-
-// Suno music models accepted by the backend, oldest to newest.
-const MUSIC_MODEL_ENUM = ['suno-v3.5', 'suno-v4', 'suno-v4.5', 'suno-v4.5plus', 'suno-v5'] as const;
-const MUSIC_CREDIT_RANGE = formatCreditRange(MUSIC_CREDIT_ESTIMATES);
 
 export function registerContentTools(server: McpServer): void {
   // Capture the operator's verified backend rollout once for this registration.
-  // Default-off: a capped image request fails closed unless the operator has
-  // confirmed the backend enforces max_credits.
+  // Default-off protects capped requests if hosted MCP auto-deploys before the image EF.
   const imageCreditLimitEnabled = process.env.MCP_IMAGE_CREDIT_LIMIT_ENABLED === 'true';
   // ---------------------------------------------------------------------------
   // generate_video
@@ -119,6 +113,13 @@ export function registerContentTools(server: McpServer): void {
     'Start an async AI video generation job — returns a job_id immediately. Poll with check_status every 10-30s until complete. ' +
       'Available models and accepted options are defined by the live input schema. Credit usage varies by model, duration, audio, and resolution; use get_credit_balance to confirm sufficient balance before starting. The accepted job response reports the credits charged.',
     {
+      request_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe(
+          'Optional retry key. Reuse only for the identical request; retries are not currently deduplicated.'
+        ),
       prompt: z
         .string()
         .max(30000)
@@ -192,395 +193,214 @@ export function registerContentTools(server: McpServer): void {
         .optional()
         .describe('Optional response format. Defaults to text.'),
     },
-    async ({
-      prompt,
-      model,
-      duration,
-      resolution,
-      aspect_ratio,
-      enable_audio,
-      image_url,
-      end_frame_url,
-      reference_image_urls,
-      project_id,
-      response_format,
-    }) => {
-      const format = response_format ?? 'text';
+    async args =>
+      withToolIdempotency('generate_video', args, async () => {
+        const {
+          prompt,
+          model,
+          duration,
+          aspect_ratio,
+          resolution,
+          enable_audio,
+          image_url,
+          end_frame_url,
+          reference_image_urls,
+          project_id,
+          response_format,
+        } = args;
+        const format = response_format ?? 'text';
 
-      // Reference-image contract. Both checks run FIRST — before the project
-      // lookup, the budget checks and the backend call — so a malformed call
-      // costs nothing and the caller gets a specific reason instead of a
-      // downstream 400 (or a silently-honoured subset of the inputs it sent).
-      if (reference_image_urls?.length) {
-        // (a) Frame-mode exclusivity. The Seedance request builder resolves
-        //     reference images ahead of the start frame and ignores the end
-        //     frame, so accepting both would render only the references while
-        //     the caller believed the start/end frames applied.
-        if (image_url || end_frame_url) {
-          const supplied = [image_url && 'image_url', end_frame_url && 'end_frame_url']
-            .filter(Boolean)
-            .join(' and ');
+        // Reference-image contract (#4104 gate-review P2). Both checks run
+        // FIRST — before the project lookup, the budget checks and the EF call —
+        // so a malformed call costs nothing and the caller gets a specific
+        // reason instead of a downstream 400 (or, worse, a silently-honoured
+        // subset of the inputs it sent).
+        if (reference_image_urls?.length) {
+          // (a) Frame-mode exclusivity. kie-video-generate's Seedance branch
+          //     resolves `reference_image_urls` ahead of `imageUrl` and never
+          //     reads `endFrameUrl` at all, so accepting both produced a render
+          //     that honoured only the references while the caller believed the
+          //     start/end frames applied.
+          if (image_url || end_frame_url) {
+            const supplied = [image_url && 'image_url', end_frame_url && 'end_frame_url']
+              .filter(Boolean)
+              .join(' and ');
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text:
+                    `reference_image_urls is mutually exclusive with first/last-frame mode, but ${supplied} ` +
+                    `was also supplied. Multi-reference mode would take precedence and the frame URLs would be ` +
+                    `silently discarded. Send reference_image_urls OR image_url/end_frame_url, not both.`,
+                },
+              ],
+              isError: true,
+            };
+          }
+
+          // (b) https-only, matching the Edge Function's own validation
+          //     (kie-video-generate rejects any non-https reference with a 400
+          //     before SSRF resolution). `z.string().url()` accepts http:, so
+          //     without this the two public contracts disagreed.
+          for (let i = 0; i < reference_image_urls.length; i++) {
+            const protocol = new URL(reference_image_urls[i]).protocol;
+            if (protocol !== 'https:') {
+              return {
+                content: [
+                  {
+                    type: 'text' as const,
+                    text:
+                      `reference_image_urls[${i}] must use https (got ${protocol}). ` +
+                      `Reference images are fetched by the provider, so only absolute https:// URLs are accepted.`,
+                  },
+                ],
+                isError: true,
+              };
+            }
+          }
+        }
+
+        const projectResolution = await resolveProjectStrict(project_id);
+        if (!projectResolution.projectId) {
           return {
             content: [
               {
                 type: 'text' as const,
                 text:
-                  `reference_image_urls is mutually exclusive with first/last-frame mode, but ${supplied} ` +
-                  `was also supplied. Multi-reference mode would take precedence and the frame URLs would be ` +
-                  `silently discarded. Send reference_image_urls OR image_url/end_frame_url, not both.`,
+                  projectResolution.error ??
+                  'A project_id is required for video generation. Configure an explicit project or use an API key scoped to exactly one project.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        const resolvedProjectId = projectResolution.projectId;
+        const userId = await getDefaultUserId();
+        const assetBudget = checkAssetBudget();
+        if (!assetBudget.ok) {
+          return {
+            content: [{ type: 'text' as const, text: assetBudget.message }],
+            isError: true,
+          };
+        }
+        const estimatedCost = estimateVideoCredits(model, duration ?? 5, resolution, enable_audio);
+        const budgetCheck = checkCreditBudget(estimatedCost);
+        if (!budgetCheck.ok) {
+          return {
+            content: [{ type: 'text' as const, text: budgetCheck.message }],
+            isError: true,
+          };
+        }
+        const rateLimit = checkRateLimit('generation', `generate_video:${userId}`);
+        if (!rateLimit.allowed) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
               },
             ],
             isError: true,
           };
         }
 
-        // (b) https-only, matching the backend's own validation.
-        //     `z.string().url()` accepts http:, so without this the two
-        //     contracts would disagree.
-        for (let i = 0; i < reference_image_urls.length; i++) {
-          const protocol = new URL(reference_image_urls[i]).protocol;
-          if (protocol !== 'https:') {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text:
-                    `reference_image_urls[${i}] must use https (got ${protocol}). ` +
-                    `Reference images are fetched by the provider, so only absolute https:// URLs are accepted.`,
-                },
-              ],
-              isError: true,
-            };
-          }
+        const { data, error } = await callEdgeFunction<GenerateVideoResponse>(
+          'kie-video-generate',
+          {
+            prompt,
+            model,
+            duration: duration ?? 5,
+            ...(resolution && { resolution }),
+            aspectRatio: aspect_ratio ?? '16:9',
+            // Default FALSE (2026-07-13) for kling-family etc: the old `?? true` default
+            // silently multiplied cost (2.65x on kling 2.6) for callers that never asked
+            // for audio. seedance-2/-fast/2.5 are native audio-video models with no audio
+            // cost multiplier (kie-video-generate/index.ts `generate_audio = enableAudio
+            // !== false`, defaults true) — this tool must not override that default to a
+            // silent `false`, or every MCP seedance call ships mute unless the caller
+            // remembers to pass `enable_audio: true` (2026-07-20 pilot silent-video bug).
+            enableAudio:
+              enable_audio ??
+              (model === 'seedance-2' || model === 'seedance-2-fast' || model === 'seedance-2.5'),
+            ...(image_url && { imageUrl: image_url }),
+            ...(end_frame_url && { endFrameUrl: end_frame_url }),
+            ...(reference_image_urls?.length && { referenceImageUrls: reference_image_urls }),
+            // The server reads projectId and enforces
+            // ownership via resolveProjectAndContent (index.ts:416-423).
+            projectId: resolvedProjectId,
+          },
+          { timeoutMs: 30_000 }
+        );
+
+        if (error) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Video generation failed to start: ${error}`,
+              },
+            ],
+            isError: true,
+          };
         }
-      }
 
-      const projectResolution = await resolveProjectStrict(project_id);
-      if (!projectResolution.projectId) {
+        if (!data?.taskId && !data?.asyncJobId) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Video generation failed: no job ID returned.',
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        const jobId = data.asyncJobId ?? data.taskId;
+        const estimated = data.estimatedTime ?? 60;
+        const charged = Number(data.creditsDeducted ?? estimatedCost);
+        addCreditsUsed(Number.isFinite(charged) ? charged : estimatedCost);
+        addAssetsGenerated(1);
+
+        if (format === 'json') {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify(
+                  asEnvelope({
+                    jobId,
+                    taskId: data.taskId,
+                    asyncJobId: data.asyncJobId,
+                    model: data.model,
+                    estimatedTime: estimated,
+                    creditsDeducted: data.creditsDeducted,
+                  }),
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
         return {
           content: [
             {
               type: 'text' as const,
-              text:
-                projectResolution.error ??
-                'A project_id is required for video generation. Configure an explicit project or use an API key scoped to exactly one project.',
-            },
-          ],
-          isError: true,
-        };
-      }
-      const resolvedProjectId = projectResolution.projectId;
-      const userId = await getDefaultUserId();
-      const assetBudget = checkAssetBudget();
-      if (!assetBudget.ok) {
-        return {
-          content: [{ type: 'text' as const, text: assetBudget.message }],
-          isError: true,
-        };
-      }
-      const estimatedCost = estimateVideoCredits(model, duration ?? 5, resolution, enable_audio);
-      const budgetCheck = checkCreditBudget(estimatedCost);
-      if (!budgetCheck.ok) {
-        return {
-          content: [{ type: 'text' as const, text: budgetCheck.message }],
-          isError: true,
-        };
-      }
-      const rateLimit = checkRateLimit('generation', `generate_video:${userId}`);
-      if (!rateLimit.allowed) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const { data, error } = await callEdgeFunction<GenerateVideoResponse>(
-        'kie-video-generate',
-        {
-          prompt,
-          model,
-          duration: duration ?? 5,
-          aspectRatio: aspect_ratio ?? '16:9',
-          ...(resolution && { resolution }),
-          // Default FALSE (2026-07-13) for kling-family etc: the old `?? true` default
-          // silently multiplied cost (2.65x on kling 2.6) for callers that never asked
-          // for audio. seedance-2/-fast/2.5 are native audio-video models with no audio
-          // cost multiplier (kie-video-generate/index.ts `generate_audio = enableAudio
-          // !== false`, defaults true) — this tool must not override that default to a
-          // silent `false`, or every MCP seedance call ships mute unless the caller
-          // remembers to pass `enable_audio: true` (2026-07-20 pilot silent-video bug).
-          enableAudio:
-            enable_audio ??
-            (model === 'seedance-2' || model === 'seedance-2-fast' || model === 'seedance-2.5'),
-          ...(image_url && { imageUrl: image_url }),
-          ...(end_frame_url && { endFrameUrl: end_frame_url }),
-          ...(reference_image_urls?.length && { referenceImageUrls: reference_image_urls }),
-          // The server reads projectId and enforces
-          // ownership via resolveProjectAndContent (index.ts:416-423).
-          projectId: resolvedProjectId,
-        },
-        { timeoutMs: 30_000 }
-      );
-
-      if (error) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Video generation failed to start: ${error}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      if (!data?.taskId && !data?.asyncJobId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'Video generation failed: no job ID returned.',
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const jobId = data.asyncJobId ?? data.taskId;
-      const estimated = data.estimatedTime ?? 60;
-      const charged = Number(data.creditsDeducted ?? estimatedCost);
-      addCreditsUsed(Number.isFinite(charged) ? charged : estimatedCost);
-      addAssetsGenerated(1);
-
-      if (format === 'json') {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify(
-                asEnvelope({
-                  jobId,
-                  taskId: data.taskId,
-                  asyncJobId: data.asyncJobId,
-                  model: data.model,
-                  estimatedTime: estimated,
-                  creditsDeducted: data.creditsDeducted,
-                }),
-                null,
-                2
-              ),
+              text: [
+                `Video generation started successfully.`,
+                `  Job ID: ${jobId}`,
+                `  Model: ${data.model}`,
+                `  Credits used: ${data.creditsDeducted}`,
+                `  Estimated time: ~${estimated} seconds`,
+                ``,
+                `Use check_status with job_id="${jobId}" to poll for the result.`,
+              ].join('\n'),
             },
           ],
         };
-      }
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: [
-              `Video generation started successfully.`,
-              `  Job ID: ${jobId}`,
-              `  Model: ${data.model}`,
-              `  Credits used: ${data.creditsDeducted}`,
-              `  Estimated time: ~${estimated} seconds`,
-              ``,
-              `Use check_status with job_id="${jobId}" to poll for the result.`,
-            ].join('\n'),
-          },
-        ],
-      };
-    }
-  );
-
-  // ---------------------------------------------------------------------------
-  // generate_music
-  // ---------------------------------------------------------------------------
-  server.tool(
-    'generate_music',
-    `Start an async AI music generation job (Suno) from a description. Returns a job_id immediately. Poll with check_status every 10-20s until complete; the finished track is an mp3 whose URL check_status returns (use get_media_url with the job_id for a fresh download link). Costs ${MUSIC_CREDIT_RANGE} credits depending on model; use get_credit_balance to confirm sufficient balance first. Custom lyrics are currently unavailable and rejected before generation. Music models are not included on every plan; a plan rejection is returned as an error before any charge. For spoken narration use generate_voiceover instead.`,
-    {
-      prompt: z
-        .string()
-        .min(1)
-        .max(3000)
-        .describe(
-          'Describe the track: mood, genre, instruments, tempo, and use. Example: "Upbeat lo-fi hip hop with warm keys and soft vinyl crackle, 90 bpm, for a product demo." Without lyrics, Suno composes the whole song from this description.'
-        ),
-      model: z
-        .enum(MUSIC_MODEL_ENUM)
-        .describe(
-          'REQUIRED. Suno model version — must exactly match one of the enum values (case-sensitive). Newer versions cost more credits.'
-        ),
-      lyrics: z
-        .string()
-        .max(5000)
-        .optional()
-        .describe(
-          'Custom lyrics are currently unavailable. Supplying this field is rejected before generation; do not remove requested lyrics and retry without user approval.'
-        ),
-      style: z
-        .string()
-        .max(1000)
-        .optional()
-        .describe('Optional style tags, e.g. "synthpop, female vocals, 120 bpm".'),
-      instrumental: z
-        .boolean()
-        .optional()
-        .describe('Set true for a track with no vocals. Defaults to false.'),
-      project_id: z
-        .string()
-        .optional()
-        .describe(
-          'Project ID to associate the track with. Required when more than one project is ' +
-            'accessible; omitted values auto-resolve only when exactly one project is accessible.'
-        ),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Optional response format. Defaults to text.'),
-    },
-    async ({ prompt, model, lyrics, style, instrumental, project_id, response_format }) => {
-      // The deployed custom-mode contract lacks a required title and the gateway
-      // does not admit lyric text. Refuse it before project lookup or any spend.
-      if (lyrics !== undefined) {
-        return {
-          content: [{
-            type: 'text' as const,
-            text: 'Custom lyrics are currently unavailable. No music generation was started. Do not remove requested lyrics and retry without user approval.',
-          }],
-          isError: true,
-        };
-      }
-      const format = response_format ?? 'text';
-      const projectResolution = await resolveProjectStrict(project_id);
-      if (!projectResolution.projectId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text:
-                projectResolution.error ??
-                'A project_id is required for music generation. Configure an explicit project or use an API key scoped to exactly one project.',
-            },
-          ],
-          isError: true,
-        };
-      }
-      const resolvedProjectId = projectResolution.projectId;
-      const userId = await getDefaultUserId();
-      const assetBudget = checkAssetBudget();
-      if (!assetBudget.ok) {
-        return {
-          content: [{ type: 'text' as const, text: assetBudget.message }],
-          isError: true,
-        };
-      }
-      const estimatedCost = MUSIC_CREDIT_ESTIMATES[model] ?? 90;
-      const budgetCheck = checkCreditBudget(estimatedCost);
-      if (!budgetCheck.ok) {
-        return {
-          content: [{ type: 'text' as const, text: budgetCheck.message }],
-          isError: true,
-        };
-      }
-      const rateLimit = checkRateLimit('generation', `generate_music:${userId}`);
-      if (!rateLimit.allowed) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const { data, error } = await callEdgeFunction<GenerateMusicResponse>(
-        'kie-music-generate',
-        {
-          prompt,
-          model,
-          ...(style !== undefined && { style }),
-          ...(instrumental !== undefined && { instrumental }),
-          projectId: resolvedProjectId,
-        },
-        { timeoutMs: 30_000 }
-      );
-
-      if (error) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Music generation failed to start: ${error}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      if (!data?.taskId && !data?.asyncJobId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'Music generation failed: no job ID returned.',
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const jobId = data.asyncJobId || data.taskId;
-      const estimated = data.estimatedTime ?? 30;
-      const charged = Number(data.creditsDeducted ?? estimatedCost);
-      addCreditsUsed(Number.isFinite(charged) ? charged : estimatedCost);
-      addAssetsGenerated(1);
-
-      if (format === 'json') {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify(
-                asEnvelope({
-                  jobId,
-                  taskId: data.taskId,
-                  asyncJobId: data.asyncJobId,
-                  model: data.model,
-                  estimatedTime: estimated,
-                  creditsDeducted: data.creditsDeducted,
-                }),
-                null,
-                2
-              ),
-            },
-          ],
-        };
-      }
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: [
-              `Music generation started successfully.`,
-              `  Job ID: ${jobId}`,
-              `  Model: ${data.model}`,
-              `  Credits used: ${data.creditsDeducted}`,
-              `  Estimated time: ~${estimated} seconds`,
-              ``,
-              `Use check_status with job_id="${jobId}" to poll for the result.`,
-            ].join('\n'),
-          },
-        ],
-      };
-    }
+      })
   );
 
   // ---------------------------------------------------------------------------
@@ -590,6 +410,13 @@ export function registerContentTools(server: McpServer): void {
     'generate_image',
     `Start an async AI image generation job — returns a job_id immediately. Poll with check_status every 10-15s until complete. Costs ${IMAGE_CREDIT_RANGE} credits depending on model. Use for social media posts, carousel slides, or as input to generate_video (image-to-video). Pass project_id so the asset is stored with the correct brand/project.`,
     {
+      request_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe(
+          'Optional retry key. Reuse only for the identical request; retries are not currently deduplicated.'
+        ),
       prompt: z
         .string()
         .max(2000)
@@ -639,151 +466,146 @@ export function registerContentTools(server: McpServer): void {
         .nonnegative()
         .optional()
         .describe(
-          'Approved maximum credits for this image request. Read current credit estimates with get_generation_options. Capped calls fail closed until verified credit-limit support is enabled; never remove the ceiling to retry. The backend rejects a higher price before debit. This is not a whole-run limit.'
+          'Approved maximum credits for this image request. Read current credit estimates with get_generation_options. Capped calls fail closed until verified credit-limit support is enabled; never remove the ceiling to retry. The backend rejects a higher credit cost before debit. This is not a whole-run limit.'
         ),
       response_format: z
         .enum(['text', 'json'])
         .optional()
         .describe('Optional response format. Defaults to text.'),
     },
-    async ({
-      prompt,
-      model,
-      aspect_ratio,
-      image_url,
-      project_id,
-      response_format,
-      max_credits,
-    }) => {
-      if (max_credits !== undefined && !imageCreditLimitEnabled) {
-        return toolError(
-          'policy_block',
-          'Capped image generation is unavailable. No generation was started. Keep max_credits; do not retry without the requested ceiling.',
-          { details: { reason: 'image_credit_limit_unconfigured' } }
-        );
-      }
-      const format = response_format ?? 'text';
-      const projectResolution = await resolveProjectStrict(project_id);
-      if (!projectResolution.projectId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text:
-                projectResolution.error ??
-                'A project_id is required for image generation. Configure an explicit project or use an API key scoped to exactly one project.',
-            },
-          ],
-          isError: true,
-        };
-      }
-      const resolvedProjectId = projectResolution.projectId;
+    async args =>
+      withToolIdempotency('generate_image', args, async () => {
+        const { prompt, model, aspect_ratio, image_url, project_id, response_format, max_credits } =
+          args;
+        if (max_credits !== undefined && !imageCreditLimitEnabled) {
+          return toolError(
+            'policy_block',
+            'Capped image generation is unavailable. No generation was started. Keep max_credits; do not retry without the requested ceiling.',
+            { details: { reason: 'image_credit_limit_unconfigured' } }
+          );
+        }
+        const format = response_format ?? 'text';
+        const projectResolution = await resolveProjectStrict(project_id);
+        if (!projectResolution.projectId) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text:
+                  projectResolution.error ??
+                  'A project_id is required for image generation. Configure an explicit project or use an API key scoped to exactly one project.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        const resolvedProjectId = projectResolution.projectId;
 
-      const userId = await getDefaultUserId();
-      const assetBudget = checkAssetBudget();
-      if (!assetBudget.ok) {
-        return {
-          content: [{ type: 'text' as const, text: assetBudget.message }],
-          isError: true,
-        };
-      }
-      const estimatedCost = IMAGE_CREDIT_ESTIMATES[model] ?? 30;
-      const budgetCheck = checkCreditBudget(estimatedCost);
-      if (!budgetCheck.ok) {
-        return {
-          content: [{ type: 'text' as const, text: budgetCheck.message }],
-          isError: true,
-        };
-      }
-      const rateLimit = checkRateLimit('generation', `generate_image:${userId}`);
-      if (!rateLimit.allowed) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
-            },
-          ],
-          isError: true,
-        };
-      }
+        const userId = await getDefaultUserId();
+        const assetBudget = checkAssetBudget();
+        if (!assetBudget.ok) {
+          return {
+            content: [{ type: 'text' as const, text: assetBudget.message }],
+            isError: true,
+          };
+        }
+        const estimatedCost = IMAGE_CREDIT_ESTIMATES[model] ?? 30;
+        const budgetCheck = checkCreditBudget(estimatedCost);
+        if (!budgetCheck.ok) {
+          return {
+            content: [{ type: 'text' as const, text: budgetCheck.message }],
+            isError: true,
+          };
+        }
+        const rateLimit = checkRateLimit('generation', `generate_image:${userId}`);
+        if (!rateLimit.allowed) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Rate limit exceeded. Retry in ~${rateLimit.retryAfter}s.`,
+              },
+            ],
+            isError: true,
+          };
+        }
 
-      const { data, error } = await callEdgeFunction<GenerateImageResponse>(
-        'kie-image-generate',
-        {
-          prompt,
-          model,
-          ...(max_credits !== undefined && { max_credits }),
-          aspectRatio: aspect_ratio ?? '1:1',
-          imageUrl: image_url,
-          projectId: resolvedProjectId,
-        },
-        { timeoutMs: 30_000 }
-      );
-
-      if (error) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Image generation failed to start: ${error}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      if (!data?.taskId && !data?.asyncJobId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'Image generation failed: no job ID returned.',
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const jobId = data.asyncJobId ?? data.taskId;
-      addCreditsUsed(estimatedCost);
-      addAssetsGenerated(1);
-
-      if (format === 'json') {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify(
-                asEnvelope({
-                  jobId,
-                  taskId: data.taskId,
-                  asyncJobId: data.asyncJobId,
-                  model: data.model,
-                  projectId: resolvedProjectId,
-                }),
-                null,
-                2
-              ),
-            },
-          ],
-        };
-      }
-      return {
-        content: [
+        const { data, error } = await callEdgeFunction<GenerateImageResponse>(
+          'kie-image-generate',
           {
-            type: 'text' as const,
-            text: [
-              `Image generation started successfully.`,
-              `  Job ID: ${jobId}`,
-              `  Model: ${data.model}`,
-              ``,
-              `Use check_status with job_id="${jobId}" to poll for the result.`,
-            ].join('\n'),
+            prompt,
+            model,
+            ...(max_credits !== undefined && { max_credits }),
+            aspectRatio: aspect_ratio ?? '1:1',
+            imageUrl: image_url,
+            projectId: resolvedProjectId,
           },
-        ],
-      };
-    }
+          { timeoutMs: 30_000 }
+        );
+
+        if (error) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Image generation failed to start: ${error}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        if (!data?.taskId && !data?.asyncJobId) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Image generation failed: no job ID returned.',
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        const jobId = data.asyncJobId ?? data.taskId;
+        addCreditsUsed(estimatedCost);
+        addAssetsGenerated(1);
+
+        if (format === 'json') {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify(
+                  asEnvelope({
+                    jobId,
+                    taskId: data.taskId,
+                    asyncJobId: data.asyncJobId,
+                    model: data.model,
+                    projectId: resolvedProjectId,
+                  }),
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: [
+                `Image generation started successfully.`,
+                `  Job ID: ${jobId}`,
+                `  Model: ${data.model}`,
+                ``,
+                `Use check_status with job_id="${jobId}" to poll for the result.`,
+              ].join('\n'),
+            },
+          ],
+        };
+      })
   );
 
   // ---------------------------------------------------------------------------
@@ -792,7 +614,7 @@ export function registerContentTools(server: McpServer): void {
   server.tool(
     'check_status',
     'Poll an async job started by generate_video, generate_image or generate_music. Returns status (queued/processing/completed/failed), progress %, and result URL on completion. Poll every 10-30s for video, 5-15s for images. On "failed" status, the error field explains why — check credits or try a different model. ' +
-      'JSON shape (response_format=json) is stable across the whole poll lifecycle — canonical fields job_id, status, progress, result_url, r2_key, all_urls, error, credits_cost, created_at, completed_at are always present (never only camelCase or only snake_case); legacy aliases jobId/resultUrl/credits/createdAt/completedAt/error_message are also always populated for backward compatibility.',
+      'JSON shape (response_format=json) is stable across the whole poll lifecycle — canonical fields job_id, status, progress, result_url, r2_key, all_urls, error, credits_cost, created_at, completed_at, rehost_pending are always present (never only camelCase or only snake_case); legacy aliases jobId/resultUrl/credits/createdAt/completedAt/error_message are also always populated for backward compatibility. rehost_pending=true means the job completed with only a provider result_url (no r2_key yet) — get_media_url will return an ephemeral provider URL for it until the durable R2 copy is ready.',
     {
       job_id: z
         .string()
@@ -826,7 +648,7 @@ export function registerContentTools(server: McpServer): void {
         error?: string;
       }>('mcp-data', { action: 'job-status', jobId: job_id });
 
-      const job: AsyncJob | null = jobData?.job ?? null;
+      let job: AsyncJob | null = jobData?.job ?? null;
 
       // Distinguish "not found" (expected) from real errors (network, auth, etc.)
       const isNotFoundError = jobLookupError && /not found/i.test(jobLookupError);
@@ -847,7 +669,10 @@ export function registerContentTools(server: McpServer): void {
           content: [
             {
               type: 'text' as const,
-              text: `No job found with ID "${job_id}". The ID may be incorrect or the job has expired.`,
+              text: withNextStep(
+                `No job found with ID "${job_id}". The ID may be incorrect or the job has expired`,
+                'use the job_id returned by the generate_image, generate_video, generate_voiceover or create_carousel call that started the job. If that call is gone, start the generation again.'
+              ),
             },
           ],
           isError: true,
@@ -871,7 +696,7 @@ export function registerContentTools(server: McpServer): void {
         }
       }
 
-      // If job is still pending/processing, try to get live status from Kie.ai
+      // If job is still pending/processing, try to get live status from the upstream task-status adapter
       if (job.external_id && (job.status === 'pending' || job.status === 'processing')) {
         const { data: liveStatus } = await callEdgeFunction<JobStatusResponse>('kie-task-status', {
           taskId: job.external_id,
@@ -879,6 +704,20 @@ export function registerContentTools(server: McpServer): void {
         });
 
         if (liveStatus) {
+          // Completion can race the initial lookup while the worker stores the result.
+          // Refresh through the same scoped lookup before returning a provider URL.
+          if (
+            liveStatus.status === 'completed' &&
+            (!job.result_url || job.result_url.startsWith('http'))
+          ) {
+            const { data: refreshed, error: refreshError } = await callEdgeFunction<{
+              success: boolean;
+              job?: AsyncJob;
+            }>('mcp-data', { action: 'job-status', jobId: job_id });
+            if (!refreshError && refreshed?.success && refreshed.job?.id === job.id) {
+              job = refreshed.job;
+            }
+          }
           const livePayload = buildCheckStatusPayload(job, liveStatus);
           const lines = [
             `Job: ${job.id}`,
@@ -887,8 +726,12 @@ export function registerContentTools(server: McpServer): void {
             `Status: ${livePayload.status}`,
             `Progress: ${livePayload.progress}%`,
           ];
-          if (livePayload.result_url) {
-            lines.push(`Result URL: ${livePayload.result_url}`);
+          if (livePayload.r2_key) {
+            const filename = livePayload.r2_key.split('/').pop() || 'media';
+            lines.push(`Media ready: ${filename}`);
+            lines.push('(Use get_media_url with job_id for a download link)');
+          } else if (livePayload.result_url) {
+            lines.push(`Result URL: ${livePayload.result_url} (temporary provider URL)`);
           }
           if (livePayload.error) {
             lines.push(`Error: ${livePayload.error}`);
@@ -932,6 +775,8 @@ export function registerContentTools(server: McpServer): void {
                     asEnvelope({
                       ...liveStatus,
                       ...livePayload,
+                      // Do not retain provider URLs in the legacy multi-image alias.
+                      ...(livePayload.r2_key ? { allImageUrls: livePayload.all_urls } : {}),
                       ...(projectsDisclosure ? { projects: projectsDisclosure } : {}),
                     }),
                     null,
@@ -965,7 +810,7 @@ export function registerContentTools(server: McpServer): void {
             "(Pass job_id directly to schedule_post, or pass response_format=json's r2_key to get_media_url for a download link)"
           );
         } else {
-          lines.push(`Result URL: ${job.result_url}`);
+          lines.push(`Result URL: ${job.result_url} (temporary provider URL)`);
         }
       }
       // Surface count only for multi-output jobs — don't expose full paths
@@ -977,7 +822,7 @@ export function registerContentTools(server: McpServer): void {
         );
       }
       if (job.error_message) {
-        lines.push(`Error: ${redactSensitiveIdentifiers(job.error_message)}`);
+        lines.push(`Error: ${job.error_message}`);
       }
       const fallbackDisclosure = buildFallbackDisclosureLine(job.result_metadata);
       if (fallbackDisclosure) lines.push(fallbackDisclosure);
@@ -1186,6 +1031,27 @@ Return ONLY valid JSON in this exact format:
         };
       }
 
+      // Prompt-intent guard: `storyboardPrompt` above is model-side instruction text (the
+      // director persona + JSON schema), not what the user asked for — never
+      // send it as the persisted content_history.prompt/title. `user_intent` /
+      // `title` are the USER-FACING record; the server persists these instead
+      // of the composed prompt when present. Fall back to a generic phrase if `concept` is blank so a
+      // null/whitespace-only input can never fall through to persisting the
+      // composed prompt.
+      //
+      // `user_intent` joined mcp-gateway's SAFE_CONTENT_FIELDS in #2858, so the
+      // shell-metachar strip that used to live here is gone: a concept keeps its
+      // "!"/"()"/"&" instead of having them replaced by spaces in the persisted
+      // record. Whitespace is still collapsed so a multi-line concept renders as
+      // one readable card heading.
+      const trimmedConcept = concept.replace(/\s+/g, ' ').trim();
+      const storyboardUserIntent = trimmedConcept
+        ? `Create a storyboard for "${trimmedConcept.slice(0, 300)}"`
+        : 'Create a storyboard';
+      const storyboardTitle = trimmedConcept
+        ? `Storyboard: ${trimmedConcept.slice(0, 150)}`
+        : 'Storyboard';
+
       // config.responseMimeType marks this as STRUCTURED output on the EF side.
       // Without it the EF treats the storyboard as prose: it prepends the
       // anti-slop caption-writing rules to the prompt AND runs the post-gen
@@ -1199,6 +1065,8 @@ Return ONLY valid JSON in this exact format:
         'social-neuron-ai',
         {
           prompt: storyboardPrompt,
+          user_intent: storyboardUserIntent,
+          title: storyboardTitle,
           type: 'storyboard',
           model: 'gemini-2.5-flash',
           responseFormat: 'json',
@@ -1224,7 +1092,7 @@ Return ONLY valid JSON in this exact format:
       // social-neuron-ai's generation contract uses `text`; older storyboard
       // deployments returned `content`. Accept both so an otherwise successful
       // generation is never discarded as an empty MCP response. Strip markdown
-      // fences defensively: Gemini occasionally wraps JSON in ```json blocks.
+      // fences defensively: text models occasionally wrap JSON in ```json blocks.
       const rawContent = (data?.content?.trim() || data?.text?.trim() || '')
         .replace(/^\s*```(?:json)?\s*/i, '')
         .replace(/\s*```\s*$/, '');
@@ -1396,7 +1264,7 @@ Return ONLY valid JSON in this exact format:
         // requires an ELEVENLABS_API_KEY SN does not hold) onto the kie.ai
         // aggregator pair (`kie-tts-generate` + `kie-tts-status`), matching every
         // other MCP generation tool (image/video/music all route through kie.ai
-        // with KIE_API_KEY).
+        // with KIE_API_KEY). See internal audit notes.
         //
         // kie.ai's `elevenlabs/text-to-speech-turbo-2-5` model takes a `voice`
         // NAME string (verified from kie-tts-generate's live source, default
@@ -1410,6 +1278,27 @@ Return ONLY valid JSON in this exact format:
           charlotte: 'Charlotte',
         };
 
+        // 09-15 receipt: "asked charlotte, got rachel". A voice key with
+        // no KIE_TTS_VOICE_NAMES entry (enum/map drift, or a caller bypassing the
+        // zod schema) previously fell through to `voice: undefined` in the
+        // request body below — kie-tts-generate's builder then SILENTLY
+        // substitutes its own default voice with no error surfaced, so a caller
+        // who asked for one voice got a different one back with no signal
+        // anything was wrong. Resolve explicitly and fail loudly (400) instead.
+        const resolvedVoiceKey = voice ?? 'rachel';
+        const resolvedVoiceName = KIE_TTS_VOICE_NAMES[resolvedVoiceKey];
+        if (!resolvedVoiceName) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Unknown voice "${resolvedVoiceKey}". Supported voices: ${Object.keys(KIE_TTS_VOICE_NAMES).join(', ')}.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+
         const { data: createData, error: createError } = await callEdgeFunction<{
           status: 'processing' | 'failed';
           taskId?: string;
@@ -1418,7 +1307,7 @@ Return ONLY valid JSON in this exact format:
           'kie-tts-generate',
           {
             text,
-            voice: KIE_TTS_VOICE_NAMES[voice ?? 'rachel'],
+            voice: resolvedVoiceName,
             speed: speed ?? 1.0,
             projectId: resolvedProjectId,
           },
@@ -1468,8 +1357,8 @@ Return ONLY valid JSON in this exact format:
       // terminal failure invited "try again", which would charge a SECOND
       // time for the same work. Money invariant if THIS loop abandons the
       // job: the hourly `cleanup_stale_jobs` pg_cron sweep (job
-      // `hourly-job-cleanup`) is a GENERIC, job-type-agnostic sweeper —
-      // no job_type/provider filter —
+      // `hourly-job-cleanup`, `supabase/migrations/20260109250000_schedule_cron_job.sql`)
+      // is a GENERIC, job-type-agnostic sweeper — no job_type/provider filter —
       // that marks any async_jobs row stuck in pending/processing >30 min as
       // failed and refunds it when credits_debited/credits_refund_authorized
       // are true (createAsyncJobRecord already sets both for this job's
@@ -1478,7 +1367,10 @@ Return ONLY valid JSON in this exact format:
       // TERMINAL status from kie-tts-status itself (status==='failed') is
       // still safe to report as a hard failure here — kie-tts-status's own
       // HIGH-3 fix already fired safe_refund_credits before returning that.
-      const POLL_INTERVAL_MS = 2_000;
+      // The gateway allows five identical requests per rolling 30 seconds.
+      // Leave a margin above 30s / 5 so long-running TTS jobs do not trigger
+      // LOOP_DETECTED and exhaust the transient-error budget while healthy.
+      const POLL_INTERVAL_MS = 6_500;
       const POLL_TIMEOUT_MS = 45_000;
       const MAX_CONSECUTIVE_TRANSIENT_ERRORS = 3;
       const pollDeadline = Date.now() + POLL_TIMEOUT_MS;
@@ -1487,6 +1379,21 @@ Return ONLY valid JSON in this exact format:
       let durationSeconds: number | undefined;
       let terminalError: string | null = null;
       let consecutiveTransientErrors = 0;
+      // 09-15 receipt fix ("asked charlotte, got rachel"): the voice ACTUALLY
+      // delivered (plus any substitution notice), read from kie-tts-status —
+      // which echoes it back from async_jobs.request_payload regardless of
+      // whether this call created the job or is resuming it via
+      // resume_task_id. Never fabricate a voice name from the local `voice`
+      // argument, which is absent on a resume call and may not reflect a
+      // silent provider-side substitution on a fresh one either.
+      let deliveredVoice: string | undefined;
+      let voiceFallbackReason: string | undefined;
+      // Codex P2: `requestedVoice` must ALSO come from kie-tts-status on a
+      // resume call — the local `voice` argument is undefined there (the
+      // caller isn't expected to resend it), so reporting from it alone
+      // always produced `requestedVoice: null` for a resumed job even though
+      // the job row (and now kie-tts-status) knows exactly what was asked for.
+      let requestedVoiceFromStatus: string | undefined;
 
       while (Date.now() < pollDeadline) {
         await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
@@ -1496,6 +1403,9 @@ Return ONLY valid JSON in this exact format:
           resultUrl?: string;
           durationSeconds?: number;
           error?: string;
+          requestedVoice?: string | null;
+          deliveredVoice?: string | null;
+          fallbackReason?: string | null;
         }>('kie-tts-status', { taskId }, { timeoutMs: 15_000 });
 
         if (statusErr) {
@@ -1515,13 +1425,19 @@ Return ONLY valid JSON in this exact format:
         if (statusData?.status === 'completed') {
           audioUrl = statusData.resultUrl ?? undefined;
           durationSeconds = statusData.durationSeconds;
+          deliveredVoice = statusData.deliveredVoice ?? undefined;
+          voiceFallbackReason = statusData.fallbackReason
+            ? stripInternalRefs(statusData.fallbackReason)
+            : undefined;
+          requestedVoiceFromStatus = statusData.requestedVoice ?? undefined;
           break;
         }
 
         if (statusData?.status === 'failed') {
           // Genuine terminal failure — kie-tts-status already refunded
           // synchronously before returning this. Safe to report as terminal.
-          terminalError = statusData.error ?? 'Voiceover task failed.';
+          // Never empty: an error that strips to nothing must still read as a failure.
+          terminalError = stripInternalRefs(statusData.error ?? '') || 'Voiceover task failed.';
           break;
         }
         // status === 'processing' → keep polling
@@ -1583,6 +1499,18 @@ Return ONLY valid JSON in this exact format:
       // kie-tts-generate regardless of how many polls it took to observe it.
       addCreditsUsed(15);
 
+      // Report what was ACTUALLY delivered, never the raw request key — the
+      // provider silently substitutes unsupported voices, and a resumed call has
+      // no local `voice` argument to fall back on at all. `deliveredVoice`
+      // comes from kie-tts-status (which echoes async_jobs.request_payload)
+      // and should always be populated by this point; the raw key is a
+      // last-resort label only if a legacy job row predates this field.
+      const voiceLabel = deliveredVoice
+        ? voiceFallbackReason
+          ? `${deliveredVoice} (${voiceFallbackReason})`
+          : deliveredVoice
+        : (voice ?? requestedVoiceFromStatus ?? 'unspecified');
+
       if (format === 'json') {
         return {
           content: [
@@ -1593,7 +1521,9 @@ Return ONLY valid JSON in this exact format:
                   status: 'completed',
                   audioUrl: data.audioUrl,
                   durationSeconds: data.durationSeconds,
-                  voice: voice ?? 'rachel',
+                  voice: deliveredVoice ?? voice ?? null,
+                  requestedVoice: requestedVoiceFromStatus ?? voice ?? null,
+                  fallbackReason: voiceFallbackReason ?? null,
                   projectId: resolvedProjectId ?? project_id ?? null,
                 }),
                 null,
@@ -1611,7 +1541,7 @@ Return ONLY valid JSON in this exact format:
             text: [
               'Voiceover generated successfully.',
               `  Audio URL: ${data.audioUrl}`,
-              `  Voice: ${voice ?? 'rachel'}`,
+              `  Voice: ${voiceLabel}`,
               data.durationSeconds ? `  Duration: ${data.durationSeconds}s` : '',
               '',
               'Use this audio URL in the Remotion storyboard assembly.',
@@ -1635,7 +1565,7 @@ Return ONLY valid JSON in this exact format:
         .string()
         .max(200)
         .describe(
-          'Carousel hook/angle — specific beats general. Example: "5 pricing mistakes that kill SaaS startups" beats "SaaS tips". Include a curiosity gap or strong opinion for better Hook Strength scores.'
+          'Carousel hook/angle — specific beats general. Example: "5 onboarding mistakes that kill SaaS startups" beats "SaaS tips". Include a curiosity gap or strong opinion for better Hook Strength scores.'
         ),
       template_id: z
         .enum([
@@ -1696,9 +1626,12 @@ Return ONLY valid JSON in this exact format:
         .max(500)
         .optional()
         .describe('Content constraints. Example: "No fabricated statistics. Sentence case only."'),
+      // Every other tool calls this platform 'twitter'; accept it here too.
       platform: z
-        .enum(['linkedin', 'instagram', 'tiktok', 'x'])
-        .optional()
+        .preprocess(
+          value => (value === 'twitter' ? 'x' : value),
+          z.enum(['linkedin', 'instagram', 'tiktok', 'x']).optional()
+        )
         .describe('Target platform. Affects tone and format guardrails.'),
       project_id: z
         .string()

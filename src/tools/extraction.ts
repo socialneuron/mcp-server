@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { sanitizeError } from '../lib/sanitize-error.js';
 import { validateUrlForSSRF } from '../lib/ssrf.js';
 import { MCP_VERSION } from '../lib/version.js';
+import { URL_EXTRACTION_DESCRIPTION } from '../lib/tool-catalog.js';
 import { extractUrlContent } from '../lib/urlExtraction.js';
 import type { ExtractedContent, ResponseEnvelope } from '../types/index.js';
 
@@ -43,16 +44,19 @@ function formatExtractedContentAsText(content: ExtractedContent): string {
 export function registerExtractionTools(server: McpServer): void {
   server.tool(
     'extract_url_content',
-    'Extract text content from an article or product page URL — article text, or product page features/benefits/USP. YouTube video and channel URLs are not supported (no transcripts); paste the transcript or description as text instead. Use before generate_content to repurpose existing content, or before plan_content_week to base a content plan on a source URL.',
+    URL_EXTRACTION_DESCRIPTION,
     {
-      url: z.string().url().describe('URL to extract content from'),
+      url: z
+        .string()
+        .url()
+        .describe('Accessible article or product page URL; YouTube links are unsupported'),
       extract_type: z
         .enum(['auto', 'transcript', 'article', 'product'])
         .default('auto')
         .describe(
-          'auto = product-style extraction; transcript = spoken-content transcript (YouTube URLs ' +
-            'are not supported); article = blog/news main text + key points; ' +
-            'product = e-commerce features/benefits/USP.'
+          'auto = product-style extraction (not content-type detection); article = AI-generated article summary with key points in features; ' +
+            'product = e-commerce features/benefits/USP; transcript = not supported ' +
+            '(returns an error; paste the transcript as text instead).'
         ),
       response_format: z.enum(['text', 'json']).default('text'),
     },

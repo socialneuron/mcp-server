@@ -14,6 +14,48 @@ describe('quality_check', () => {
     registerQualityTools(server as any);
   });
 
+  it('rejects a repeated caption when recent brand captions are supplied', async () => {
+    const caption =
+      'Why build your next video around one useful decision? Show the edit you removed and explain what changed. What would you cut?';
+    const handler = server.getHandler('quality_check');
+    const result = await handler({
+      caption,
+      platforms: ['instagram'],
+      recent_captions: [caption],
+      response_format: 'json',
+    });
+    const { data } = JSON.parse(result.content[0].text);
+    expect(
+      data.categories.find((category: { name: string }) => category.name === 'Novelty').score
+    ).toBe(1);
+    expect(data.passed).toBe(false);
+    expect(data.blockers).toContain('Novelty below threshold (1/5)');
+  });
+
+  it('accepts optional history up to 50 captions and rejects a larger history', () => {
+    const schema = server.tool.mock.calls.find(call => call[0] === 'quality_check')?.[2];
+    expect(schema.recent_captions).toBeDefined();
+    expect(schema.recent_captions.safeParse(undefined).success).toBe(true);
+    expect(schema.recent_captions.safeParse(Array(50).fill('A previous caption')).success).toBe(
+      true
+    );
+    expect(schema.recent_captions.safeParse(Array(51).fill('A previous caption')).success).toBe(
+      false
+    );
+  });
+
+  it.each([
+    ['caption', 20000],
+    ['title', 1000],
+    ['recent_captions', 5000],
+  ] as const)('bounds %s at %i characters', (field, limit) => {
+    const schema = server.tool.mock.calls.find(call => call[0] === 'quality_check')?.[2];
+    const value = (length: number) =>
+      field === 'recent_captions' ? ['x'.repeat(length)] : 'x'.repeat(length);
+    expect(schema[field].safeParse(value(limit)).success).toBe(true);
+    expect(schema[field].safeParse(value(limit + 1)).success).toBe(false);
+  });
+
   it('passes high-quality content', async () => {
     const handler = server.getHandler('quality_check');
     const result = await handler({
@@ -137,6 +179,31 @@ describe('quality_check_plan', () => {
     expect(envelope.data.posts).toHaveLength(2);
     expect(envelope.data.summary.total_posts).toBe(2);
     expect(envelope.data.summary.avg_score).toBeGreaterThan(0);
+  });
+
+  // A failed post must show where every point went, not one blocker line.
+  it('shows every category score and what to revise for a post that fails', async () => {
+    const handler = server.getHandler('quality_check_plan');
+    const result = await handler({
+      plan: { posts: [{ id: 'weak-1', caption: 'ok', platform: 'instagram' }] },
+      threshold: 35,
+      response_format: 'text',
+    });
+    const text = result.content[0].text;
+    expect(text).toContain('[FAIL] weak-1');
+    expect(text).toMatch(/Scores: .*Hook Strength \d\/5.*Novelty \d\/5.*Safety\/Claims \d\/5/);
+    expect(text).toMatch(/Revise .+ first, then run quality_check/);
+  });
+
+  it('lists the seven category scores for each post in JSON', async () => {
+    const handler = server.getHandler('quality_check_plan');
+    const posts = [{ id: 'any-1', caption: 'ok', platform: 'instagram' }];
+    const json = await handler({ plan: { posts }, threshold: 0, response_format: 'json' });
+    const categories = JSON.parse(json.content[0].text).data.posts[0].quality.categories;
+    expect(categories).toHaveLength(7);
+    expect(categories[0]).toEqual(
+      expect.objectContaining({ name: expect.any(String), score: expect.any(Number), max_score: 5 })
+    );
   });
 
   it('formats text output with pass/fail icons', async () => {

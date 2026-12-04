@@ -90,6 +90,40 @@ export function toolError(
   };
 }
 
+/**
+ * Remove internal tracker references from text relayed to the assistant.
+ *
+ * Backend notes sometimes cite an issue number, for example
+ * "voice is unavailable (provider outage, #1234)". The number means nothing to
+ * a user and is internal. The surrounding words stay.
+ *
+ * Only two shapes count as a tracker reference, so a hashtag, a price or a
+ * colour that happens to be "#" plus digits is left alone:
+ *   - a number named by a cue word: "issue #1234", "ticket #12", "PR #345"
+ *   - a number that is a whole item of a bracketed list: "(#1234)", "(outage, #1234)"
+ * Line breaks are kept. Callers must treat an empty result as "nothing to show".
+ */
+export function stripInternalRefs(text: string): string {
+  return text
+    .replace(/[ \t]*,?[ \t]*\b(?:issue|ticket|pr|pull request)[ \t]*#\d{2,7}\b/gi, '')
+    .replace(/(\(|,)[ \t]*#\d{2,7}(?=[ \t]*[,)])/g, '$1')
+    .replace(/,(?=[ \t]*[,)])/g, '')
+    .replace(/\([ \t]*,[ \t]*/g, '(')
+    .replace(/[ \t]*\([ \t]*\)/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+([.,;:)])/g, '$1')
+    .trim();
+}
+
+/**
+ * One error sentence in three parts: what happened, then the next step.
+ * `what` should already say why. `next` names the tool or action to take.
+ */
+export function withNextStep(what: string, next: string): string {
+  const base = what.trim().replace(/\s+/g, ' ');
+  return `${/[.!?]$/.test(base) ? base : `${base}.`} Next step: ${next.trim()}`;
+}
+
 /** Type guard: is this an MCP result an error carrying a known error_type? */
 export function isToolError(value: unknown): value is ToolErrorResult {
   return (

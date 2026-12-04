@@ -11,8 +11,8 @@
  * the MCP spec's own `/v1/openapi.json` = no-auth convention). Memoized.
  */
 import { buildDiscoveryCatalog } from './discovery-catalog.js';
-import { TOOL_CATALOG } from './tool-catalog.js';
-import { TOOL_SCOPES } from '../auth/scopes.js';
+import { publicToolsForProfile, type ToolProfile } from './tool-profile.js';
+import { getAllScopes, TOOL_SCOPES } from '../auth/scopes.js';
 import { MCP_VERSION } from './version.js';
 
 export function normalizeOpenApiServerUrl(configuredUrl?: string): string {
@@ -75,34 +75,51 @@ const TOOL_RESULT_SCHEMA = {
   },
 } as const;
 
+const AUTH_ERROR_SCHEMA = {
+  type: 'object',
+  required: ['error', 'error_code', 'message', 'recover_with'],
+  properties: {
+    error: { type: 'string', description: 'OAuth-style machine-readable error code.' },
+    error_code: { type: 'string', description: 'Stable Social Neuron error code.' },
+    message: { type: 'string' },
+    error_description: { type: 'string' },
+    recover_with: { type: 'array', items: { type: 'string' } },
+  },
+} as const;
+
 const ERROR_RESPONSE = (description: string) => ({
   description,
   content: { 'application/json': { schema: { $ref: '#/components/schemas/ToolError' } } },
 });
 
-let cached: Promise<Record<string, unknown>> | null = null;
+const AUTH_ERROR_RESPONSE = (description: string) => ({
+  description,
+  content: { 'application/json': { schema: { $ref: '#/components/schemas/AuthError' } } },
+});
+
+const cached = new Map<ToolProfile, Promise<Record<string, unknown>>>();
 
 /** Build (once, memoized) the OpenAPI 3.1 document for the REST surface. */
-export function buildOpenApiDocument(): Promise<Record<string, unknown>> {
-  if (!cached) cached = computeOpenApiDocument();
-  return cached;
+export function buildOpenApiDocument(
+  profile: ToolProfile = 'full'
+): Promise<Record<string, unknown>> {
+  if (!cached.has(profile)) cached.set(profile, computeOpenApiDocument(profile));
+  return cached.get(profile)!;
 }
 
 /** Test-only: clear the memoized document. */
 export function __resetOpenApiCache(): void {
-  cached = null;
+  cached.clear();
 }
 
-async function computeOpenApiDocument(): Promise<Record<string, unknown>> {
-  const discovery = await buildDiscoveryCatalog(); // name, description, inputSchema
+async function computeOpenApiDocument(profile: ToolProfile): Promise<Record<string, unknown>> {
+  const discovery = await buildDiscoveryCatalog(profile); // name, description, inputSchema
   const schemaByName = new Map(discovery.map(t => [t.name, t.inputSchema]));
 
   // Public REST surface matches the server card and authenticated REST list.
   // hiddenFromPublicCount tools remain callable through authenticated MCP
   // registration only; unauthenticated OpenAPI must not advertise them.
-  const publicTools = TOOL_CATALOG.filter(
-    t => !t.localOnly && !t.internal && !t.hiddenFromPublicCount
-  );
+  const publicTools = publicToolsForProfile(profile);
 
   const paths: Record<string, unknown> = {};
   for (const tool of publicTools) {
@@ -115,9 +132,10 @@ async function computeOpenApiDocument(): Promise<Record<string, unknown>> {
       post: {
         operationId: tool.name,
         summary: tool.description,
+        description: `Execute the ${tool.name} Social Neuron tool. ${tool.description}. Required OAuth scope: ${scope ?? 'none'}.`,
         tags: [tool.module],
         ...(scope ? { 'x-required-scope': scope } : {}),
-        security: [{ bearerAuth: [] }],
+        security: [{ bearerAuth: [] }, ...(scope ? [{ oauth2: [scope] }] : [])],
         requestBody: {
           required:
             Object.keys((inputSchema as { properties?: object }).properties ?? {}).length > 0,
@@ -131,7 +149,7 @@ async function computeOpenApiDocument(): Promise<Record<string, unknown>> {
             },
           },
           '400': ERROR_RESPONSE('Validation error or policy block.'),
-          '401': { description: 'Missing or invalid bearer token.' },
+          '401': AUTH_ERROR_RESPONSE('Missing or invalid bearer token.'),
           '402': ERROR_RESPONSE('Billing error (insufficient credits).'),
           '403': ERROR_RESPONSE('Insufficient scope for this tool.'),
           '404': ERROR_RESPONSE('Referenced object not found.'),
@@ -153,7 +171,7 @@ async function computeOpenApiDocument(): Promise<Record<string, unknown>> {
       license: { name: 'MIT' },
     },
     servers: [{ url: SERVER_URL }],
-    security: [{ bearerAuth: [] }],
+    security: [{ bearerAuth: [] }, { oauth2: [] }],
     tags: [...new Set(publicTools.map(t => t.module))].sort().map(m => ({ name: m })),
     paths,
     components: {
@@ -162,19 +180,40 @@ async function computeOpenApiDocument(): Promise<Record<string, unknown>> {
           type: 'http',
           scheme: 'bearer',
           description:
-            'Social Neuron API key (`snk_live_…`) or OAuth access token. Scopes are derived from ' +
-            'the plan tier; a 403 with `error_type:"permission_denied"` signals an upgrade is needed.',
+            'Social Neuron API key (`snk_live_…`) or OAuth access token. Access depends on granted scopes, ' +
+            'account entitlements and resource ownership. For a 403 with `error_type:"permission_denied"`, ' +
+            'inspect the returned reason and required scope; use get_account_status to check this connection.',
+        },
+        oauth2: {
+          type: 'oauth2',
+          description:
+            'OAuth 2.1 authorization code flow with PKCE. Request the least-privilege scope required by each tool.',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: 'https://mcp.socialneuron.com/authorize',
+              tokenUrl: 'https://mcp.socialneuron.com/token',
+              scopes: Object.fromEntries(
+                getAllScopes()
+                  .filter(scope => scope !== 'mcp:internal')
+                  .map(scope => [
+                    scope,
+                    `Permission to use Social Neuron tools requiring ${scope}.`,
+                  ])
+              ),
+            },
+          },
         },
       },
       schemas: {
         ToolResult: TOOL_RESULT_SCHEMA,
         ToolError: TOOL_ERROR_SCHEMA,
+        AuthError: AUTH_ERROR_SCHEMA,
       },
     },
   };
 }
 
 /** Count of REST-exposed operations — used by verify:metadata to guard drift. */
-export function publicRestToolCount(): number {
-  return TOOL_CATALOG.filter(t => !t.localOnly && !t.internal && !t.hiddenFromPublicCount).length;
+export function publicRestToolCount(profile: ToolProfile = 'full'): number {
+  return publicToolsForProfile(profile).length;
 }

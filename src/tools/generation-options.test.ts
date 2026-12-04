@@ -84,7 +84,10 @@ describe('image generation options tool', () => {
     vi.mocked(callEdgeFunction).mockResolvedValueOnce({ data: null, error: 'unavailable' });
     const result = await server.getHandler('get_generation_options')!({ modality: 'image' });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('Do not use a remembered price');
+    expect(result.content[0].text).toContain(
+      'Current image credit estimates are unavailable. Do not use remembered estimates or generate until this check succeeds.'
+    );
+    expect(result.content[0].text).not.toMatch(/pricing|\bprice\b/i);
     expect(callEdgeFunction).toHaveBeenCalledTimes(1);
   });
 

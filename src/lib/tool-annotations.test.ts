@@ -1,6 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { buildAnnotationsMap, buildToolSecuritySchemes, toTitle } from './tool-annotations.js';
+import { logStartupInfo } from './startup-log.js';
 import { TOOL_SCOPES } from '../auth/scopes.js';
+import { registerAllTools } from './register-tools.js';
+import { HIDDEN_FAILING_TOOLS } from './tool-profile.js';
 
 describe('toTitle', () => {
   it('converts snake_case to Title Case', () => {
@@ -64,8 +68,10 @@ describe('buildAnnotationsMap', () => {
       .filter(([, scope]) => scope === 'mcp:read')
       .map(([name]) => name);
 
-    // Exclude tools with explicit overrides that set readOnlyHint=false
-    for (const toolName of readTools) {
+    // extract_brand sits in mcp:read for access, but it also starts a job that
+    // overwrites the stored rendered brand, so its override declares a write.
+    const WRITES_DESPITE_READ_SCOPE = new Set(['extract_brand']);
+    for (const toolName of readTools.filter(name => !WRITES_DESPITE_READ_SCOPE.has(name))) {
       const ann = annotations.get(toolName)!;
       expect(ann.readOnlyHint).toBe(true);
     }
@@ -90,20 +96,47 @@ describe('buildAnnotationsMap', () => {
     expect(ann.destructiveHint).toBe(true);
   });
 
-  it('marks additive comment tools as non-destructive by default', () => {
-    const ann = annotations.get('post_comment')!;
-    expect(ann.destructiveHint).toBe(false);
+  // Public comments/replies are irreversible sends on a third-party platform;
+  // OpenAI plugin review requires destructiveHint=true for those.
+  it('marks public comment sends as destructive', () => {
+    expect(annotations.get('post_comment')!.destructiveHint).toBe(true);
+    expect(annotations.get('reply_to_comment')!.destructiveHint).toBe(true);
+  });
+
+  it('marks upload_media as open-world (it fetches caller-supplied URLs)', () => {
+    expect(annotations.get('upload_media')!.openWorldHint).toBe(true);
+  });
+
+  // OpenAI plugin guidelines: openWorldHint=true for "public or open-ended
+  // entities, including read-only web search and arbitrary destinations";
+  // readOnlyHint=false when a tool starts stateful jobs; destructiveHint=true
+  // for overwriting. Tools bounded to the user's own workspace stay closed-world.
+  it('labels external, persistent and preview-only tools the way directory review expects', () => {
+    const hints = (name: string) => {
+      const a = annotations.get(name)!;
+      return [a.readOnlyHint, a.destructiveHint, a.openWorldHint];
+    };
+    expect(hints('fetch_trends')).toEqual([true, false, true]);
+    expect(hints('plan_content_week')[2]).toBe(true);
+    expect(buildAnnotationsMap('openai-review').get('plan_content_week')!.openWorldHint).toBe(
+      false
+    );
+    expect(hints('render_hyperframes')[2]).toBe(true);
+    expect(hints('render_template_video')[2]).toBe(true);
+    expect(hints('render_demo_video')[2]).toBe(true);
+    expect(hints('create_autopilot_config')).toEqual([false, true, true]);
+    expect(hints('update_autopilot_config')).toEqual([false, true, true]);
+    expect(hints('extract_brand')).toEqual([false, true, true]);
+    expect(hints('run_skill')).toEqual([true, false, false]);
+    // Generation submits jobs to an independently controlled media provider.
+    expect(hints('generate_image')).toEqual([false, false, true]);
+    expect(hints('generate_video')).toEqual([false, false, true]);
+    expect(hints('fetch_youtube_analytics')[2]).toBe(false);
   });
 
   it('marks autopilot updates as destructive overrides', () => {
     const ann = annotations.get('update_autopilot_config')!;
     expect(ann.destructiveHint).toBe(true);
-  });
-
-  it('marks create_autopilot_config as destructive (standing automation)', () => {
-    const ann = annotations.get('create_autopilot_config')!;
-    expect(ann.destructiveHint).toBe(true);
-    expect(ann.openWorldHint).toBe(true);
   });
 
   // ── Per-tool overrides ──────────────────────────────────────────
@@ -186,5 +219,152 @@ describe('buildToolSecuritySchemes', () => {
 
   it('returns no schemes for unknown tools', () => {
     expect(buildToolSecuritySchemes('not_a_real_tool')).toEqual([]);
+  });
+});
+
+// ── End-to-end: every REGISTERED tool actually carries annotations ──
+//
+// buildAnnotationsMap()/buildToolSecuritySchemes() are pure and only prove
+// the derivation logic is sound. This block proves the wiring: a real
+// McpServer, run through the production registerAllTools() (which calls
+// applyAnnotations() internally — see register-tools.ts), ends up with a
+// `annotations` object carrying all four MCP hints on every tool the server
+// exposes.
+describe('applyAnnotations wiring (real McpServer, real registerAllTools)', () => {
+  it('closes planning only on openai-review while trends remain open-world', () => {
+    for (const profile of ['full', 'anthropic-directory', 'openai-review'] as const) {
+      const profileServer = new McpServer({ name: 'profile-annotations-test', version: '0.0.0' });
+      registerAllTools(profileServer, { skipApps: true, toolProfile: profile });
+      const tools = (
+        profileServer as unknown as {
+          _registeredTools: Record<string, { annotations: { openWorldHint: boolean } }>;
+        }
+      )._registeredTools;
+      expect(tools.plan_content_week.annotations.openWorldHint).toBe(profile !== 'openai-review');
+      expect(tools.fetch_trends.annotations.openWorldHint).toBe(true);
+    }
+  });
+
+  const server = new McpServer({ name: 'annotations-e2e-test', version: '0.0.0' });
+  registerAllTools(server);
+
+  const registeredTools = (
+    server as unknown as {
+      _registeredTools: Record<string, { annotations?: Record<string, unknown> }>;
+    }
+  )._registeredTools;
+  const toolNames = Object.keys(registeredTools);
+
+  it('registered at least as many tools as TOOL_SCOPES (sanity: wiring actually ran)', () => {
+    expect(toolNames.length).toBeGreaterThanOrEqual(
+      Object.keys(TOOL_SCOPES).filter(n => !HIDDEN_FAILING_TOOLS.has(n)).length
+    );
+  });
+
+  it('every registered tool has an annotations object with all four MCP hints', () => {
+    const missing: string[] = [];
+    const incomplete: string[] = [];
+    for (const name of toolNames) {
+      const ann = registeredTools[name]?.annotations;
+      if (!ann) {
+        missing.push(name);
+        continue;
+      }
+      const hasAllHints =
+        typeof ann.readOnlyHint === 'boolean' &&
+        typeof ann.destructiveHint === 'boolean' &&
+        typeof ann.idempotentHint === 'boolean' &&
+        typeof ann.openWorldHint === 'boolean';
+      if (!hasAllHints) incomplete.push(name);
+    }
+    expect(missing, `tools with NO annotations object: ${missing.join(', ')}`).toEqual([]);
+    expect(
+      incomplete,
+      `tools with an incomplete annotations object (missing a hint): ${incomplete.join(', ')}`
+    ).toEqual([]);
+  });
+
+  // Snapshot-style list: any addition/removal here is a deliberate,
+  // reviewable diff — it is the ratchet against destructiveHint drift
+  // (a tool silently flipping from safe to destructive, or vice versa,
+  // with no PR-visible signal).
+  it('destructive tool set matches the reviewed snapshot', () => {
+    const destructive = toolNames
+      .filter(name => registeredTools[name]?.annotations?.destructiveHint === true)
+      .sort();
+    expect(destructive).toMatchInlineSnapshot(`
+      [
+        "auto_approve_plan",
+        "cancel_async_job",
+        "cancel_scheduled_post",
+        "create_autopilot_config",
+        "delete_autopilot_config",
+        "delete_carousel",
+        "delete_comment",
+        "delete_content_plan",
+        "execute_recipe",
+        "extract_brand",
+        "moderate_comment",
+        "post_comment",
+        "reply_to_comment",
+        "reschedule_post",
+        "respond_plan_approval",
+        "save_brand_profile",
+        "schedule_content_plan",
+        "schedule_post",
+        "update_autopilot_config",
+        "update_content_plan",
+        "update_platform_voice",
+      ]
+    `);
+  });
+});
+
+describe('logStartupInfo', () => {
+  const originalTransport = process.env.MCP_TRANSPORT;
+  const originalQuiet = process.env.SN_CLI_QUIET;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (originalTransport === undefined) delete process.env.MCP_TRANSPORT;
+    else process.env.MCP_TRANSPORT = originalTransport;
+    if (originalQuiet === undefined) delete process.env.SN_CLI_QUIET;
+    else process.env.SN_CLI_QUIET = originalQuiet;
+  });
+
+  it('writes to stderr when MCP_TRANSPORT is unset so stdout JSON stays clean', () => {
+    delete process.env.MCP_TRANSPORT;
+    delete process.env.SN_CLI_QUIET;
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    logStartupInfo('[test] startup');
+
+    expect(infoSpy).not.toHaveBeenCalled();
+    expect(errSpy).toHaveBeenCalledWith('[test] startup');
+  });
+
+  it('suppresses output when SN_CLI_QUIET=1 even if MCP_TRANSPORT=http', () => {
+    process.env.MCP_TRANSPORT = 'http';
+    process.env.SN_CLI_QUIET = '1';
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    logStartupInfo('[test] startup');
+
+    expect(infoSpy).not.toHaveBeenCalled();
+    expect(errSpy).not.toHaveBeenCalled();
+  });
+
+  it('writes to stdout info only in explicit HTTP mode when not quiet', () => {
+    process.env.MCP_TRANSPORT = 'http';
+    delete process.env.SN_CLI_QUIET;
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    logStartupInfo('[test] startup');
+
+    expect(infoSpy).toHaveBeenCalledWith('[test] startup');
+    expect(errSpy).not.toHaveBeenCalled();
   });
 });

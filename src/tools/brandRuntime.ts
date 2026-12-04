@@ -13,6 +13,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { callEdgeFunction } from '../lib/edge-function.js';
+import { toolError } from '../lib/tool-error.js';
 import { resolveProjectStrict } from '../lib/supabase.js';
 
 /**
@@ -46,6 +47,48 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
   };
 }
 
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function isContentPillar(value: unknown): value is { name: string; weight: number } {
+  if (!value || typeof value !== 'object') return false;
+  const pillar = value as Record<string, unknown>;
+  return (
+    typeof pillar.name === 'string' &&
+    typeof pillar.weight === 'number' &&
+    Number.isFinite(pillar.weight)
+  );
+}
+
+type ExtractionMetadata = {
+  source?: string;
+  extractedFromUrl?: string;
+  pagesScraped?: number;
+  scrapingProvider?: string;
+  model?: string;
+  overallConfidence?: number;
+};
+
+function websiteExtractionMetadata(row: Record<string, unknown>): ExtractionMetadata | null {
+  const meta = row.extraction_metadata as ExtractionMetadata | null | undefined;
+  if (!meta || meta.source === 'manual' || meta.source === 'onboarding_skip') return null;
+
+  const hasUrl =
+    typeof meta.extractedFromUrl === 'string' && meta.extractedFromUrl.trim().length > 0;
+  const hasPages =
+    typeof meta.pagesScraped === 'number' &&
+    Number.isFinite(meta.pagesScraped) &&
+    meta.pagesScraped > 0;
+  const hasProvider =
+    typeof meta.scrapingProvider === 'string' &&
+    meta.scrapingProvider.trim().length > 0 &&
+    meta.scrapingProvider.trim() !== 'unknown';
+  const hasModel = typeof meta.model === 'string' && meta.model.trim().length > 0;
+
+  return hasUrl || hasPages || hasProvider || hasModel ? meta : null;
+}
+
 export function registerBrandRuntimeTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   // get_brand_runtime
@@ -69,12 +112,13 @@ export function registerBrandRuntimeTools(server: McpServer): void {
         error?: string;
       }>('mcp-data', { action: 'brand-profile', projectId });
 
-      if (efError || !result?.success) {
+      if (efError) return toolError('upstream_error', efError);
+      if (!result?.success) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: `Error: ${efError || result?.error || 'Failed to fetch brand profile'}`,
+              text: `Error: ${result?.error || 'Failed to fetch brand profile'}`,
             },
           ],
           isError: true,
@@ -84,7 +128,11 @@ export function registerBrandRuntimeTools(server: McpServer): void {
       const data = result.profile as Record<string, any> | null;
 
       if (!data) {
+        // structuredContent.data is nullable in the outputSchema — these are
+        // real "not found yet" outcomes, not errors, so the tool still needs
+        // a valid structured payload to satisfy the schema.
         return {
+          structuredContent: asEnvelope(null),
           content: [
             {
               type: 'text' as const,
@@ -96,6 +144,7 @@ export function registerBrandRuntimeTools(server: McpServer): void {
 
       if (!data.profile_data) {
         return {
+          structuredContent: asEnvelope(null),
           content: [
             {
               type: 'text' as const,
@@ -110,7 +159,7 @@ export function registerBrandRuntimeTools(server: McpServer): void {
       }
 
       const profile = data.profile_data;
-      const meta = data.extraction_metadata || {};
+      const meta = websiteExtractionMetadata(data);
 
       // Build a simplified runtime summary for the agent
       const runtime = {
@@ -118,19 +167,19 @@ export function registerBrandRuntimeTools(server: McpServer): void {
         industry: profile.industryClassification || '',
         positioning: profile.competitivePositioning || '',
         messaging: {
-          valuePropositions: profile.valuePropositions || [],
-          messagingPillars: profile.messagingPillars || [],
-          contentPillars: (profile.contentPillars || []).map(
-            (p: { name: string; weight: number }) => `${p.name} (${Math.round(p.weight * 100)}%)`
-          ),
+          valuePropositions: asArray(profile.valuePropositions),
+          messagingPillars: asArray(profile.messagingPillars),
+          contentPillars: asArray(profile.contentPillars)
+            .filter(isContentPillar)
+            .map(p => `${p.name} (${Math.round(p.weight * 100)}%)`),
           socialProof: profile.socialProof || { testimonials: [], awards: [], pressMentions: [] },
         },
         voice: {
-          tone: profile.voiceProfile?.tone || [],
-          style: profile.voiceProfile?.style || [],
-          avoidPatterns: profile.voiceProfile?.avoidPatterns || [],
-          preferredTerms: profile.vocabularyRules?.preferredTerms || [],
-          bannedTerms: profile.vocabularyRules?.bannedTerms || [],
+          tone: asArray(profile.voiceProfile?.tone),
+          style: asArray(profile.voiceProfile?.style),
+          avoidPatterns: asArray(profile.voiceProfile?.avoidPatterns),
+          preferredTerms: asArray(profile.vocabularyRules?.preferredTerms),
+          bannedTerms: asArray(profile.vocabularyRules?.bannedTerms),
         },
         visual: {
           colorPalette: profile.colorPalette || {},
@@ -138,11 +187,13 @@ export function registerBrandRuntimeTools(server: McpServer): void {
           referenceFrameUrl: data.default_style_ref_url || null,
         },
         audience: profile.targetAudience || {},
-        confidence: {
-          overall: meta.overallConfidence || 0,
-          provider: meta.scrapingProvider || 'unknown',
-          pagesScraped: meta.pagesScraped || 0,
-        },
+        confidence: meta
+          ? {
+              overall: meta.overallConfidence || 0,
+              provider: meta.scrapingProvider || 'unknown',
+              pagesScraped: meta.pagesScraped || 0,
+            }
+          : null,
       };
 
       const envelope = asEnvelope(runtime);
@@ -175,7 +226,8 @@ export function registerBrandRuntimeTools(server: McpServer): void {
         error?: string;
       }>('mcp-data', { action: 'brand-profile', projectId });
 
-      if (efError || !result?.success) {
+      if (efError) return toolError('upstream_error', efError);
+      if (!result?.success) {
         return {
           content: [
             { type: 'text' as const, text: 'No brand profile found. Run extract_brand first.' },
@@ -194,7 +246,7 @@ export function registerBrandRuntimeTools(server: McpServer): void {
       }
 
       const p = row.profile_data;
-      const meta = row.extraction_metadata || {};
+      const meta = websiteExtractionMetadata(row);
 
       // Build completeness report
       const sections = [
@@ -262,11 +314,30 @@ export function registerBrandRuntimeTools(server: McpServer): void {
         lines.push(`[${icon}] ${section.name}: ${filled}/${section.total} (${pct}%)`);
       }
 
+      // Extraction figures describe a website extraction. A brand that was typed
+      // in has none, and "0% confidence" beside six complete sections reads as a
+      // fault in the brand, so those lines are shown only when an extraction ran.
+      const confidence = meta?.overallConfidence || 0;
+      const pagesScraped = meta?.pagesScraped || 0;
+      const provider = meta?.scrapingProvider === 'unknown' ? undefined : meta?.scrapingProvider;
+      const editedSinceExtraction = Boolean(meta) && row.extraction_method === 'manual';
       lines.push('');
-      lines.push(`Extraction confidence: ${Math.round((meta.overallConfidence || 0) * 100)}%`);
-      lines.push(
-        `Scraping: ${meta.pagesScraped || 0} pages via ${meta.scrapingProvider || 'unknown'}`
-      );
+      if (meta && (pagesScraped > 0 || confidence > 0)) {
+        lines.push(`Extraction confidence: ${Math.round(confidence * 100)}%`);
+        lines.push(`Scraping: ${pagesScraped} pages${provider ? ` via ${provider}` : ''}`);
+        if (editedSinceExtraction) {
+          lines.push('Source note: manually edited since website extraction');
+        }
+      } else if (meta) {
+        lines.push(
+          `Extraction: ran${provider ? ` via ${provider}` : ''} with 0 pages and no confidence metrics`
+        );
+        if (editedSinceExtraction) {
+          lines.push('Source note: manually edited since website extraction');
+        }
+      } else {
+        lines.push('Source: entered directly (no website extraction on record)');
+      }
 
       // Recommendations
       const recs: string[] = [];
@@ -276,8 +347,8 @@ export function registerBrandRuntimeTools(server: McpServer): void {
       if (!p.videoBrandRules?.pacing)
         recs.push('Add video brand rules (pacing, color grading) for storyboard consistency');
       if (!p.logoUrl) recs.push('Upload a logo for deterministic brand overlay');
-      if ((meta.overallConfidence || 0) < 0.6)
-        recs.push('Re-extract with premium mode for higher confidence');
+      if (meta && confidence < 0.6)
+        recs.push('Re-extract with visual brand extraction for higher confidence');
 
       if (recs.length > 0) {
         lines.push('');
@@ -315,8 +386,9 @@ export function registerBrandRuntimeTools(server: McpServer): void {
         error?: string;
       }>('mcp-data', { action: 'brand-profile', projectId });
 
-      const row =
-        !efError && result?.success ? (result.profile as Record<string, any> | null) : null;
+      if (efError) return toolError('upstream_error', efError);
+
+      const row = result?.success ? (result.profile as Record<string, any> | null) : null;
 
       if (!row?.profile_data) {
         return {
@@ -369,8 +441,9 @@ export function registerBrandRuntimeTools(server: McpServer): void {
         error?: string;
       }>('mcp-data', { action: 'brand-profile', projectId });
 
-      const row =
-        !efError && result?.success ? (result.profile as Record<string, any> | null) : null;
+      if (efError) return toolError('upstream_error', efError);
+
+      const row = result?.success ? (result.profile as Record<string, any> | null) : null;
 
       if (!row?.profile_data?.colorPalette) {
         return {
@@ -423,8 +496,9 @@ export function registerBrandRuntimeTools(server: McpServer): void {
         error?: string;
       }>('mcp-data', { action: 'brand-profile', projectId });
 
-      const row =
-        !efError && result?.success ? (result.profile as Record<string, any> | null) : null;
+      if (efError) return toolError('upstream_error', efError);
+
+      const row = result?.success ? (result.profile as Record<string, any> | null) : null;
 
       if (!row?.profile_data?.colorPalette) {
         return {

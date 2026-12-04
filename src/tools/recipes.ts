@@ -5,6 +5,8 @@ import { MCP_VERSION } from '../lib/version.js';
 import { hasScope } from '../auth/scopes.js';
 import { getAuthenticatedScopes } from '../lib/supabase.js';
 import { getRequestScopes } from '../lib/request-context.js';
+import { recipePreviewFingerprint } from '../lib/recipe-preview.js';
+import { toolError } from '../lib/tool-error.js';
 import type { ResponseEnvelope } from '../types/index.js';
 
 /**
@@ -30,13 +32,15 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
 
 interface RecipeRow {
   id: string;
+  version: string | null;
+  project_id: string | null;
   slug: string;
   name: string;
   description: string;
   icon: string;
   category: string;
-  estimated_credits: number;
-  estimated_duration_seconds: number;
+  estimated_credits: number | null;
+  estimated_duration_seconds: number | null;
   is_featured: boolean;
   /**
    * User recipes store an ARRAY of field descriptors; system recipes store a
@@ -47,6 +51,12 @@ interface RecipeRow {
    * function").
    */
   inputs_schema: unknown;
+  default_inputs: Record<string, unknown> | null;
+  requires_approval: boolean | null;
+  approval_policy: Record<string, unknown> | null;
+  graduation_config: Record<string, unknown> | null;
+  max_retries: number | null;
+  pillar_slug: string[] | null;
   steps: Array<{ id: string; type: string; name: string }>;
   /**
    * Computed on read by mcp-data (recipeActions.ts computeRecipeSuccessRates)
@@ -213,29 +223,48 @@ export function registerRecipeTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'get_recipe_details',
-    'Get full details of a recipe template including all steps, input schema, and estimated costs. Use this before execute_recipe to understand what inputs are required.',
+    'Get full details of a recipe template including all steps, input schema, and estimated costs. Pass project_id to read a recipe scoped to that accessible brand; omit it for global templates only. Use execute_recipe in preview mode to obtain the fingerprint required for execution.',
     {
       slug: z.string().describe('Recipe slug (e.g., "weekly-instagram-calendar")'),
+      project_id: z
+        .string()
+        .uuid()
+        .optional()
+        .describe('Project UUID for brand-scoped recipes. Omit for global templates only.'),
       response_format: z
         .enum(['text', 'json'])
         .optional()
         .describe('Optional response format. Defaults to text.'),
     },
-    async ({ slug, response_format }) => {
+    async ({ slug, project_id, response_format }) => {
       const format = response_format ?? 'text';
+      if (project_id !== undefined && !z.string().uuid().safeParse(project_id).success) {
+        return toolError('validation_error', 'Provide a valid project_id UUID for recipe details.');
+      }
 
       const { data: result, error: efError } = await callEdgeFunction<{
         recipe: RecipeRow | null;
-      }>('mcp-data', {
-        action: 'get-recipe-details',
-        slug,
-      });
+      }>(
+        'mcp-data',
+        {
+          action: 'get-recipe-details',
+          slug,
+          // The gateway can still inject a key-scoped project. Preserve the
+          // caller's global-only intent with this narrowing read marker.
+          ...(project_id !== undefined ? { project_id } : { global_only: true }),
+        },
+        { skipProjectIdEnrichment: true }
+      );
 
       if (efError) {
-        return {
-          content: [{ type: 'text' as const, text: `Error: ${efError}` }],
-          isError: true,
-        };
+        return toolError(
+          /validation_error/i.test(efError)
+            ? 'validation_error'
+            : /access denied|permission_denied|HTTP 403/i.test(efError)
+              ? 'permission_denied'
+              : 'upstream_error',
+          `Error: ${efError}`
+        );
       }
 
       const recipe = result?.recipe;
@@ -283,7 +312,7 @@ export function registerRecipeTools(server: McpServer): void {
               '',
               `**Category:** ${recipe.category}`,
               `**Estimated credits:** ~${recipe.estimated_credits}`,
-              `**Estimated time:** ~${Math.round(recipe.estimated_duration_seconds / 60)} minutes`,
+              `**Estimated time:** ${recipe.estimated_duration_seconds === null ? 'unavailable' : `~${Math.round(recipe.estimated_duration_seconds / 60)} minutes`}`,
               ...(typeof recipe.success_rate === 'number'
                 ? [
                     `**Success rate:** ${recipe.success_rate}% (${recipe.success_rate_window ?? '30d'})`,
@@ -307,9 +336,13 @@ export function registerRecipeTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'execute_recipe',
-    'Execute a recipe template with the provided inputs. This creates a recipe run that processes each step sequentially. Long-running recipes will return a run_id you can check with get_recipe_run_status. Recipes containing a distribution step (publishing or webhook egress) additionally require the mcp:distribute scope.',
+    'Preview a recipe template, its full steps, effects, and stored credit estimate for an explicit project without starting a run. After reviewing it, execute with its preview_fingerprint plus dry_run=false, confirm=true, and approval_confirmed=true. The fingerprint binds the recipe definition, project, and inputs; it is not authorization or replay protection. Confirmation does not approve generated content or bypass recipe approval gates. Execution returns a run_id for get_recipe_run_status. Publishing or webhook steps additionally require mcp:distribute.',
     {
       slug: z.string().describe('Recipe slug (e.g., "weekly-instagram-calendar")'),
+      project_id: z
+        .string()
+        .uuid()
+        .describe('Explicit project UUID whose brand and budget this run uses.'),
       inputs: z
         // zod v4 requires an explicit key type — the legacy single-arg form
         // `z.record(z.unknown())` leaves the value type undefined and crashes the
@@ -319,63 +352,251 @@ export function registerRecipeTools(server: McpServer): void {
         .describe(
           'Input values matching the recipe input schema. Use get_recipe_details to see required inputs.'
         ),
+      dry_run: z
+        .boolean()
+        .default(true)
+        .describe(
+          'Defaults to true: preview only, without starting a run. Set false only after reviewing the preview.'
+        ),
+      confirm: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Explicitly confirm starting this recipe with the previewed project, inputs, effects, and credit estimate.'
+        ),
+      approval_confirmed: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Acknowledge the execution preview. This does not approve generated content or bypass recipe approval gates.'
+        ),
+      preview_fingerprint: z
+        .string()
+        .optional()
+        .describe(
+          'Fingerprint returned by the execution preview. Required when confirming the same recipe definition, project, and inputs.'
+        ),
       response_format: z
         .enum(['text', 'json'])
         .optional()
         .describe('Optional response format. Defaults to text.'),
     },
-    async ({ slug, inputs, response_format }) => {
+    async ({
+      slug,
+      project_id,
+      inputs,
+      dry_run,
+      confirm,
+      approval_confirmed,
+      preview_fingerprint,
+      response_format,
+    }) => {
       const format = response_format ?? 'text';
 
-      // A recipe that publishes is gated like a publish, not like a write.
-      // Pre-flight: resolve the recipe's steps and refuse with a clean,
-      // actionable error when a distribution step is present and the session
-      // lacks mcp:distribute. This is UX-layer defence-in-depth — the backend
-      // independently re-validates recipe effects and scopes at execution
-      // time — so when the step list cannot be resolved here (details lookup
-      // failed, recipe not visible to the details action, or steps missing),
-      // execution proceeds and the backend remains the enforcement point.
+      if (!z.string().uuid().safeParse(project_id).success) {
+        return toolError(
+          'validation_error',
+          'Provide an explicit project_id UUID to preview or execute this recipe.'
+        );
+      }
+
+      // A visible, readable recipe is required for an informed preview. The
+      // backend still rechecks project access, effects, scopes, and approval gates
+      // at execution time; client confirmation is not a content approval.
       const { data: details, error: detailsError } = await callEdgeFunction<{
         recipe: RecipeRow | null;
+        success?: boolean;
+        error?: string;
       }>('mcp-data', {
         action: 'get-recipe-details',
         slug,
+        project_id,
       });
 
-      const steps = details?.recipe?.steps;
-      if (!detailsError && Array.isArray(steps)) {
-        const distributionStep = steps.find(s =>
-          DISTRIBUTION_STEP_TYPES.has(String(s?.type ?? '').trim())
+      const recipe = details?.recipe;
+      const steps = recipe?.steps;
+      if (
+        detailsError ||
+        details?.success === false ||
+        !recipe ||
+        !Array.isArray(steps) ||
+        steps.some(step => !step || typeof step.type !== 'string' || !step.type.trim())
+      ) {
+        const error =
+          detailsError || details?.error || 'Recipe is not visible or its steps are unavailable.';
+        return toolError(
+          /validation_error/i.test(error)
+            ? 'validation_error'
+            : /access denied|permission_denied|HTTP 403/i.test(error)
+              ? 'permission_denied'
+              : 'upstream_error',
+          `Error: could not preview recipe "${slug}". ${error} No run was started.`
         );
-        if (distributionStep) {
-          const scopes = getRequestScopes() ?? getAuthenticatedScopes();
-          if (!hasScope(scopes ?? [], 'mcp:distribute')) {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: `Recipe "${slug}" includes a distribution step ("${distributionStep.name}") and requires the mcp:distribute scope. Your session does not have it — re-authenticate with a key or connection that grants mcp:distribute, or run a recipe without a distribution step.`,
-                },
-              ],
-              isError: true,
-            };
-          }
+      }
+
+      const distributionSteps = steps.filter(step => DISTRIBUTION_STEP_TYPES.has(step.type.trim()));
+      let fingerprint: string;
+      try {
+        fingerprint = recipePreviewFingerprint(recipe, project_id, inputs);
+      } catch {
+        return toolError(
+          'validation_error',
+          'Recipe definition or inputs cannot be represented as a complete JSON execution preview. No run was started.'
+        );
+      }
+      const confirmationMissing =
+        dry_run === false && (confirm !== true || approval_confirmed !== true);
+      if (dry_run !== false || confirmationMissing) {
+        const preview = {
+          dry_run: true,
+          executed: false,
+          project_id,
+          preview_fingerprint: fingerprint,
+          recipe: {
+            id: recipe.id,
+            version: recipe.version,
+            project_id: recipe.project_id,
+            slug: recipe.slug,
+            name: recipe.name,
+            description: recipe.description,
+            requires_approval: recipe.requires_approval,
+            approval_policy: recipe.approval_policy,
+            graduation_config: recipe.graduation_config,
+            max_retries: recipe.max_retries,
+            pillar_slug: recipe.pillar_slug,
+            inputs_schema: recipe.inputs_schema,
+            default_inputs: recipe.default_inputs,
+            steps,
+          },
+          inputs,
+          cost_estimate: {
+            credits: recipe.estimated_credits ?? null,
+            duration_seconds: recipe.estimated_duration_seconds ?? null,
+            note: 'Stored recipe estimate, not a guaranteed final cost or spending cap.',
+          },
+          effects: {
+            step_types: [...new Set(steps.map(step => step.type))],
+            distribution_steps: distributionSteps,
+            approval_steps: steps.filter(step => step.type.trim() === 'approval_gate'),
+            requires_distribution_scope: distributionSteps.length > 0,
+          },
+          execution_requirements: {
+            dry_run: false,
+            confirm: true,
+            approval_confirmed: true,
+            preview_fingerprint: fingerprint,
+          },
+          message:
+            'No run was started. Review the project, inputs, steps, effects, and estimate before confirming execution. Generated content remains subject to recipe approval gates.',
+          ...(confirmationMissing
+            ? {
+                error:
+                  'Execution requires confirm=true and approval_confirmed=true after reviewing this preview.',
+              }
+            : {}),
+        };
+        if (confirmationMissing) {
+          return toolError('validation_error', preview.error!, { details: { preview } });
+        }
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text:
+                format === 'json'
+                  ? JSON.stringify(asEnvelope(preview))
+                  : [
+                      `Recipe "${recipe.name}" preview — no run was started.`,
+                      `**Recipe:** ${recipe.id} (version ${JSON.stringify(recipe.version)})`,
+                      `**Recipe project:** ${JSON.stringify(recipe.project_id)}`,
+                      `**Project:** ${project_id}`,
+                      `**Preview fingerprint:** ${fingerprint}`,
+                      `**Stored estimate:** ${recipe.estimated_credits ?? 'unavailable'} credits (not a guaranteed final cost or spending cap)`,
+                      `**Stored duration estimate:** ${recipe.estimated_duration_seconds ?? 'unavailable'} seconds`,
+                      `**Recipe approval required:** ${JSON.stringify(recipe.requires_approval)}`,
+                      `**Approval policy:** ${JSON.stringify(recipe.approval_policy)}`,
+                      `**Graduation configuration:** ${JSON.stringify(recipe.graduation_config)}`,
+                      `**Maximum retries:** ${JSON.stringify(recipe.max_retries)}`,
+                      `**Content pillars:** ${JSON.stringify(recipe.pillar_slug)}`,
+                      '**Steps and effects:**',
+                      ...steps.map((step, index) => `${index + 1}. ${step.name} (${step.type})`),
+                      `**Full step definitions:** ${JSON.stringify(steps)}`,
+                      distributionSteps.length
+                        ? 'Publishing or webhook effects require mcp:distribute.'
+                        : 'No publishing or webhook steps in this recipe.',
+                      `**Inputs:** ${JSON.stringify(inputs)}`,
+                      `**Recipe defaults:** ${JSON.stringify(recipe.default_inputs)}`,
+                      'Generated content remains subject to recipe approval gates.',
+                      'After reviewing this preview, pass its preview_fingerprint and the same project and inputs with dry_run=false, confirm=true, and approval_confirmed=true to execute.',
+                    ]
+                      .filter(Boolean)
+                      .join('\n'),
+            },
+          ],
+        };
+      }
+
+      if (
+        typeof preview_fingerprint !== 'string' ||
+        !/^v1:[a-f0-9]{64}$/.test(preview_fingerprint)
+      ) {
+        return toolError(
+          'validation_error',
+          'Execution requires the preview_fingerprint returned by a recipe preview. Preview the recipe before confirming. No run was started.'
+        );
+      }
+      if (preview_fingerprint !== fingerprint) {
+        return toolError(
+          'validation_error',
+          'The recipe definition, project, or inputs changed since the preview. Request and review a fresh preview before confirming. No run was started.'
+        );
+      }
+
+      const distributionStep = distributionSteps[0];
+      if (distributionStep) {
+        const scopes = getRequestScopes() ?? getAuthenticatedScopes();
+        if (!hasScope(scopes ?? [], 'mcp:distribute')) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Recipe "${slug}" includes a distribution step ("${distributionStep.name}") and requires the mcp:distribute scope. Your session does not have it — re-authenticate with a key or connection that grants mcp:distribute, or run a recipe without a distribution step.`,
+              },
+            ],
+            isError: true,
+          };
         }
       }
 
       const { data: result, error: efError } = await callEdgeFunction<{
-        run_id: string;
-        status: string;
-        message: string;
+        run_id?: string;
+        status?: string;
+        message?: string;
+        success?: boolean;
+        error?: string;
       }>('mcp-data', {
         action: 'execute-recipe',
         slug,
+        project_id,
         inputs,
+        dry_run,
+        confirm,
+        approval_confirmed,
       });
 
-      if (efError) {
+      if (
+        efError ||
+        result?.success === false ||
+        typeof result?.run_id !== 'string' ||
+        !result.run_id.trim()
+      ) {
         return {
-          content: [{ type: 'text' as const, text: `Error: ${efError}` }],
+          content: [
+            {
+              type: 'text' as const,
+              text: `Error: ${efError || result?.error || (result?.success === false ? 'Recipe execution was rejected.' : 'Recipe execution did not return a run_id. Check recipe run history before retrying.')}`,
+            },
+          ],
           isError: true,
         };
       }
