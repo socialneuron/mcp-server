@@ -99,7 +99,7 @@
     "@supabase/supabase-js": "2.118.0",
     "express": "5.3.0",
     "express-rate-limit": "8.5.2",
-    "jose": "6.2.17",
+    "jose": "6.2.18",
     "open": "11.0.4",
     "posthog-node": "5.68.2",
     "zod": "4.6.7"
