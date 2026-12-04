@@ -221,4 +221,26 @@ describe('verified media reference receipts', () => {
     });
     expect(getVerifiedMediaReferences(genericResult, CALLER)).toEqual([]);
   });
+
+  it('registers both text and structuredContent paths when extraPaths matches exact occurrences and fails closed on extra copies', () => {
+    const fixture = makeFixture();
+    const dualResult = {
+      content: fixture.result.content,
+      structuredContent: { signed_url: fixture.url },
+    };
+    expect(
+      registerVerifiedMediaReference(dualResult, {
+        caller: CALLER,
+        key: fixture.key,
+        url: fixture.url,
+        expiresAt: fixture.expiresAt,
+        path: PATH,
+        extraPaths: [['structuredContent', 'signed_url']],
+      })
+    ).toBe(true);
+    expect(getVerifiedMediaReferences(dualResult, CALLER)).toHaveLength(2);
+
+    (dualResult as { other?: string }).other = fixture.url;
+    expect(getVerifiedMediaReferences(dualResult, CALLER)).toEqual([]);
+  });
 });

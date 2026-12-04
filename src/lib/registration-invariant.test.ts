@@ -1,13 +1,9 @@
 /**
- * internal source of truth invariant: the set of REGISTERED tools must equal TOOL_SCOPES keys must
+ * SSOT invariant: the set of REGISTERED tools must equal TOOL_SCOPES keys must
  * equal TOOL_CATALOG names — in BOTH directions.
  *
- * This is the durable guard for the bug class that ships a tool
- * dead-on-arrival (registered but unscoped → default-denied;
- * registered but uncatalogued → undiscoverable). The pre-existing count-only
- * check (mcp-e2e.test.ts: registerAllTools count === TOOL_CATALOG.length) misses
- * symmetric add+drop drift; this asserts membership, not just cardinality, and
- * prints the offending names on failure.
+ * This is the durable guard that asserts membership, not just cardinality, and
+ * prints any drift between registration, scopes, and catalog on failure.
  *
  * The registered set is built from the REAL registerAllTools (no options = the
  * full ships-on-HTTP superset) so the test can never drift from production the
@@ -18,18 +14,20 @@ import { createMockServer } from '../test-setup.js';
 import { registerAllTools } from './register-tools.js';
 import { TOOL_SCOPES } from '../auth/scopes.js';
 import { TOOL_CATALOG } from './tool-catalog.js';
+import { HIDDEN_FAILING_TOOLS } from './tool-profile.js';
 
 const registered = (() => {
   const server = createMockServer();
   registerAllTools(server as unknown as Parameters<typeof registerAllTools>[0]);
   return new Set<string>(server._handlers.keys());
 })();
-const scoped = new Set(Object.keys(TOOL_SCOPES));
-const cataloged = new Set(TOOL_CATALOG.map(t => t.name));
+// Tools hidden from every profile stay scoped and cataloged but are not registered.
+const scoped = new Set(Object.keys(TOOL_SCOPES).filter(n => !HIDDEN_FAILING_TOOLS.has(n)));
+const cataloged = new Set(TOOL_CATALOG.map(t => t.name).filter(n => !HIDDEN_FAILING_TOOLS.has(n)));
 
 const diff = (a: Set<string>, b: Set<string>) => [...a].filter(n => !b.has(n));
 
-describe('tool registration internal source of truth invariant (registered == scoped == cataloged)', () => {
+describe('tool registration SSOT invariant (registered == scoped == cataloged)', () => {
   it('every REGISTERED tool is scoped + cataloged', () => {
     expect(
       diff(registered, scoped),

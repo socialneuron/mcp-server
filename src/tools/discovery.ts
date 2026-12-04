@@ -6,6 +6,8 @@ import {
   getToolsByScope,
   searchTools,
 } from '../lib/tool-catalog.js';
+import { isToolAllowedByProfile, type ToolProfile } from '../lib/tool-profile.js';
+import { toolError } from '../lib/tool-error.js';
 import { hasScope } from '../auth/scopes.js';
 import { getAuthenticatedScopes } from '../lib/supabase.js';
 import { getRequestScopes } from '../lib/request-context.js';
@@ -21,24 +23,6 @@ interface KnowledgeDocument {
 
 const KNOWLEDGE_BASE_URL = 'https://socialneuron.com/for-developers';
 const KNOWLEDGE_SEARCH_LIMIT = 10;
-
-/**
- * Hosted (HTTP) transport does not register localOnly tools — screenshots need a
- * local Playwright, and http.ts registers with skipScreenshots: true — so they
- * must not surface in HTTP-mode discovery either. In stdio/local mode they are
- * registered and stay discoverable.
- */
-function isHostedTransport(): boolean {
-  return process.env.MCP_TRANSPORT === 'http';
-}
-
-/** Internal and count-hidden tools are never advertised; localOnly tools are
- *  advertised only on the stdio/local transport. */
-function isPubliclyDiscoverable(tool: ToolEntry): boolean {
-  if (tool.internal || tool.hiddenFromPublicCount) return false;
-  if (tool.localOnly && isHostedTransport()) return false;
-  return true;
-}
 
 const SearchOutputSchema = {
   results: z.array(
@@ -105,7 +89,9 @@ const STATIC_KNOWLEDGE_DOCUMENTS: KnowledgeDocument[] = [
   },
 ];
 
-function toolKnowledgeDocument(tool: ToolEntry): KnowledgeDocument {
+type Visibility = (tool: ToolEntry) => boolean;
+
+function toolKnowledgeDocument(tool: ToolEntry, visible: Visibility): KnowledgeDocument {
   const lines = [
     `Tool: ${tool.name}`,
     `Description: ${tool.description}`,
@@ -115,7 +101,10 @@ function toolKnowledgeDocument(tool: ToolEntry): KnowledgeDocument {
   if (tool.task_intent) lines.push(`Task intent: ${tool.task_intent}`);
   if (tool.use_when) lines.push(`Use when: ${tool.use_when}`);
   if (tool.avoid_when) lines.push(`Avoid when: ${tool.avoid_when}`);
-  if (tool.next_tools?.length) lines.push(`Common next tools: ${tool.next_tools.join(', ')}`);
+  if (tool.next_tools?.length)
+    lines.push(
+      `Common next tools: ${tool.next_tools.filter(name => TOOL_CATALOG.some(tool => tool.name === name && visible(tool))).join(', ')}`
+    );
 
   return {
     id: `tool:${tool.name}`,
@@ -131,10 +120,10 @@ function toolKnowledgeDocument(tool: ToolEntry): KnowledgeDocument {
   };
 }
 
-function getKnowledgeDocuments(): KnowledgeDocument[] {
+function getKnowledgeDocuments(visible: Visibility): KnowledgeDocument[] {
   return [
     ...STATIC_KNOWLEDGE_DOCUMENTS,
-    ...TOOL_CATALOG.filter(isPubliclyDiscoverable).map(toolKnowledgeDocument),
+    ...TOOL_CATALOG.filter(visible).map(tool => toolKnowledgeDocument(tool, visible)),
   ];
 }
 
@@ -161,8 +150,8 @@ function scoreDocument(queryTokens: string[], doc: KnowledgeDocument): number {
   }, 0);
 }
 
-function searchKnowledge(query: string): KnowledgeDocument[] {
-  const docs = getKnowledgeDocuments();
+function searchKnowledge(query: string, visible: Visibility): KnowledgeDocument[] {
+  const docs = getKnowledgeDocuments(visible);
   const tokens = tokenize(query);
   if (tokens.length === 0) {
     return docs.slice(0, KNOWLEDGE_SEARCH_LIMIT);
@@ -176,7 +165,19 @@ function searchKnowledge(query: string): KnowledgeDocument[] {
     .map(({ doc }) => doc);
 }
 
-export function registerDiscoveryTools(server: McpServer): void {
+export function registerDiscoveryTools(
+  server: McpServer,
+  profile: ToolProfile = 'full',
+  options: { isHttpMode?: boolean; skipApps?: boolean } = {}
+): void {
+  const http = options.isHttpMode ?? process.env.MCP_TRANSPORT === 'http';
+  const skipApps = options.skipApps ?? !http;
+  const visible: Visibility = tool =>
+    !tool.internal &&
+    !tool.hiddenFromPublicCount &&
+    !(http && tool.localOnly) &&
+    !(skipApps && tool.module === 'apps') &&
+    isToolAllowedByProfile(tool.name, profile);
   server.registerTool(
     'search',
     {
@@ -196,7 +197,7 @@ export function registerDiscoveryTools(server: McpServer): void {
     },
     async ({ query }) => {
       const structuredContent = {
-        results: searchKnowledge(query).map(doc => ({
+        results: searchKnowledge(query, visible).map(doc => ({
           id: doc.id,
           title: doc.title,
           url: doc.url,
@@ -228,12 +229,9 @@ export function registerDiscoveryTools(server: McpServer): void {
       },
     },
     async ({ id }) => {
-      const doc = getKnowledgeDocuments().find(candidate => candidate.id === id);
+      const doc = getKnowledgeDocuments(visible).find(candidate => candidate.id === id);
       if (!doc) {
-        return {
-          content: [{ type: 'text' as const, text: `Document not found: ${id}` }],
-          isError: true,
-        };
+        return toolError('not_found', `Document not found: ${id}`);
       }
 
       const structuredContent = {
@@ -253,7 +251,7 @@ export function registerDiscoveryTools(server: McpServer): void {
 
   server.tool(
     'search_tools',
-    'Search available tools by name, description, module, or scope. Use "name" detail (~50 tokens) for quick lookup, "summary" (~500 tokens) for descriptions, "full" for complete input schemas. Start here if unsure which tool to call — filter by module (e.g. "planning", "content", "analytics") to narrow results.',
+    'Search available tools by name, description, module, or scope. Use "name" detail (~50 tokens) for quick lookup, "summary" (~500 tokens) for descriptions, "full" for complete input schemas. Useful when the right tool is unclear; filter by module (e.g. "planning", "content", "analytics") to narrow results.',
     {
       query: z.string().optional().describe('Search query to filter tools by name or description'),
       module: z
@@ -289,9 +287,17 @@ export function registerDiscoveryTools(server: McpServer): void {
         results = searchTools(query);
       }
       // Internal operations tools, and tools hidden from the public marketing
-      // count, are runtime-registered but not discoverable via search. Local-only
-      // tools are not registered at all on the hosted transport.
-      results = results.filter(isPubliclyDiscoverable);
+      // count, are runtime-registered but not discoverable via search.
+      results = results.filter(visible).map(t => ({
+        ...t,
+        ...(t.next_tools
+          ? {
+              next_tools: t.next_tools.filter(name =>
+                TOOL_CATALOG.some(tool => tool.name === name && visible(tool))
+              ),
+            }
+          : {}),
+      }));
       if (module) {
         const moduleTools = getToolsByModule(module);
         results = results.filter(t => moduleTools.some(mt => mt.name === t.name));

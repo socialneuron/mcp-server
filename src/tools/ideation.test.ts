@@ -198,6 +198,52 @@ describe('ideation tools', () => {
   // fetch_trends
   // =========================================================================
   describe('fetch_trends', () => {
+    it.each(['youtube', 'google_trends'])(
+      'ignores a supplied url for %s on openai-review',
+      async source => {
+        mockCallEdge.mockResolvedValue({ data: { trends: [] }, error: null });
+        const profileServer = createMockServer();
+        registerIdeationTools(profileServer as any, 'openai-review');
+        await profileServer.getHandler('fetch_trends')!({
+          source,
+          url: 'https://example.com/feed',
+        });
+        expect(mockCallEdge).toHaveBeenCalledExactlyOnceWith(
+          'fetch-trends',
+          expect.objectContaining({ trend_source: source, url: undefined }),
+          { timeoutMs: 30_000 }
+        );
+      }
+    );
+
+    it.each(['url', 'rss'])(
+      'rejects %s only on openai-review without upstream fetch',
+      async source => {
+        for (const profile of ['full', 'anthropic-directory', 'openai-review'] as const) {
+          mockCallEdge.mockReset();
+          mockCallEdge.mockResolvedValue({ data: { trends: [] }, error: null });
+          const profileServer = createMockServer();
+          registerIdeationTools(profileServer as any, profile);
+          const result = await profileServer.getHandler('fetch_trends')!({
+            source,
+            url: 'https://example.com/feed',
+          });
+          if (profile === 'openai-review') {
+            expect(mockCallEdge).not.toHaveBeenCalled();
+            expect(result.isError).toBe(true);
+            expect(result.content[0].text).toContain('Not available on this surface');
+          } else {
+            expect(result.isError).not.toBe(true);
+            expect(mockCallEdge).toHaveBeenCalledExactlyOnceWith(
+              'fetch-trends',
+              expect.objectContaining({ trend_source: source, url: 'https://example.com/feed' }),
+              { timeoutMs: 30_000 }
+            );
+          }
+        }
+      }
+    );
+
     it('requires url param when source is rss and returns isError without calling edge function', async () => {
       const handler = server.getHandler('fetch_trends')!;
       const result = await handler({ source: 'rss' });

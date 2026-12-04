@@ -115,3 +115,48 @@ describe('search_tools', () => {
     expect(parsed.toolCount).toBeLessThan(7);
   });
 });
+
+it('hides excluded tools in OpenAI secondary discovery and rejects their knowledge IDs', async () => {
+  const server = createMockServer();
+  registerDiscoveryTools(
+    server as unknown as Parameters<typeof registerDiscoveryTools>[0],
+    'openai-review'
+  );
+  const result = await server.getHandler('search_tools')!({ detail: 'full' });
+  const tools = JSON.parse(result.content[0].text).tools;
+  expect(tools.some((t: { name: string }) => t.name === 'preview_skill')).toBe(true);
+  for (const name of [
+    'list_recipes',
+    'get_recipe_details',
+    'execute_recipe',
+    'get_recipe_run_status',
+    'run_skill',
+  ]) {
+    expect(tools.some((t: { name: string }) => t.name === name)).toBe(false);
+    const doc = await server.getHandler('fetch')!({ id: `tool:${name}` });
+    expect(doc.isError).toBe(true);
+    const search = await server.getHandler('search')!({ query: `tool:${name}` });
+    expect(
+      search.structuredContent.results.some((d: { id: string }) => d.id === `tool:${name}`)
+    ).toBe(false);
+  }
+});
+
+describe('transport discovery hygiene', () => {
+  it.each([true, false])('filters every discovery surface (HTTP: %s)', async http => {
+    const server = createMockServer();
+    registerDiscoveryTools(server as any, 'full', { isHttpMode: http });
+    const hidden = http
+      ? ['capture_screenshot', 'capture_app_page', 'render_demo_video']
+      : ['open_content_calendar', 'open_analytics_pulse'];
+    for (const name of hidden) {
+      const tools = await server.getHandler('search_tools')!({ query: name, detail: 'full' });
+      expect(JSON.parse(tools.content[0].text).tools).toEqual([]);
+      const search = await server.getHandler('search')!({ query: name });
+      expect(search.structuredContent.results.map((r: any) => r.id)).not.toContain(`tool:${name}`);
+      const result = await server.getHandler('fetch')!({ id: `tool:${name}` });
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error_type).toBe('not_found');
+    }
+  });
+});

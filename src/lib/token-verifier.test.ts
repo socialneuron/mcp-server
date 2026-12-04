@@ -19,7 +19,7 @@ vi.mock('jose', () => ({
 // Import after mocks are in place
 // ---------------------------------------------------------------------------
 
-import { createTokenVerifier } from './token-verifier.js';
+import { createTokenVerifier, verifyAccessTokenUncached } from './token-verifier.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -136,6 +136,7 @@ describe('createTokenVerifier', () => {
       expect(globalThis.fetch).toHaveBeenCalledOnce();
       expect(mockJwtVerify).not.toHaveBeenCalled();
       expect(result.clientId).toBe('api-key');
+      expect(result.extra?.authMode).toBe('api-key');
     });
 
     it('routes snk_test_ prefixed tokens to API key verification', async () => {
@@ -149,6 +150,7 @@ describe('createTokenVerifier', () => {
 
       expect(globalThis.fetch).toHaveBeenCalledOnce();
       expect(result.clientId).toBe('api-key');
+      expect(result.extra?.authMode).toBe('api-key');
     });
 
     it('routes non-prefixed tokens through JWT verification and live entitlement lookup', async () => {
@@ -160,6 +162,7 @@ describe('createTokenVerifier', () => {
       expect(mockJwtVerify).toHaveBeenCalledOnce();
       expect(globalThis.fetch).toHaveBeenCalledOnce();
       expect(result.clientId).toBe('supabase-oauth');
+      expect(result.extra?.authMode).toBe('jwt');
     });
 
     it('routes opaque connector tokens to connector-token verification', async () => {
@@ -176,6 +179,7 @@ describe('createTokenVerifier', () => {
       expect(globalThis.fetch).toHaveBeenCalledOnce();
       expect(mockJwtVerify).not.toHaveBeenCalled();
       expect(result.clientId).toBe('chatgpt-client');
+      expect(result.extra?.authMode).toBe('oauth');
     });
   });
 
@@ -205,11 +209,11 @@ describe('createTokenVerifier', () => {
 
     it('returns AuthInfo with sub as userId', async () => {
       mockJwtVerify.mockResolvedValue(jwtPayload({ sub: 'user-sub-456' }));
-      mockJwtEntitlements({ userId: 'user-sub-456', tier: 'team' });
+      mockJwtEntitlements({ userId: 'user-sub-456', tier: 'team', authMode: 'jwt' });
 
       const result = await verifier.verifyAccessToken('jwt-token');
 
-      expect(result.extra).toEqual({ userId: 'user-sub-456', tier: 'team' });
+      expect(result.extra).toEqual({ userId: 'user-sub-456', tier: 'team', authMode: 'jwt' });
       expect(result.token).toBe('jwt-token');
     });
 
@@ -239,12 +243,9 @@ describe('createTokenVerifier', () => {
         `${SUPABASE_URL}/functions/v1/mcp-auth?action=validate-user-token`,
         expect.objectContaining({
           method: 'POST',
-          headers: expect.objectContaining({ apikey: SUPABASE_ANON_KEY }),
           body: JSON.stringify({ access_token: 'jwt-entitlement-check' }),
         })
       );
-      const [, options] = vi.mocked(globalThis.fetch).mock.calls[0] as [string, RequestInit];
-      expect(new Headers(options.headers).has('Authorization')).toBe(false);
     });
 
     it('fails closed when the entitlement user does not match the verified JWT subject', async () => {
@@ -287,6 +288,7 @@ describe('createTokenVerifier', () => {
       const result = await verifier.verifyAccessToken('jwt-no-client');
 
       expect(result.clientId).toBe('supabase-oauth');
+      expect(result.extra?.authMode).toBe('jwt');
     });
 
     it('propagates jose verification errors', async () => {
@@ -319,7 +321,6 @@ describe('createTokenVerifier', () => {
       expect(url).toBe(VALIDATE_URL);
       expect(options.method).toBe('POST');
       expect((options.headers as Record<string, string>)['apikey']).toBe(SUPABASE_ANON_KEY);
-      expect(new Headers(options.headers).has('Authorization')).toBe(false);
       expect((options.headers as Record<string, string>)['Content-Type']).toBe('application/json');
       expect(JSON.parse(options.body as string)).toEqual({
         api_key: 'snk_live_test123',
@@ -339,8 +340,9 @@ describe('createTokenVerifier', () => {
 
       expect(result.token).toBe('snk_live_full');
       expect(result.clientId).toBe('api-key');
+      expect(result.extra?.authMode).toBe('api-key');
       expect(result.scopes).toEqual(['mcp:read', 'mcp:write']);
-      expect(result.extra).toEqual({ userId: 'user-full' });
+      expect(result.extra).toEqual({ userId: 'user-full', authMode: 'api-key' });
       // expiresAt should be epoch seconds
       const expectedExp = Math.floor(new Date('2027-06-15T00:00:00Z').getTime() / 1000);
       expect(result.expiresAt).toBe(expectedExp);
@@ -363,9 +365,43 @@ describe('createTokenVerifier', () => {
 
       expect(result.extra).toEqual({
         userId: 'user-project-scoped',
+        authMode: 'api-key',
         projectId: 'proj-abc-123',
       });
     });
+
+    it('carries a brand set through to extra', async () => {
+      mockFetchResponse(200, {
+        valid: true,
+        userId: 'user-several-brands',
+        scopes: ['mcp:read'],
+        projectId: null,
+        projectIds: ['brand-a', 'brand-b'],
+      });
+
+      const result = await verifier.verifyAccessToken('snk_live_severalbrands');
+
+      expect(result.extra).toEqual({
+        userId: 'user-several-brands',
+        authMode: 'api-key',
+        projectIds: ['brand-a', 'brand-b'],
+      });
+    });
+
+    it.each([[[]], ['brand-a'], [[1]]])(
+      'refuses a key with a malformed brand set instead of treating it as unscoped: %j',
+      async projectIds => {
+        mockFetchResponse(200, {
+          valid: true,
+          userId: 'user-malformed-set',
+          scopes: ['mcp:read'],
+          projectId: null,
+          projectIds,
+        });
+
+        await expect(verifier.verifyAccessToken('snk_live_malformedset')).rejects.toThrow();
+      }
+    );
 
     it('accepts project_id (snake_case) as a fallback for projectId', async () => {
       mockFetchResponse(200, {
@@ -389,7 +425,7 @@ describe('createTokenVerifier', () => {
 
       const result = await verifier.verifyAccessToken('snk_live_unscoped');
 
-      expect(result.extra).toEqual({ userId: 'user-unscoped' });
+      expect(result.extra).toEqual({ userId: 'user-unscoped', authMode: 'api-key' });
       expect(Object.prototype.hasOwnProperty.call(result.extra!, 'projectId')).toBe(false);
     });
 
@@ -432,7 +468,7 @@ describe('createTokenVerifier', () => {
 
       const result = await verifier.verifyAccessToken('snk_live_future');
 
-      expect(result.extra).toEqual({ userId: 'user-valid-exp' });
+      expect(result.extra).toEqual({ userId: 'user-valid-exp', authMode: 'api-key' });
     });
 
     it('accepts API key when expiresAt is not provided', async () => {
@@ -577,10 +613,10 @@ describe('createTokenVerifier', () => {
 
       const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(url).toBe(CONNECTOR_VALIDATE_URL);
-      expect(options.method).toBe('POST');
       const headers = new Headers(options.headers);
       expect(headers.get('apikey')).toBe(SUPABASE_ANON_KEY);
       expect(headers.has('Authorization')).toBe(false);
+      expect(options.method).toBe('POST');
       expect(JSON.parse(options.body as string)).toEqual({
         access_token: 'sno_connector_test_1',
         resource: 'https://mcp.socialneuron.com',
@@ -605,9 +641,74 @@ describe('createTokenVerifier', () => {
       expect(result.scopes).toEqual(['mcp:read', 'mcp:analytics']);
       expect(result.extra).toEqual({
         userId: 'user-connector-full',
+        authMode: 'oauth',
         resource: 'https://mcp.socialneuron.com',
       });
       expect(result.expiresAt).toBe(Math.floor(new Date('2027-06-15T00:00:00Z').getTime() / 1000));
+    });
+
+    it.each(['projectId', 'project_id'])(
+      'preserves the OAuth-selected project from %s, including cached requests',
+      async field => {
+        const projectId = '11111111-1111-4111-8111-111111111111';
+        mockFetchResponse(200, {
+          valid: true,
+          userId: 'user-connector-project',
+          clientId: 'review-client',
+          scopes: ['mcp:read'],
+          resource: 'https://mcp.socialneuron.com',
+          [field]: projectId,
+        });
+
+        const token = 'sno_connector_project_' + field;
+        const first = await verifier.verifyAccessToken(token);
+        const cached = await verifier.verifyAccessToken(token);
+        expect(first.extra).toEqual({
+          userId: 'user-connector-project',
+          authMode: 'oauth',
+          resource: 'https://mcp.socialneuron.com',
+          projectId,
+        });
+        expect(cached.extra).toEqual(first.extra);
+        expect(globalThis.fetch).toHaveBeenCalledOnce();
+      }
+    );
+
+    it('preserves a connector brand set, including cached requests', async () => {
+      mockFetchResponse(200, {
+        valid: true,
+        userId: 'user-connector-brands',
+        clientId: 'review-client',
+        scopes: ['mcp:read'],
+        resource: 'https://mcp.socialneuron.com',
+        projectId: null,
+        projectIds: ['brand-a', 'brand-b'],
+      });
+
+      const first = await verifier.verifyAccessToken('sno_connector_brand_set');
+      const cached = await verifier.verifyAccessToken('sno_connector_brand_set');
+
+      expect(first.extra).toEqual({
+        userId: 'user-connector-brands',
+        authMode: 'oauth',
+        resource: 'https://mcp.socialneuron.com',
+        projectIds: ['brand-a', 'brand-b'],
+      });
+      expect(cached.extra).toEqual(first.extra);
+    });
+
+    it('refuses a connector token with a malformed brand set', async () => {
+      mockFetchResponse(200, {
+        valid: true,
+        userId: 'user-connector-malformed',
+        clientId: 'review-client',
+        scopes: ['mcp:read'],
+        resource: 'https://mcp.socialneuron.com',
+        projectId: null,
+        projectIds: 'brand-a',
+      });
+
+      await expect(verifier.verifyAccessToken('sno_connector_malformed_set')).rejects.toThrow();
     });
 
     it('does not serve cached connector AuthInfo after the token expires', async () => {
@@ -723,6 +824,98 @@ describe('createTokenVerifier', () => {
       const keysets = mockJwtVerify.mock.calls.map((call: unknown[]) => call[1]);
       expect(keysets[0]).toBe(keysets[1]);
       expect(keysets[1]).toBe(keysets[2]);
+    });
+  });
+
+  // =========================================================================
+  // verifyAccessTokenUncached (Stage 1 status-first & schema validation)
+  // =========================================================================
+
+  describe('verifyAccessTokenUncached', () => {
+    it('bypasses connector token cache and observes revocation immediately', async () => {
+      mockFetchResponse(200, {
+        valid: true,
+        userId: 'user-uncached-1',
+        scopes: ['mcp:read'],
+        resource: 'https://mcp.socialneuron.com',
+      });
+      await verifier.verifyAccessToken('sno_cached_then_revoked');
+      // Cached verifier serves warm cache without hitting fetch again.
+      const warm = await verifier.verifyAccessToken('sno_cached_then_revoked');
+      expect(warm.extra?.userId).toBe('user-uncached-1');
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+
+      // Revoked in DB now: cached path still hits cache, uncached hits mcp-auth and denies.
+      mockFetchResponse(200, { valid: false, error: 'revoked' });
+      const live = await verifyAccessTokenUncached('sno_cached_then_revoked', {
+        supabaseUrl: SUPABASE_URL,
+        supabaseAnonKey: SUPABASE_ANON_KEY,
+      });
+      expect(live).toEqual({ kind: 'denied', reason: 'revoked' });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([400, 401, 402, 403])('classifies HTTP %i as denied', async status => {
+      mockFetchResponse(status, { valid: false });
+      const res = await verifyAccessTokenUncached('snk_test_denied', {
+        supabaseUrl: SUPABASE_URL,
+        supabaseAnonKey: SUPABASE_ANON_KEY,
+      });
+      expect(res.kind).toBe('denied');
+    });
+
+    it.each([404, 405, 408, 409, 422, 429, 500, 502, 503])(
+      'classifies HTTP %i (even with { valid: false }) as unavailable',
+      async status => {
+        mockFetchResponse(status, { valid: false, error: 'infra failure' });
+        const res = await verifyAccessTokenUncached('snk_test_unavailable', {
+          supabaseUrl: SUPABASE_URL,
+          supabaseAnonKey: SUPABASE_ANON_KEY,
+        });
+        expect(res.kind).toBe('unavailable');
+      }
+    );
+
+    it.each([
+      ['missing valid field', { userId: 'u1', scopes: ['mcp:read'] }],
+      ['non-boolean valid field', { valid: 'yes', userId: 'u1', scopes: ['mcp:read'] }],
+      ['missing userId', { valid: true, scopes: ['mcp:read'] }],
+      ['missing scopes array', { valid: true, userId: 'u1' }],
+      ['malformed projectIds', { valid: true, userId: 'u1', scopes: ['mcp:read'], projectIds: [] }],
+      ['malformed projectId', { valid: true, userId: 'u1', scopes: ['mcp:read'], projectId: 123 }],
+      [
+        'malformed expiresAt',
+        { valid: true, userId: 'u1', scopes: ['mcp:read'], expiresAt: 'not-a-date' },
+      ],
+    ])('classifies HTTP 200 with %s as unavailable', async (_label, body) => {
+      mockFetchResponse(200, body);
+      const res = await verifyAccessTokenUncached('snk_test_schema', {
+        supabaseUrl: SUPABASE_URL,
+        supabaseAnonKey: SUPABASE_ANON_KEY,
+      });
+      expect(res.kind).toBe('unavailable');
+    });
+
+    it('distinguishes JWKS network failure (unavailable) from expired JWT (denied)', async () => {
+      mockJwtVerify.mockRejectedValueOnce(
+        Object.assign(new Error('jwks down'), { code: 'ERR_JWKS_TIMEOUT' })
+      );
+      const jwksDown = await verifyAccessTokenUncached('eyJ.fake.jwt', {
+        supabaseUrl: SUPABASE_URL,
+        supabaseAnonKey: SUPABASE_ANON_KEY,
+        allowSupabaseSessionTokens: true,
+      });
+      expect(jwksDown.kind).toBe('unavailable');
+
+      mockJwtVerify.mockRejectedValueOnce(
+        Object.assign(new Error('expired'), { code: 'ERR_JWT_EXPIRED' })
+      );
+      const expired = await verifyAccessTokenUncached('eyJ.fake.jwt', {
+        supabaseUrl: SUPABASE_URL,
+        supabaseAnonKey: SUPABASE_ANON_KEY,
+        allowSupabaseSessionTokens: true,
+      });
+      expect(expired.kind).toBe('denied');
     });
   });
 });

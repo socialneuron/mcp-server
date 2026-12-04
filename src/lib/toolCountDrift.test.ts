@@ -8,10 +8,7 @@
  *   TOOL_CATALOG.filter(t => !t.localOnly && !t.internal && !t.hiddenFromPublicCount).length
  *
  * (localOnly tools — e.g. screenshot capture — only register on the stdio
- * transport; internal tools are agent back-office operations excluded from
- * public discovery; hiddenFromPublicCount tools ARE listed/callable over the
- * authenticated HTTP MCP surface but excluded from the public marketing
- * count and server-card. None of the three is part of the advertised
+ * transport; hiddenFromPublicCount tools ARE not part of the advertised
  * public surface.)
  *
  * README.md and server.json hand-type this number in prose/JSON instead of
@@ -29,12 +26,13 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { TOOL_CATALOG } from './tool-catalog.js';
+import { HIDDEN_FAILING_TOOLS, publicToolsForProfile } from './tool-profile.js';
 
 const mcpServerRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-const PUBLIC_TOOL_COUNT = TOOL_CATALOG.filter(
-  t => !t.localOnly && !t.internal && !t.hiddenFromPublicCount
-).length;
+// The exact function the server-card route calls, so a tool hidden through
+// HIDDEN_FAILING_TOOLS (offered to nobody) is not advertised in the count.
+const PUBLIC_TOOL_COUNT = publicToolsForProfile('full').length;
 
 describe('public MCP tool count (no drift)', () => {
   it('sanity: the computed public count is positive and less than the full catalog', () => {
@@ -42,26 +40,41 @@ describe('public MCP tool count (no drift)', () => {
     expect(PUBLIC_TOOL_COUNT).toBeLessThan(TOOL_CATALOG.length);
   });
 
-  it('README.md headline and surface summary match the computed public count', () => {
-    const readme = readFileSync(join(mcpServerRoot, 'README.md'), 'utf8');
-    expect(readme).toContain(`${PUBLIC_TOOL_COUNT} public MCP tools`);
-    expect(readme).toContain(`**${PUBLIC_TOOL_COUNT} public tools**`);
+  it('excludes tools hidden from every profile', () => {
+    const names = new Set(publicToolsForProfile('full').map(t => t.name));
+    for (const name of HIDDEN_FAILING_TOOLS) expect(names.has(name), name).toBe(false);
   });
 
-  it('server.json tools_count and description match the computed public count', () => {
+  it('server.json tools_count (generated machine field) matches', () => {
     const serverJson = JSON.parse(readFileSync(join(mcpServerRoot, 'server.json'), 'utf8')) as {
       tools_count: number;
-      description: string;
     };
     expect(serverJson.tools_count).toBe(PUBLIC_TOOL_COUNT);
-    expect(serverJson.description).toContain(`${PUBLIC_TOOL_COUNT} public MCP tools`);
   });
 
-  it('README.md and server.json agree with each other (transitively, via the same computed count)', () => {
-    const readme = readFileSync(join(mcpServerRoot, 'README.md'), 'utf8');
+  // Hand-written prose never states a total; it links the live server card.
+  // (tools-reference.md is generated; CHANGELOG.md records counts per release.)
+  // Same claim shape as the monorepo's shared lint pattern (kept identical by
+  // a monorepo test): **91** / `91`, up to three qualifiers, "91-tool",
+  // spelled-out totals; skips totals under 40, ranges and "60 tool calls".
+  const TOTAL_CLAIM = new RegExp(
+    '(?<![\\w.\\-–*`])(?<!\\d,)(?<!\\d[ \\t]*(?:[-–]|to)[ \\t]*)(?:\\*\\*|__|\\*|_|`)?(\\d{1,3}(?:,\\d{3})+|[4-9]\\d|\\d{3}|(?:forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?|(?:one |a )?hundred)(?:\\*\\*|__|\\*|_|`)?\\+?(?:\\s+|-|–)(?:(?:available|public|hosted|MCP|server|native|purpose-built|AI|agent|built-in)(?:\\s+|-)){0,3}(?:tools|(?<=-)tool)\\b',
+    'i'
+  );
+  it.each([
+    'README.md',
+    'docs/rest-api.md',
+    'docs/integration-methods.md',
+    'docs/troubleshooting.md',
+  ])('%s states no hand-typed tool total', file => {
+    const text = readFileSync(join(mcpServerRoot, file), 'utf8');
+    expect(text.match(TOTAL_CLAIM)?.[0] ?? null).toBeNull();
+  });
+
+  it('server.json description states no hand-typed tool total', () => {
     const serverJson = JSON.parse(readFileSync(join(mcpServerRoot, 'server.json'), 'utf8')) as {
-      tools_count: number;
+      description: string;
     };
-    expect(readme).toContain(`${serverJson.tools_count} public MCP tools`);
+    expect(serverJson.description.match(TOTAL_CLAIM)?.[0] ?? null).toBeNull();
   });
 });

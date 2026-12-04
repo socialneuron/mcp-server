@@ -6,9 +6,10 @@ import { callEdgeFunction } from '../lib/edge-function.js';
 import { sanitizeError } from '../lib/sanitize-error.js';
 
 /**
- * F4 Hyperframes — MCP tool surface.
+ * Hyperframes — MCP tool surface.
  *
- * Exposes the hosted Hyperframes renderer through MCP tools.
+ * Mirrors the hosted content-rendering tools `render_hyperframes` and
+ * `list_hyperframes_blocks`, exposing external MCP access to `create-hyperframes-job`.
  */
 
 // =============================================================================

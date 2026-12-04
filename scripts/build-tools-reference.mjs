@@ -13,12 +13,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
 const SCOPE_SECTIONS = [
-  ['mcp:read', 'Read & Discovery', 'Available on **Pro** and above.'],
-  ['mcp:analytics', 'Analytics', 'Available on **Pro** and above.'],
-  ['mcp:write', 'Content Creation & Management', 'Available on **Pro** and above.'],
-  ['mcp:distribute', 'Publishing & Scheduling', 'Available on **Pro** and above.'],
-  ['mcp:comments', 'Engagement', 'Requires **Team** or **Agency** (full MCP).'],
-  ['mcp:autopilot', 'Autopilot & Automation', 'Requires **Team** or **Agency** (full MCP).'],
+  ['mcp:read', 'Read & Discovery', 'Plan availability: see [pricing](https://socialneuron.com/pricing).'],
+  ['mcp:analytics', 'Analytics', 'Plan availability: see [pricing](https://socialneuron.com/pricing).'],
+  ['mcp:write', 'Content Creation & Management', 'Plan availability: see [pricing](https://socialneuron.com/pricing).'],
+  ['mcp:distribute', 'Publishing & Scheduling', 'Plan availability: see [pricing](https://socialneuron.com/pricing).'],
+  ['mcp:comments', 'Engagement', 'Plan availability: see [pricing](https://socialneuron.com/pricing).'],
+  ['mcp:autopilot', 'Autopilot & Automation', 'Plan availability: see [pricing](https://socialneuron.com/pricing).'],
 ];
 
 const cacheBase = join(ROOT, 'node_modules', '.cache');
@@ -33,9 +33,12 @@ try {
       `import { registerAllTools } from ${JSON.stringify(resolve(ROOT, 'src/lib/register-tools.ts'))};\n` +
       `import { TOOL_SCOPES } from ${JSON.stringify(resolve(ROOT, 'src/auth/scopes.ts'))};\n` +
       `import { TOOL_CATALOG } from ${JSON.stringify(resolve(ROOT, 'src/lib/tool-catalog.ts'))};\n` +
+      `import { isToolAllowedByProfile } from ${JSON.stringify(resolve(ROOT, 'src/lib/tool-profile.ts'))};\n` +
       `const s = new McpServer({ name: 'tools-ref', version: '0' });\n` +
       `registerAllTools(s, { skipApps: true });\n` +
-      `const publicToolNames = new Set(TOOL_CATALOG.filter(t => !t.internal && !t.hiddenFromPublicCount).map(t => t.name));\n` +
+      // stdio keeps its stdio-only (localOnly) tools; hidden tools are dropped by
+      // the same profile check the runtime applies.
+      `const publicToolNames = new Set(TOOL_CATALOG.filter(t => !t.internal && !t.hiddenFromPublicCount && isToolAllowedByProfile(t.name, 'full')).map(t => t.name));\n` +
       `const out = {};\n` +
       `for (const [n, t] of Object.entries(s._registeredTools ?? {})) if (publicToolNames.has(n)) out[n] = { description: String(t?.description ?? ''), scope: TOOL_SCOPES[n] ?? 'mcp:read' };\n` +
       `export const RUNTIME_TOOLS = out;\n`

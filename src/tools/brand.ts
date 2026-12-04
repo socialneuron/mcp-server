@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { callEdgeFunction } from '../lib/edge-function.js';
-import { getDefaultProjectId } from '../lib/supabase.js';
+import { resolveProjectStrict } from '../lib/supabase.js';
 import { validateUrlForSSRF } from '../lib/ssrf.js';
 import { MCP_VERSION } from '../lib/version.js';
 import { normalizeBrandUrlInput } from '../lib/brandUrlInput.js';
@@ -23,10 +23,7 @@ export function registerBrandTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'extract_brand',
-    'Analyze a website URL and extract brand identity data including brand name, ' +
-      'colors, voice/tone, target audience, and logo. Uses AI-powered analysis ' +
-      'of the page HTML. Useful for understanding a brand before generating ' +
-      'content for it.',
+    'Return suggested brand details inferred from a website or supported social-profile URL. Results can be sparse or use inferred defaults; the user should review them before they are saved. Accepts URLs, not pasted brand text.',
     {
       url: z
         .string()
@@ -45,8 +42,8 @@ export function registerBrandTools(server: McpServer): void {
     async ({ url: rawUrl, response_format }) => {
       // Handle/URL normalization (2026-07-13 fix): the schema used to require
       // `.url()`, which forces the CALLING agent to guess a scheme onto a
-      // bare handle before it ever reaches us (e.g. "acmefoods" ->
-      // "https://acmefoods") — a syntactically valid but unresolvable
+      // bare handle before it ever reaches us (e.g. "littleworldloops" ->
+      // "https://littleworldloops") — a syntactically valid but unresolvable
       // URL that only failed much later with a raw DNS error. Normalizing
       // here lets us detect and reject that shape with actionable guidance
       // instead of silently forwarding it to brand-extract.
@@ -147,7 +144,11 @@ export function registerBrandTools(server: McpServer): void {
         lines.push(`  Logo URL: ${data.logoUrl}`);
       }
 
+      // Attach the same structuredContent as the json branch (metadata-only —
+      // the text output above is unchanged) so the tool's outputSchema is
+      // satisfiable on every non-error return path, not just response_format:'json'.
       return {
+        structuredContent: asEnvelope(data),
         content: [{ type: 'text' as const, text: lines.join('\n') }],
       };
     }
@@ -171,7 +172,27 @@ export function registerBrandTools(server: McpServer): void {
         .describe('Optional response format. Defaults to text.'),
     },
     async ({ project_id, response_format }) => {
-      const projectId = project_id || (await getDefaultProjectId());
+      // 1g-style fix (2026-07-22): the caller previously fell through to a
+      // project-less mcp-data call whenever the account had multiple projects
+      // and no default was resolvable — that call 500s server-side instead of
+      // erroring here. Mirror resolveProjectStrict's helpful project-list
+      // error (same pattern as list_connected_accounts /
+      // resolveProjectForConnectedAccountTool) instead of guessing.
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text:
+                projectResolution.error ??
+                'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
+            },
+          ],
+          isError: true,
+        };
+      }
+      const projectId = projectResolution.projectId;
 
       // Route through mcp-data EF (works with API key via gateway)
       const { data: result, error: efError } = await callEdgeFunction<{
@@ -180,7 +201,7 @@ export function registerBrandTools(server: McpServer): void {
         error?: string;
       }>('mcp-data', {
         action: 'brand-profile',
-        ...(projectId ? { projectId } : {}),
+        projectId,
       });
 
       if (efError || (result && !result.success)) {
@@ -198,7 +219,10 @@ export function registerBrandTools(server: McpServer): void {
       const data = result?.profile;
 
       if (!data) {
+        // structuredContent.data is nullable in the outputSchema precisely
+        // for this case — a real "no profile yet" outcome, not an error.
         return {
+          structuredContent: asEnvelope(null),
           content: [
             { type: 'text' as const, text: 'No active brand profile found for this project.' },
           ],
@@ -236,7 +260,7 @@ export function registerBrandTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'save_brand_profile',
-    'Save (or replace) the active brand profile for a project — voice, target audience, content pillars, claims, etc. Use after extract_brand has produced a draft AND the user has reviewed it, or when the user explicitly edits the profile. brand_context is the full profile payload from extract_brand or get_brand_profile. project_id defaults to the active project context. Overwrites the previous active profile (one per project) — pass the complete profile, no merge semantics. Use change_summary to leave an audit trail.',
+    'Save (or replace) the active brand profile for a project — voice, target audience, content pillars, claims, etc. For saving a draft from extract_brand once the user has reviewed it, or edits the user makes to the profile. brand_context is the full profile payload from extract_brand or get_brand_profile. project_id defaults to the active project context. Overwrites the previous active profile (one per project) — pass the complete profile, no merge semantics. Use change_summary to leave an audit trail.',
     {
       project_id: z
         .string()
@@ -273,19 +297,21 @@ export function registerBrandTools(server: McpServer): void {
       extraction_metadata,
       response_format,
     }) => {
-      const projectId = project_id || (await getDefaultProjectId());
-
-      if (!projectId) {
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: 'No project_id provided and no default project is configured.',
+              text:
+                projectResolution.error ??
+                'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
             },
           ],
           isError: true,
         };
       }
+      const projectId = projectResolution.projectId;
 
       // Route through mcp-data EF (works with API key via gateway)
       const { data: saveResult, error: saveError } = await callEdgeFunction<{
@@ -392,16 +418,21 @@ export function registerBrandTools(server: McpServer): void {
       cta_style,
       response_format,
     }) => {
-      const projectId = project_id || (await getDefaultProjectId());
-
-      if (!projectId) {
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
         return {
           content: [
-            { type: 'text' as const, text: 'No project_id provided and no default project found.' },
+            {
+              type: 'text' as const,
+              text:
+                projectResolution.error ??
+                'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
+            },
           ],
           isError: true,
         };
       }
+      const projectId = projectResolution.projectId;
 
       // Route through mcp-data EF (works in cloud mode with API key)
       const { data: result, error: efError } = await callEdgeFunction<{

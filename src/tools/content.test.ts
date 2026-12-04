@@ -39,6 +39,7 @@ describe('content tools', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', undefined);
     mockResolveProjectStrict.mockImplementation(async explicitProjectId => ({
       projectId: explicitProjectId ?? 'test-project-id',
     }));
@@ -46,11 +47,45 @@ describe('content tools', () => {
     registerContentTools(server as any);
   });
 
+  afterEach(() => vi.unstubAllEnvs());
+
   // -------------------------------------------------------------------------
   // generate_video
   // -------------------------------------------------------------------------
   describe('generate_video', () => {
-    it('describes balance and charged credits without publishing a routing ladder', () => {
+    it('accepts seedance-2.5 for a 30-second single shot with native audio', async () => {
+      const registrationCall = (server.tool as any).mock.calls.find(
+        (call: unknown[]) => call[0] === 'generate_video'
+      );
+      const shape = registrationCall![2] as Record<string, z.ZodTypeAny>;
+      expect(shape.model.safeParse('seedance-2.5').success).toBe(true);
+      expect(shape.duration.safeParse(30).success).toBe(true);
+      expect(shape.duration.description).toContain('seedance-2.5: 4–30 s single shot');
+
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          asyncJobId: 'job-sd25',
+          taskId: 'task-sd25',
+          model: 'seedance-2.5',
+          creditsDeducted: 1890,
+          estimatedTime: 60,
+          status: 'pending',
+        },
+        error: null,
+      });
+      await server.getHandler('generate_video')!({
+        prompt: 'test',
+        model: 'seedance-2.5',
+        duration: 30,
+      });
+      expect(mockCallEdge).toHaveBeenCalledWith(
+        'kie-video-generate',
+        expect.objectContaining({ model: 'seedance-2.5', duration: 30, enableAudio: true }),
+        { timeoutMs: 30_000 }
+      );
+    });
+
+    it('describes the balance check and the accepted-job charge without promising an estimate', () => {
       const registrationCall = (server.tool as any).mock.calls.find(
         (call: unknown[]) => call[0] === 'generate_video'
       );
@@ -59,12 +94,11 @@ describe('content tools', () => {
       const description = registrationCall![1] as string;
       expect(description).toContain('get_credit_balance');
       expect(description).toContain('credits charged');
-      expect(description).not.toContain(['Base', 'credit', 'costs'].join(' '));
-      expect(description).not.toMatch(/quality ladder|returned estimate/i);
+      expect(description).not.toMatch(/returned estimate|preflight estimate/i);
 
       const shape = registrationCall![2] as Record<string, z.ZodTypeAny>;
       expect(shape.enable_audio.description).toContain('confirm sufficient balance');
-      expect(shape.enable_audio.description).not.toMatch(/cost multiplier|inspect the estimate/i);
+      expect(shape.enable_audio.description).not.toMatch(/inspect the estimate/i);
     });
 
     it('calls kie-video-generate with correct default params', async () => {
@@ -360,207 +394,95 @@ describe('content tools', () => {
       const callBody = mockCallEdge.mock.calls[0][1];
       expect(callBody.enableAudio).toBe(true);
     });
-  });
 
-  // -------------------------------------------------------------------------
-  // generate_music
-  // -------------------------------------------------------------------------
-  describe('generate_music', () => {
-    // Mirrors the generation-start contract returned by kie-music-generate.
-    const startResponse = {
-      taskId: 'suno-task-1',
-      status: 'pending',
-      model: 'suno-v4.5',
-      estimatedTime: 30,
-      creditsDeducted: 70,
-      credits_used: 70,
-      asyncJobId: 'music-job-1',
-      jobId: 'music-job-1',
-    };
-
-    it('registers with the suno model enum and credit-balance guidance', () => {
+    // 2026-09-15 P0 plumbing (agent-storyboard long-form video plan, step 1 —
+    // internal audit notes; this tree is published, so no private-repo path is
+    // named here). The prompt cap was 2500 chars and there was no
+    // reference-image array at
+    // all, so a founder could not send a 5-ref, ~16.7k-char Seedance 2.5 montage
+    // prompt through this tool.
+    it('accepts a prompt over 2500 chars, up to the 30,000-char Kie provider cap', () => {
       const registrationCall = (server.tool as any).mock.calls.find(
-        (call: unknown[]) => call[0] === 'generate_music'
+        (call: unknown[]) => call[0] === 'generate_video'
       );
-      expect(registrationCall).toBeTruthy();
-
-      const description = registrationCall![1] as string;
-      expect(description).toContain('check_status');
-      expect(description).toContain('get_credit_balance');
-      expect(description).toContain('30-90');
-
       const shape = registrationCall![2] as Record<string, z.ZodTypeAny>;
-      const model = shape.model as z.ZodTypeAny;
-      for (const id of ['suno-v3.5', 'suno-v4', 'suno-v4.5', 'suno-v4.5plus', 'suno-v5']) {
-        expect(model.safeParse(id).success).toBe(true);
-      }
-      expect(model.safeParse('suno-v6').success).toBe(false);
-      expect(model.safeParse('veo3-fast').success).toBe(false);
-      expect(shape.prompt.safeParse('').success).toBe(false);
+      const longPrompt = 'a'.repeat(16717);
+      expect(shape.prompt.safeParse(longPrompt).success).toBe(true);
+      expect(shape.prompt.safeParse('a'.repeat(30000)).success).toBe(true);
+      expect(shape.prompt.safeParse('a'.repeat(30001)).success).toBe(false);
     });
 
-    it('calls kie-music-generate with prompt, model and the resolved projectId only', async () => {
-      mockCallEdge.mockResolvedValueOnce({ data: startResponse, error: null });
-
-      const handler = server.getHandler('generate_music')!;
-      await handler({ prompt: 'upbeat lo-fi beat for a product demo', model: 'suno-v4.5' });
-
-      expect(mockCallEdge).toHaveBeenCalledWith(
-        'kie-music-generate',
-        {
-          prompt: 'upbeat lo-fi beat for a product demo',
-          model: 'suno-v4.5',
-          projectId: 'test-project-id',
-        },
-        { timeoutMs: 30_000 }
+    it('describes reference_image_urls as Seedance-only with @imageN ordering semantics', () => {
+      const registrationCall = (server.tool as any).mock.calls.find(
+        (call: unknown[]) => call[0] === 'generate_video'
       );
+      const shape = registrationCall![2] as Record<string, z.ZodTypeAny>;
+      const description = shape.reference_image_urls.description as string;
+      expect(description).toContain('Seedance 2.5');
+      expect(description).toContain('@imageN');
+      expect(description).toContain('@image1');
     });
 
-    it('rejects custom lyrics before project lookup or provider work', async () => {
-      const result = await server.getHandler('generate_music')!({
-        prompt: 'a short jingle', model: 'suno-v5', lyrics: '[Verse]\nShip it today!',
+    it('accepts up to 30 reference_image_urls and rejects a 31st', () => {
+      const registrationCall = (server.tool as any).mock.calls.find(
+        (call: unknown[]) => call[0] === 'generate_video'
+      );
+      const shape = registrationCall![2] as Record<string, z.ZodTypeAny>;
+      const thirty = Array.from({ length: 30 }, (_, i) => `https://cdn.example.com/ref${i}.png`);
+      const thirtyOne = [...thirty, 'https://cdn.example.com/ref30.png'];
+      expect(shape.reference_image_urls.safeParse(thirty).success).toBe(true);
+      expect(shape.reference_image_urls.safeParse(thirtyOne).success).toBe(false);
+      expect(shape.reference_image_urls.safeParse(['not-a-url']).success).toBe(false);
+    });
+
+    it('forwards reference_image_urls to kie-video-generate as referenceImageUrls, in order', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          asyncJobId: 'job-sd25-refs',
+          taskId: null,
+          model: 'seedance-2.5',
+          creditsDeducted: 1890,
+          estimatedTime: 60,
+          status: 'pending',
+        },
+        error: null,
       });
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('Custom lyrics are currently unavailable');
-      expect(mockResolveProjectStrict).not.toHaveBeenCalled();
-      expect(mockCallEdge).not.toHaveBeenCalled();
-    });
 
-    it('forwards style and instrumental for description-based generation', async () => {
-      mockCallEdge.mockResolvedValueOnce({ data: startResponse, error: null });
-
-      const handler = server.getHandler('generate_music')!;
+      const referenceImageUrls = [
+        'https://cdn.example.com/character.png',
+        'https://cdn.example.com/product.png',
+        'https://cdn.example.com/location.png',
+      ];
+      const handler = server.getHandler('generate_video')!;
       await handler({
-        prompt: 'a short jingle',
-        model: 'suno-v5',
-        style: 'synthpop, 120 bpm',
-        instrumental: false,
-        project_id: 'proj-42',
+        prompt: 'multi-reference montage',
+        model: 'seedance-2.5',
+        duration: 20,
+        reference_image_urls: referenceImageUrls,
       });
 
-      expect(mockCallEdge).toHaveBeenCalledWith(
-        'kie-music-generate',
-        {
-          prompt: 'a short jingle',
-          model: 'suno-v5',
-          style: 'synthpop, 120 bpm',
-          instrumental: false,
-          projectId: 'proj-42',
+      const callBody = mockCallEdge.mock.calls[0][1];
+      expect(callBody.referenceImageUrls).toEqual(referenceImageUrls);
+    });
+
+    it('omits referenceImageUrls from the EF call when reference_image_urls is not provided', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          asyncJobId: 'job-no-refs',
+          taskId: null,
+          model: 'veo3-fast',
+          creditsDeducted: 10,
+          estimatedTime: 60,
+          status: 'pending',
         },
-        { timeoutMs: 30_000 }
-      );
-    });
-
-    it('returns asyncJobId preferentially over taskId', async () => {
-      mockCallEdge.mockResolvedValueOnce({ data: startResponse, error: null });
-
-      const handler = server.getHandler('generate_music')!;
-      const result = await handler({ prompt: 'test', model: 'suno-v4.5' });
-
-      expect(result.isError).toBeUndefined();
-      const text = result.content[0].text;
-      expect(text).toContain('Job ID: music-job-1');
-      expect(text).not.toContain('Job ID: suno-task-1');
-      expect(text).toContain('Credits used: 70');
-      expect(text).toContain('Estimated time: ~30 seconds');
-      expect(text).toContain('check_status with job_id="music-job-1"');
-    });
-
-    it.each([null, ''])('falls back to taskId when asyncJobId is %j', async asyncJobId => {
-      mockCallEdge.mockResolvedValueOnce({
-        data: { ...startResponse, asyncJobId, jobId: null },
         error: null,
       });
 
-      const handler = server.getHandler('generate_music')!;
-      const result = await handler({ prompt: 'test', model: 'suno-v4.5' });
+      const handler = server.getHandler('generate_video')!;
+      await handler({ prompt: 'no refs here', model: 'veo3-fast' });
 
-      expect(result.content[0].text).toContain('Job ID: suno-task-1');
-    });
-
-    it('returns JSON envelope when response_format=json', async () => {
-      mockCallEdge.mockResolvedValueOnce({ data: startResponse, error: null });
-
-      const handler = server.getHandler('generate_music')!;
-      const result = await handler({
-        prompt: 'test json',
-        model: 'suno-v4.5',
-        response_format: 'json',
-      });
-
-      const parsed = JSON.parse(result.content[0].text);
-      expect(parsed._meta.version).toBe(MCP_VERSION);
-      expect(parsed.data).toEqual({
-        jobId: 'music-job-1',
-        taskId: 'suno-task-1',
-        asyncJobId: 'music-job-1',
-        model: 'suno-v4.5',
-        estimatedTime: 30,
-        creditsDeducted: 70,
-      });
-      expect(result.isError).toBeUndefined();
-    });
-
-    it('returns isError when the edge function errors', async () => {
-      mockCallEdge.mockResolvedValueOnce({ data: null, error: 'Model not allowed on plan' });
-
-      const handler = server.getHandler('generate_music')!;
-      const result = await handler({ prompt: 'test', model: 'suno-v5' });
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('Music generation failed to start');
-      expect(result.content[0].text).toContain('Model not allowed on plan');
-    });
-
-    it('treats a provider rejection (error plus a failed body) as an error, not a job', async () => {
-      // Real backend shape when the provider rejects the request: HTTP 422 with
-      // a body that still carries taskId/status fields. Must never read as success.
-      mockCallEdge.mockResolvedValueOnce({
-        data: { error: 'Provider rejected the request', taskId: '', status: 'failed', refunded: 90 },
-        error: 'Provider rejected the request',
-      } as any);
-
-      const handler = server.getHandler('generate_music')!;
-      const result = await handler({ prompt: 'test', model: 'suno-v5' });
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('Music generation failed to start');
-      expect(result.content[0].text).not.toContain('Job ID');
-    });
-
-    it('forwards instrumental: true', async () => {
-      mockCallEdge.mockResolvedValueOnce({ data: startResponse, error: null });
-
-      const handler = server.getHandler('generate_music')!;
-      await handler({ prompt: 'ambient pad', model: 'suno-v4', instrumental: true });
-
-      expect(mockCallEdge.mock.calls[0][1]).toMatchObject({ instrumental: true });
-    });
-
-    it('returns isError when no job ID is in the response', async () => {
-      mockCallEdge.mockResolvedValueOnce({
-        data: { ...startResponse, taskId: '', asyncJobId: null, jobId: null },
-        error: null,
-      });
-
-      const handler = server.getHandler('generate_music')!;
-      const result = await handler({ prompt: 'test', model: 'suno-v4' });
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('no job ID returned');
-    });
-
-    it('fails closed before provider work when project scope is ambiguous', async () => {
-      mockResolveProjectStrict.mockResolvedValueOnce({
-        error: 'project_id is required — your account has 2 projects.',
-      });
-
-      const handler = server.getHandler('generate_music')!;
-      const result = await handler({ prompt: 'jingle', model: 'suno-v4' });
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('project_id is required');
-      expect(mockCallEdge).not.toHaveBeenCalled();
+      const callBody = mockCallEdge.mock.calls[0][1];
+      expect(callBody).not.toHaveProperty('referenceImageUrls');
     });
   });
 
@@ -568,6 +490,116 @@ describe('content tools', () => {
   // generate_image
   // -------------------------------------------------------------------------
   describe('generate_image', () => {
+    describe('image credit-limit rollout', () => {
+      it.each([
+        { flag: undefined, maximum: 0 },
+        { flag: undefined, maximum: 15 },
+        { flag: 'false', maximum: 0 },
+        { flag: 'false', maximum: 15 },
+        { flag: 'TRUE', maximum: 15 },
+        { flag: '1', maximum: 15 },
+      ])(
+        'rejects capped calls with flag=$flag maximum=$maximum before dispatch',
+        async ({ flag, maximum }) => {
+          vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', flag);
+          const bound = createMockServer();
+          registerContentTools(bound as any);
+          const result = await bound.getHandler('generate_image')!({
+            prompt: 'test',
+            model: 'nano-banana',
+            max_credits: maximum,
+          });
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent.error).toMatchObject({
+            error_type: 'policy_block',
+            reason: 'image_credit_limit_unconfigured',
+          });
+          expect(result.content[0].text).toContain('No generation was started');
+          expect(mockCallEdge).not.toHaveBeenCalled();
+          expect(mockResolveProjectStrict).not.toHaveBeenCalled();
+        }
+      );
+
+      it.each([undefined, 'false', 'true'])(
+        'preserves uncapped legacy calls with flag=%s',
+        async flag => {
+          vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', flag);
+          const bound = createMockServer();
+          registerContentTools(bound as any);
+          mockCallEdge.mockResolvedValueOnce({
+            data: { asyncJobId: 'legacy-image', status: 'pending' },
+            error: null,
+          });
+          const result = await bound.getHandler('generate_image')!({
+            prompt: 'test',
+            model: 'nano-banana',
+          });
+          expect(result.isError).toBeUndefined();
+          expect(mockCallEdge).toHaveBeenCalledWith(
+            'kie-image-generate',
+            expect.not.objectContaining({ max_credits: expect.anything() }),
+            { timeoutMs: 30_000 }
+          );
+          expect(mockCallEdge.mock.calls[0][1]).not.toHaveProperty('max_credits');
+        }
+      );
+
+      it('keeps an off registration blocked after the environment changes to true', async () => {
+        vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', 'false');
+        const bound = createMockServer();
+        registerContentTools(bound as any);
+        vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', 'true');
+        const result = await bound.getHandler('generate_image')!({
+          prompt: 'test',
+          model: 'nano-banana',
+          max_credits: 15,
+        });
+        expect(result.structuredContent.error.reason).toBe('image_credit_limit_unconfigured');
+        expect(mockCallEdge).not.toHaveBeenCalled();
+      });
+
+      it('binds an enabled registration until the MCP instance is replaced', async () => {
+        vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', 'true');
+        const bound = createMockServer();
+        registerContentTools(bound as any);
+        vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', 'false');
+        mockCallEdge.mockResolvedValueOnce({
+          data: { asyncJobId: 'bound-image', status: 'pending' },
+          error: null,
+        });
+        await bound.getHandler('generate_image')!({
+          prompt: 'test',
+          model: 'nano-banana',
+          max_credits: 15,
+        });
+        expect(mockCallEdge).toHaveBeenCalledWith(
+          'kie-image-generate',
+          expect.objectContaining({ max_credits: 15 }),
+          { timeoutMs: 30_000 }
+        );
+      });
+    });
+
+    it.each([15, 0])('forwards the approved image ceiling %s unchanged', async max_credits => {
+      vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', 'true');
+      server = createMockServer();
+      registerContentTools(server as any);
+      mockCallEdge.mockResolvedValueOnce({
+        data: { asyncJobId: 'img-cap', status: 'pending' },
+        error: null,
+      });
+      await server.getHandler('generate_image')!({
+        prompt: 'test',
+        model: 'nano-banana',
+        max_credits,
+      });
+      expect(mockCallEdge).toHaveBeenCalledWith(
+        'kie-image-generate',
+        expect.objectContaining({ max_credits, model: 'nano-banana' }),
+        { timeoutMs: 30_000 }
+      );
+    });
+
     it('calls kie-image-generate with correct default params', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
@@ -745,6 +777,216 @@ describe('content tools', () => {
       created_at: '2026-02-10T12:00:00Z',
       completed_at: '2026-02-10T12:01:30Z',
     };
+
+    describe('stored result precedence', () => {
+      beforeEach(() => mockCallEdge.mockReset().mockResolvedValue({ data: null, error: null }));
+      afterEach(() => mockCallEdge.mockReset().mockResolvedValue({ data: null, error: null }));
+      it.each(['text', 'json'])(
+        'prefers stored media over live provider results (%s)',
+        async format => {
+          const stored = 'r2://org_test/user_test/project_test/images/result.webp';
+          mockCallEdge
+            .mockResolvedValueOnce({
+              data: {
+                success: true,
+                job: { ...completedJob, status: 'processing', result_url: stored },
+              },
+              error: null,
+            })
+            .mockResolvedValueOnce({
+              data: {
+                status: 'completed',
+                progress: 100,
+                resultUrl: 'https://provider.example/temp.webp',
+                allImageUrls: ['https://provider.example/temp.webp'],
+                error: null,
+              },
+              error: null,
+            });
+          const result = await server.getHandler('check_status')!({
+            job_id: 'job-abc',
+            response_format: format,
+          });
+          const text = result.content[0].text;
+          expect(text).not.toContain('provider.example');
+          if (format === 'json') {
+            expect(JSON.parse(text).data).toMatchObject({
+              result_url: stored,
+              resultUrl: stored,
+              r2_key: stored,
+              rehost_pending: false,
+            });
+          } else {
+            expect(text).toContain('Media ready: result.webp');
+            expect(text).toContain('get_media_url');
+            expect(text).not.toContain('org_test');
+          }
+        }
+      );
+
+      it.each(['text', 'json'])(
+        'refreshes storage after a provider completes (%s)',
+        async format => {
+          const stored = 'r2://org_test/user_test/project_test/images/result.webp';
+          mockCallEdge
+            .mockResolvedValueOnce({
+              data: {
+                success: true,
+                job: { ...completedJob, status: 'processing', result_url: null },
+              },
+              error: null,
+            })
+            .mockResolvedValueOnce({
+              data: {
+                status: 'completed',
+                progress: 100,
+                resultUrl: 'https://provider.example/temp.webp',
+                error: null,
+              },
+              error: null,
+            })
+            .mockResolvedValueOnce({
+              data: { success: true, job: { ...completedJob, result_url: stored } },
+              error: null,
+            });
+          const result = await server.getHandler('check_status')!({
+            job_id: 'job-abc',
+            response_format: format,
+          });
+          expect(result.content[0].text).not.toContain('provider.example');
+          expect(mockCallEdge).toHaveBeenNthCalledWith(3, 'mcp-data', {
+            action: 'job-status',
+            jobId: 'job-abc',
+          });
+          if (format === 'json') {
+            expect(JSON.parse(result.content[0].text).data).toMatchObject({
+              result_url: stored,
+              r2_key: stored,
+              rehost_pending: false,
+            });
+          } else {
+            expect(result.content[0].text).toContain('Media ready: result.webp');
+          }
+        }
+      );
+
+      it('keeps all four stored outputs after a racing completion', async () => {
+        const stored = [1, 2, 3, 4].map(
+          n => `r2://org_test/user_test/project_test/images/${n}.webp`
+        );
+        const provider = [1, 2, 3, 4].map(n => `https://provider.example/${n}.webp`);
+        // Literal job-status response once every output is stored.
+        const completed = {
+          success: true,
+          job: {
+            ...completedJob,
+            id: '00000000-0000-4000-8000-000000000001',
+            job_type: 'image',
+            result_url: stored[0],
+            result_metadata: { all_urls: stored },
+          },
+        };
+        mockCallEdge
+          .mockResolvedValueOnce({
+            data: {
+              success: true,
+              job: {
+                ...completed.job,
+                status: 'processing',
+                result_url: null,
+                result_metadata: null,
+              },
+            },
+            error: null,
+          })
+          .mockResolvedValueOnce({
+            data: {
+              status: 'completed',
+              progress: 100,
+              resultUrl: provider[0],
+              allImageUrls: provider,
+              error: null,
+            },
+            error: null,
+          })
+          .mockResolvedValueOnce({ data: completed, error: null });
+        const result = await server.getHandler('check_status')!({
+          job_id: completed.job.id,
+          response_format: 'json',
+        });
+        const payload = JSON.parse(result.content[0].text).data;
+        expect(payload.all_urls).toEqual(stored);
+        expect(payload.allImageUrls).toEqual(stored);
+        expect(payload.r2_key).toBe(stored[0]);
+        expect(result.content[0].text).not.toContain('provider.example');
+        expect(result.content[0].text).not.toContain('provider_diagnostics');
+      });
+
+      it('does not invent a singleton when the complete stored list is unavailable', async () => {
+        const stored = 'r2://org_test/user_test/project_test/images/1.webp';
+        const completed = {
+          success: true,
+          job: {
+            ...completedJob,
+            id: '00000000-0000-4000-8000-000000000001',
+            user_id: 'test-user-id',
+            result_url: stored,
+            result_metadata: null,
+          },
+        };
+        mockCallEdge
+          .mockResolvedValueOnce({
+            data: {
+              success: true,
+              job: { ...completed.job, status: 'processing', result_url: null },
+            },
+            error: null,
+          })
+          .mockResolvedValueOnce({
+            data: {
+              status: 'completed',
+              progress: 100,
+              resultUrl: 'https://provider.example/temp.webp',
+              allImageUrls: ['https://provider.example/temp.webp'],
+              error: null,
+            },
+            error: null,
+          })
+          .mockResolvedValueOnce({ data: completed, error: null });
+        const result = await server.getHandler('check_status')!({
+          job_id: completed.job.id,
+          response_format: 'json',
+        });
+        const payload = JSON.parse(result.content[0].text).data;
+        expect(payload.all_urls).toBeNull();
+        expect(payload.allImageUrls).toBeNull();
+        expect(payload.r2_key).toBe(stored);
+        expect(result.content[0].text).not.toContain('provider.example');
+      });
+
+      it('labels a live provider URL temporary when storage refresh fails', async () => {
+        mockCallEdge
+          .mockResolvedValueOnce({
+            data: {
+              success: true,
+              job: { ...completedJob, status: 'processing', result_url: null },
+            },
+            error: null,
+          })
+          .mockResolvedValueOnce({
+            data: {
+              status: 'completed',
+              progress: 100,
+              resultUrl: 'https://provider.example/temp.webp',
+              error: null,
+            },
+            error: null,
+          })
+          .mockResolvedValueOnce({ data: null, error: 'Unavailable' });
+        const result = await server.getHandler('check_status')!({ job_id: 'job-abc' });
+        expect(result.content[0].text).toContain('temporary provider URL');
+      });
+    });
 
     it('returns completed job with result_url via mcp-data EF', async () => {
       mockCallEdge.mockResolvedValueOnce({
@@ -956,92 +1198,6 @@ describe('content tools', () => {
     // =========================================================================
     // project discovery disclosure (F1, 2026-07-15)
     // =========================================================================
-    describe('music jobs (generate_music)', () => {
-      const pendingMusicJob = {
-        id: 'music-job-1',
-        external_id: 'suno-task-1',
-        status: 'processing',
-        job_type: 'music_generation',
-        model: 'suno-v4.5',
-        result_url: null,
-        error_message: null,
-        credits_cost: 70,
-        created_at: '2026-11-04T10:00:00Z',
-        completed_at: null,
-      };
-
-      it('live-polls kie-task-status with the suno model and surfaces the audio URL', async () => {
-        mockCallEdge
-          .mockResolvedValueOnce({ data: { success: true, job: pendingMusicJob }, error: null })
-          .mockResolvedValueOnce({
-            data: {
-              taskId: 'suno-task-1',
-              status: 'completed',
-              progress: 100,
-              resultUrl: 'https://cdn.example.com/suno/track.mp3',
-              allImageUrls: null,
-              error: null,
-            },
-            error: null,
-          });
-
-        const handler = server.getHandler('check_status')!;
-        const text = (await handler({ job_id: 'music-job-1' })).content[0].text;
-
-        expect(mockCallEdge).toHaveBeenCalledWith('kie-task-status', {
-          taskId: 'suno-task-1',
-          model: 'suno-v4.5',
-        });
-        expect(text).toContain('Status: completed');
-        expect(text).toContain('Result URL: https://cdn.example.com/suno/track.mp3');
-      });
-
-      it('exposes the persisted mp3 as r2_key so get_media_url can sign it', async () => {
-        mockCallEdge.mockResolvedValueOnce({
-          data: {
-            success: true,
-            job: {
-              ...pendingMusicJob,
-              status: 'completed',
-              result_url: 'org/user/project/music_generation/track.mp3',
-              completed_at: '2026-11-04T10:01:00Z',
-            },
-          },
-          error: null,
-        });
-
-        const handler = server.getHandler('check_status')!;
-        const result = await handler({ job_id: 'music-job-1', response_format: 'json' });
-        const parsed = JSON.parse(result.content[0].text);
-
-        expect(parsed.data.status).toBe('completed');
-        expect(parsed.data.r2_key).toBe('org/user/project/music_generation/track.mp3');
-        expect(parsed.data.job_id).toBe('music-job-1');
-      });
-
-      it('reports a failed suno job as failed with an error', async () => {
-        mockCallEdge
-          .mockResolvedValueOnce({ data: { success: true, job: pendingMusicJob }, error: null })
-          .mockResolvedValueOnce({
-            data: {
-              taskId: 'suno-task-1',
-              status: 'failed',
-              progress: 0,
-              resultUrl: null,
-              allImageUrls: null,
-              error: 'GENERATE_AUDIO_FAILED',
-            },
-            error: null,
-          });
-
-        const handler = server.getHandler('check_status')!;
-        const text = (await handler({ job_id: 'music-job-1' })).content[0].text;
-
-        expect(text).toContain('Status: failed');
-        expect(text).toContain('Error: Generation failed.');
-      });
-    });
-
     describe('projects disclosure', () => {
       it('attaches the projects list when the caller is unscoped (ambiguous)', async () => {
         mockGetProjectId.mockResolvedValueOnce(null);
@@ -1285,7 +1441,8 @@ describe('content tools', () => {
   // generate_voiceover (2026-07-15: re-routed from the official ElevenLabs API
   // (`elevenlabs-tts`, requires a key SN doesn't hold) onto the kie.ai
   // aggregator pair `kie-tts-generate` (createTask) + `kie-tts-status`
-  // (recordInfo poll) — matching image/video/music.)
+  // (recordInfo poll) — matching image/video/music. See
+  // internal audit notes.)
   // -------------------------------------------------------------------------
   describe('generate_voiceover', () => {
     beforeEach(() => {
@@ -1404,6 +1561,44 @@ describe('content tools', () => {
       expect(statusCalls.length).toBe(3);
       expect(result.content[0].text).toContain('https://r2.example/c.mp3');
       expect(result.content[0].text).toContain('12s');
+    });
+
+    it('completes a slow voiceover without triggering the gateway identical-call limit', async () => {
+      const acceptedPolls: number[] = [];
+      let rejectedPolls = 0;
+      mockCallEdge.mockImplementation(async (fn: string) => {
+        if (fn === 'kie-tts-generate') {
+          return { data: { status: 'processing', taskId: 'slow-task' }, error: null };
+        }
+        if (fn !== 'kie-tts-status') throw new Error(`Unexpected function: ${fn}`);
+        const now = Date.now();
+        // Gateway check_mcp_loop denies when five identical successful polls
+        // already exist in the preceding 30 seconds. Keep that control intact.
+        if (acceptedPolls.filter(time => time > now - 30_000).length >= 5) {
+          rejectedPolls += 1;
+          return { data: null, error: 'LOOP_DETECTED' };
+        }
+        acceptedPolls.push(now);
+        return {
+          data:
+            acceptedPolls.length >= 6
+              ? { status: 'completed', resultUrl: 'https://r2.example/slow.mp3' }
+              : { status: 'processing' },
+          error: null,
+        };
+      });
+
+      const result = await flushPolls(
+        server.getHandler('generate_voiceover')!({ text: 'Long script' })
+      );
+
+      expect(rejectedPolls).toBe(0);
+      expect(acceptedPolls).toHaveLength(6);
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('https://r2.example/slow.mp3');
+      expect(mockCallEdge.mock.calls.filter(call => call[0] === 'kie-tts-generate')).toHaveLength(
+        1
+      );
     });
 
     it('surfaces a failure when kie-tts-status reports status=failed', async () => {
@@ -1688,6 +1883,141 @@ describe('content tools', () => {
         ).toBe(true);
       }
     });
+
+    // -------------------------------------------------------------------------
+    // 09-15 receipt: "asked charlotte, got rachel". An unresolvable
+    // voice key (enum/map drift, or a caller bypassing the zod schema) fell
+    // through to `voice: undefined` in the kie-tts-generate request body —
+    // which silently substitutes its OWN default voice with no error surfaced.
+    // Fix: resolve explicitly and fail loudly (400) instead of forwarding
+    // `undefined`.
+    // -------------------------------------------------------------------------
+    it('forwards the charlotte voice name to kie-tts-generate untouched', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: { status: 'processing', taskId: 'task-charlotte' },
+        error: null,
+      });
+      mockCallEdge.mockResolvedValueOnce({
+        data: { status: 'completed', resultUrl: 'https://r2.example/charlotte.mp3' },
+        error: null,
+      });
+
+      const promise = server.getHandler('generate_voiceover')!({
+        text: 'Hello world',
+        voice: 'charlotte',
+      });
+      await flushPolls(promise);
+
+      const body = mockCallEdge.mock.calls[0][1] as Record<string, unknown>;
+      expect(body.voice).toBe('Charlotte');
+    });
+
+    it('returns a clear error instead of silently forwarding an unresolvable voice (defense-in-depth: zod normally blocks this before the handler runs)', async () => {
+      const result = await server.getHandler('generate_voiceover')!({
+        text: 'Hi',
+        voice: 'nonexistent-voice',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(/unknown voice/i);
+      // Never silently forwards `voice: undefined` to kie-tts-generate — no
+      // charge, no dispatch, no substituted-without-warning default voice.
+      expect(mockCallEdge).not.toHaveBeenCalled();
+    });
+
+    // -------------------------------------------------------------------------
+    // 09-15 receipt: "asked charlotte, got rachel". The audio was correctly
+    // generated with a substituted voice (ElevenLabs is dead upstream — see
+    // _shared/kieTtsRequest.ts — 'charlotte' maps to the Gemini voice
+    // 'Vindemiatrix'), but the tool reported the raw request key ('rachel' by
+    // default, or whatever the caller passed) instead of what was actually
+    // delivered. kie-tts-status now echoes deliveredVoice/fallbackReason back
+    // from async_jobs.request_payload; the tool must surface THAT, never a
+    // fabricated/default voice name.
+    // -------------------------------------------------------------------------
+    it('reports the DELIVERED voice + substitution notice, never the raw request key (fresh call)', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: { status: 'processing', taskId: 'task-charlotte-2' },
+        error: null,
+      });
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          status: 'completed',
+          resultUrl: 'https://r2.example/charlotte-2.mp3',
+          requestedVoice: 'charlotte',
+          deliveredVoice: 'Vindemiatrix',
+          fallbackReason:
+            'ElevenLabs voice "charlotte" is unavailable (kie upstream outage, #3683); ' +
+            'substituted the closest verified Gemini voice "Vindemiatrix".',
+        },
+        error: null,
+      });
+
+      const promise = server.getHandler('generate_voiceover')!({
+        text: 'Hello world',
+        voice: 'charlotte',
+      });
+      const result = await flushPolls(promise);
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('Vindemiatrix');
+      expect(result.content[0].text).not.toMatch(/voice:\s*rachel/i);
+    });
+
+    it('reports the DELIVERED voice + substitution notice on the resume_task_id path (no local voice argument at all)', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          status: 'completed',
+          resultUrl: 'https://r2.example/resumed-charlotte.mp3',
+          requestedVoice: 'charlotte',
+          deliveredVoice: 'Vindemiatrix',
+          fallbackReason:
+            'ElevenLabs voice "charlotte" is unavailable (kie upstream outage, #3683); ' +
+            'substituted the closest verified Gemini voice "Vindemiatrix".',
+        },
+        error: null,
+      });
+
+      const promise = server.getHandler('generate_voiceover')!({
+        resume_task_id: 'task-existing-charlotte',
+      });
+      const result = await flushPolls(promise);
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('Vindemiatrix');
+      expect(result.content[0].text).not.toMatch(/voice:\s*rachel/i);
+    });
+
+    // Codex P2 follow-up: on the resume_task_id + json path, `requestedVoice`
+    // was sourced from the local `voice` argument — always undefined on a
+    // resume call, so the JSON envelope reported `requestedVoice: null` even
+    // though kie-tts-status now echoes the real requested voice from the job
+    // row. Must come from the status payload, not the (absent) local arg.
+    it('reports requestedVoice from the job row, not null, on a resumed JSON call', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          status: 'completed',
+          resultUrl: 'https://r2.example/resumed-json-charlotte.mp3',
+          requestedVoice: 'charlotte',
+          deliveredVoice: 'Vindemiatrix',
+          fallbackReason:
+            'ElevenLabs voice "charlotte" is unavailable (kie upstream outage, #3683); ' +
+            'substituted the closest verified Gemini voice "Vindemiatrix".',
+        },
+        error: null,
+      });
+
+      const promise = server.getHandler('generate_voiceover')!({
+        resume_task_id: 'task-existing-charlotte-json',
+        response_format: 'json',
+      });
+      const result = await flushPolls(promise);
+
+      expect(result.isError).toBeFalsy();
+      const parsed = JSON.parse(result.content[0].text);
+      expect(parsed.data.requestedVoice).toBe('charlotte');
+      expect(parsed.data.voice).toBe('Vindemiatrix');
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -1765,23 +2095,23 @@ describe('content tools', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Hosted parity: seedance-2.5, resolution, multi-reference images, long
-// prompts, and the generate_image credit ceiling. These mirror the hosted
-// server's generate_video / generate_image contract so the npm package and
-// the hosted endpoint admit the same inputs.
+// generate_video — reference-image contract (#4104 gate-review P2).
+//
+// Two contracts the schema DOCUMENTED but never ENFORCED:
+//   1. `reference_image_urls` is mutually exclusive with first/last-frame mode
+//      (`image_url` / `end_frame_url`). The Seedance request builder gives
+//      `reference_image_urls` precedence and silently discards the start frame,
+//      so a caller that sent both got a render that honoured only one input.
+//   2. kie-video-generate rejects every non-`https:` reference URL (400,
+//      zero credits) — but `z.string().url()` accepts `http:`, so a payload
+//      that passed this public tool contract failed downstream.
+// Both now fail fast here, before any project lookup, budget check or EF call.
 // ---------------------------------------------------------------------------
-describe('generate_video / generate_image hosted parity', () => {
+describe('generate_video reference-image contract', () => {
   let server: ReturnType<typeof createMockServer>;
-
-  const shapeOf = (tool: string) =>
-    (server.tool as any).mock.calls.find((call: unknown[]) => call[0] === tool)![2] as Record<
-      string,
-      z.ZodTypeAny
-    >;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', undefined);
     mockResolveProjectStrict.mockImplementation(async explicitProjectId => ({
       projectId: explicitProjectId ?? 'test-project-id',
     }));
@@ -1789,200 +2119,72 @@ describe('generate_video / generate_image hosted parity', () => {
     registerContentTools(server as any);
   });
 
-  afterEach(() => vi.unstubAllEnvs());
-
-  it('accepts seedance-2.5 for a 30-second single shot with native audio', async () => {
-    const shape = shapeOf('generate_video');
-    expect(shape.model.safeParse('seedance-2.5').success).toBe(true);
-    expect(shape.duration.safeParse(30).success).toBe(true);
-    expect(shape.duration.description).toContain('seedance-2.5: 4–30 s single shot');
-
-    mockCallEdge.mockResolvedValueOnce({
-      data: {
-        asyncJobId: 'job-sd25',
-        taskId: 'task-sd25',
-        model: 'seedance-2.5',
-        creditsDeducted: 1890,
-        estimatedTime: 60,
-        status: 'pending',
-      },
-      error: null,
-    });
-    await server.getHandler('generate_video')!({
-      prompt: 'test',
-      model: 'seedance-2.5',
-      duration: 30,
-    });
-    expect(mockCallEdge).toHaveBeenCalledWith(
-      'kie-video-generate',
-      expect.objectContaining({ model: 'seedance-2.5', duration: 30, enableAudio: true }),
-      { timeoutMs: 30_000 }
-    );
-  });
-
-  it('accepts and forwards a resolution only when supplied', async () => {
-    const shape = shapeOf('generate_video');
-    for (const r of ['480p', '720p', '1080p']) expect(shape.resolution.safeParse(r).success).toBe(true);
-    expect(shape.resolution.safeParse('4k').success).toBe(false);
-
-    mockCallEdge.mockResolvedValue({
-      data: { asyncJobId: 'job-res', taskId: 't', creditsDeducted: 10, status: 'pending' },
-      error: null,
-    });
-    await server.getHandler('generate_video')!({
-      prompt: 'p',
-      model: 'seedance-2',
-      resolution: '1080p',
-    });
-    expect(mockCallEdge.mock.calls[0][1]).toMatchObject({ resolution: '1080p' });
-    await server.getHandler('generate_video')!({ prompt: 'p', model: 'veo3-fast' });
-    expect(mockCallEdge.mock.calls[1][1]).not.toHaveProperty('resolution');
-  });
-
-  it('accepts prompts up to the 30,000-character provider cap', () => {
-    const shape = shapeOf('generate_video');
-    expect(shape.prompt.safeParse('a'.repeat(16717)).success).toBe(true);
-    expect(shape.prompt.safeParse('a'.repeat(30000)).success).toBe(true);
-    expect(shape.prompt.safeParse('a'.repeat(30001)).success).toBe(false);
-  });
-
-  it('describes reference_image_urls as Seedance-only with @imageN ordering semantics', () => {
-    const description = shapeOf('generate_video').reference_image_urls.description as string;
-    expect(description).toContain('Seedance 2.5');
-    expect(description).toContain('@imageN');
-    expect(description).toContain('@image1');
-    expect(description).toContain('https://');
-    expect(description).toMatch(/mutually exclusive/i);
-  });
-
-  it('accepts up to 30 reference_image_urls and rejects a 31st', () => {
-    const shape = shapeOf('generate_video');
-    const thirty = Array.from({ length: 30 }, (_, i) => `https://cdn.example.com/ref${i}.png`);
-    expect(shape.reference_image_urls.safeParse(thirty).success).toBe(true);
-    expect(
-      shape.reference_image_urls.safeParse([...thirty, 'https://cdn.example.com/ref30.png'])
-        .success
-    ).toBe(false);
-    expect(shape.reference_image_urls.safeParse(['not-a-url']).success).toBe(false);
-  });
-
-  it('forwards reference_image_urls to kie-video-generate as referenceImageUrls, in order', async () => {
-    mockCallEdge.mockResolvedValueOnce({
-      data: { asyncJobId: 'job-refs', taskId: null, model: 'seedance-2.5', creditsDeducted: 1890 },
-      error: null,
-    });
-    const refs = [
-      'https://cdn.example.com/character.png',
-      'https://cdn.example.com/product.png',
-      'https://cdn.example.com/location.png',
-    ];
-    await server.getHandler('generate_video')!({
-      prompt: 'multi-reference montage',
-      model: 'seedance-2.5',
-      duration: 20,
-      reference_image_urls: refs,
-    });
-    expect(mockCallEdge.mock.calls[0][1].referenceImageUrls).toEqual(refs);
-  });
-
-  it('omits referenceImageUrls when reference_image_urls is not provided', async () => {
-    mockCallEdge.mockResolvedValueOnce({
-      data: { asyncJobId: 'job-no-refs', taskId: null, model: 'veo3-fast', creditsDeducted: 10 },
-      error: null,
-    });
-    await server.getHandler('generate_video')!({ prompt: 'no refs', model: 'veo3-fast' });
-    expect(mockCallEdge.mock.calls[0][1]).not.toHaveProperty('referenceImageUrls');
-  });
-
-  it.each([
-    ['image_url', { image_url: 'https://cdn.example.com/start.png' }],
-    ['end_frame_url', { end_frame_url: 'https://cdn.example.com/end.png' }],
-  ])('rejects reference_image_urls combined with %s before any call', async (_name, frame) => {
+  it('rejects reference_image_urls combined with image_url, without calling the EF', async () => {
     const r = await server.getHandler('generate_video')!({
       prompt: 'montage',
       model: 'seedance-2.5',
       reference_image_urls: ['https://cdn.example.com/a.png'],
-      ...frame,
+      image_url: 'https://cdn.example.com/start.png',
     });
+
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toMatch(/mutually exclusive/i);
+    expect(r.content[0].text).toContain('image_url');
+    expect(mockCallEdge).not.toHaveBeenCalled();
+  });
+
+  it('rejects reference_image_urls combined with end_frame_url, without calling the EF', async () => {
+    const r = await server.getHandler('generate_video')!({
+      prompt: 'montage',
+      model: 'seedance-2.5',
+      reference_image_urls: ['https://cdn.example.com/a.png'],
+      end_frame_url: 'https://cdn.example.com/end.png',
+    });
+
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toMatch(/mutually exclusive/i);
     expect(mockCallEdge).not.toHaveBeenCalled();
   });
 
-  it('rejects an http:// reference image URL with its index and the protocol', async () => {
+  it('rejects an http:// reference image URL with the index and the protocol', async () => {
     const r = await server.getHandler('generate_video')!({
       prompt: 'montage',
       model: 'seedance-2.5',
       reference_image_urls: ['https://cdn.example.com/a.png', 'http://cdn.example.com/b.png'],
     });
+
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toContain('reference_image_urls[1]');
     expect(r.content[0].text).toContain('https');
     expect(mockCallEdge).not.toHaveBeenCalled();
   });
 
-  describe('generate_image max_credits', () => {
-    it('validates the ceiling as a finite non-negative number', () => {
-      const shape = shapeOf('generate_image');
-      for (const bad of [-1, Infinity, NaN, '15', null]) {
-        expect(
-          z.object(shape).safeParse({ prompt: 't', model: 'nano-banana', max_credits: bad }).success
-        ).toBe(false);
-      }
-      expect(
-        z.object(shape).safeParse({ prompt: 't', model: 'nano-banana', max_credits: 0 }).success
-      ).toBe(true);
-      expect(shape.max_credits.description).toContain('get_generation_options');
-    });
-
-    it.each([undefined, 'false', 'TRUE', '1'])(
-      'fails closed on a capped call when the rollout flag is %s',
-      async flag => {
-        vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', flag);
-        const bound = createMockServer();
-        registerContentTools(bound as any);
-        const result = await bound.getHandler('generate_image')!({
-          prompt: 'test',
-          model: 'nano-banana',
-          max_credits: 15,
-        });
-        expect(result.isError).toBe(true);
-        expect(result.structuredContent.error).toMatchObject({
-          error_type: 'policy_block',
-          reason: 'image_credit_limit_unconfigured',
-        });
-        expect(result.content[0].text).toContain('No generation was started');
-        expect(mockCallEdge).not.toHaveBeenCalled();
-      }
+  it('documents the https-only requirement and the frame-mode exclusivity in the schema', () => {
+    const registrationCall = (server.tool as any).mock.calls.find(
+      (call: unknown[]) => call[0] === 'generate_video'
     );
+    const shape = registrationCall![2] as Record<string, z.ZodTypeAny>;
+    expect(shape.reference_image_urls.description).toContain('https://');
+    expect(shape.reference_image_urls.description).toMatch(/mutually exclusive/i);
+  });
 
-    it('keeps uncapped calls unchanged and never sends max_credits', async () => {
-      mockCallEdge.mockResolvedValueOnce({
-        data: { asyncJobId: 'legacy-image', status: 'pending' },
-        error: null,
-      });
-      const result = await server.getHandler('generate_image')!({
-        prompt: 'test',
-        model: 'nano-banana',
-      });
-      expect(result.isError).toBeUndefined();
-      expect(mockCallEdge.mock.calls[0][1]).not.toHaveProperty('max_credits');
+  it('still dispatches a valid https-only multi-reference call', async () => {
+    mockCallEdge.mockResolvedValueOnce({
+      data: { asyncJobId: 'job-refs', taskId: 'task-refs', creditsDeducted: 900 },
+      error: null,
+    });
+    const refs = ['https://cdn.example.com/a.png', 'https://cdn.example.com/b.png'];
+
+    await server.getHandler('generate_video')!({
+      prompt: 'montage',
+      model: 'seedance-2.5',
+      reference_image_urls: refs,
     });
 
-    it.each([15, 0])('forwards an approved ceiling of %s when enabled', async max_credits => {
-      vi.stubEnv('MCP_IMAGE_CREDIT_LIMIT_ENABLED', 'true');
-      const bound = createMockServer();
-      registerContentTools(bound as any);
-      mockCallEdge.mockResolvedValueOnce({
-        data: { asyncJobId: 'img-cap', status: 'pending' },
-        error: null,
-      });
-      await bound.getHandler('generate_image')!({ prompt: 'test', model: 'nano-banana', max_credits });
-      expect(mockCallEdge).toHaveBeenCalledWith(
-        'kie-image-generate',
-        expect.objectContaining({ max_credits, model: 'nano-banana' }),
-        { timeoutMs: 30_000 }
-      );
-    });
+    expect(mockCallEdge).toHaveBeenCalledWith(
+      'kie-video-generate',
+      expect.objectContaining({ referenceImageUrls: refs }),
+      { timeoutMs: 30_000 }
+    );
   });
 });

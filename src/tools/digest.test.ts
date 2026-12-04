@@ -137,6 +137,45 @@ describe('digest tools', () => {
       expect(parsed.data.metrics.worst_performing.id).toBe('worst');
     });
 
+    it('#3307 step 2: mixed platform casings aggregate as ONE platform', async () => {
+      // Prod shape: 'instagram' rows (cron writer) and 'Instagram' rows
+      // (publish-followup writer) coexist. Pre-fix they became two
+      // platform_breakdown entries — halving each series and misfiring the
+      // single-platform "diversify" recommendation.
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          currentData: [
+            {
+              post_id: 'p1',
+              platform: 'Instagram',
+              views: 1000,
+              engagement: 100,
+              captured_at: new Date().toISOString(),
+            },
+            {
+              post_id: 'p2',
+              platform: 'instagram',
+              views: 500,
+              engagement: 50,
+              captured_at: new Date().toISOString(),
+            },
+          ],
+          previousData: [],
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('generate_performance_digest')!;
+      const result = await handler({ period: '7d', response_format: 'json' });
+      const parsed = JSON.parse(result.content[0].text);
+      const breakdown = parsed.data.metrics.platform_breakdown;
+      expect(breakdown).toHaveLength(1);
+      expect(breakdown[0].platform).toBe('instagram');
+      expect(breakdown[0].views).toBe(1500);
+      expect(breakdown[0].posts).toBe(2);
+    });
+
     it('handles errors gracefully', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: null,
@@ -171,6 +210,42 @@ describe('digest tools', () => {
   // detect_anomalies
   // =========================================================================
   describe('detect_anomalies', () => {
+    it('says there is nothing to compare when only the current period has posts', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          currentData: [
+            {
+              post_id: 'p1',
+              platform: 'instagram',
+              views: 180,
+              engagement: 12,
+              captured_at: new Date().toISOString(),
+            },
+          ],
+          previousData: [],
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('detect_anomalies')!;
+      const result = await handler({ days: 14, sensitivity: 'medium' });
+      const text = result.content[0].text;
+      expect(text).toContain('Nothing to compare yet');
+      expect(text).not.toContain('SPIKE');
+      expect(text).not.toContain('Confidence: 100%');
+    });
+
+    it('keeps the plain no-anomaly line when neither period has posts', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: { success: true, currentData: [], previousData: [] },
+        error: null,
+      });
+      const handler = server.getHandler('detect_anomalies')!;
+      const result = await handler({ days: 14, sensitivity: 'medium' });
+      expect(result.content[0].text).toContain('No significant anomalies detected');
+    });
+
     it('detects anomalies from post_analytics data', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {

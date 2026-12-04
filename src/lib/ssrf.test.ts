@@ -112,9 +112,8 @@ describe('SSRF protection', () => {
       expect(result.error).toBeDefined();
     });
 
-    // The URL parser canonicalizes the embedded IPv4 literal to hextets, so
+    // The URL parser canonicalizes embedded IPv4 literals to hextets, so
     // `[::ffff:169.254.169.254]` reaches the guard as `[::ffff:a9fe:a9fe]`.
-    // These blocked only in their dot-decimal spelling before the fix.
     it('blocks IPv4-mapped IPv6 cloud metadata (hextet form)', () => {
       const result = quickSSRFCheck('http://[::ffff:169.254.169.254]/latest/meta-data/');
       expect(result.isValid).toBe(false);
@@ -133,16 +132,12 @@ describe('SSRF protection', () => {
     });
 
     it('still allows IPv4-mapped IPv6 public addresses', () => {
-      // ::ffff:93.184.216.34 — example.com, must not be caught by the expansion
       expect(quickSSRFCheck('http://[::ffff:93.184.216.34]/').isValid).toBe(true);
     });
 
-    // Unique-local fc00::/7. The first hextet always renders as 4 hex chars
-    // (0xfc00-0xfdff), so the old 3-char pattern never matched — these reached
-    // loopback/metadata/ULA services from hosted infra.
     it('blocks unique-local IPv6 (fc00::/7) literals', () => {
       for (const url of [
-        'http://[fd00:ec2::254]/latest/meta-data/', // AWS IMDSv6-style
+        'http://[fd00:ec2::254]/latest/meta-data/',
         'http://[fc00::1]/',
         'http://[fdff:ffff:ffff:ffff::1]/',
       ]) {
@@ -151,7 +146,6 @@ describe('SSRF protection', () => {
     });
 
     it('still allows public IPv6 literals', () => {
-      // 2606:2800:220::1 — example.com public v6, must not be caught by ULA rule
       expect(quickSSRFCheck('http://[2606:2800:220:1:248:1893:25c8:1946]/').isValid).toBe(true);
     });
   });

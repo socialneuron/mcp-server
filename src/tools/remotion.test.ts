@@ -44,46 +44,52 @@ describe('remotion tools', () => {
   // list_compositions
   // =========================================================================
   describe('list_compositions', () => {
-    it('returns all 15 compositions with IDs and dimensions', async () => {
+    it('returns only the 8 cloud-allowed compositions with IDs and dimensions', async () => {
       const handler = server.getHandler('list_compositions')!;
       const result = await handler({});
 
       const text = result.content[0].text;
-      expect(text).toContain('15 Remotion compositions available');
-      expect(text).toContain('CaptionedClip');
-      expect(text).toContain('CaptionedClip-Square');
-      expect(text).toContain('CaptionedClip-Horizontal');
-      expect(text).toContain('StoryboardVideo');
-      expect(text).toContain('YouTubeLongForm');
-      expect(text).toContain('TwitterAd');
-      expect(text).toContain('ProductAd');
-      expect(text).toContain('ProductAd-60s');
-      expect(text).toContain('ProductAd-GTM-A');
-      expect(text).toContain('ProductAd-30s');
-      expect(text).toContain('ProductAd-15s');
-      expect(text).toContain('DataVizDashboard');
-      expect(text).toContain('ReviewsTestimonial');
+      expect(text).toContain('8 Remotion compositions available');
+      for (const allowedId of [
+        'CaptionedClip',
+        'CaptionedClip-Square',
+        'CaptionedClip-Horizontal',
+        'StoryboardVideo',
+        'StoryboardVideo-Square',
+        'StoryboardVideo-Horizontal',
+        'DataVizDashboard',
+        'ReviewsTestimonial',
+      ]) {
+        expect(text).toContain(allowedId);
+      }
+      for (const blockedId of [
+        'YouTubeLongForm',
+        'TwitterAd',
+        'ProductAd',
+        'ProductAd-60s',
+        'ProductAd-GTM-A',
+        'ProductAd-30s',
+        'ProductAd-15s',
+      ]) {
+        expect(text).not.toContain(blockedId);
+      }
       // Check dimensions present
       expect(text).toContain('1080x1920');
       expect(text).toContain('1920x1080');
       expect(text).toContain('1080x1080');
     });
 
-    it('includes duration in seconds for each composition', async () => {
+    it('includes duration in seconds for each allowed composition', async () => {
       const handler = server.getHandler('list_compositions')!;
       const result = await handler({});
 
       const text = result.content[0].text;
-      // CaptionedClip: 300 frames / 30 fps = 10.0s
+      // CaptionedClip / StoryboardVideo variants: 300 frames / 30 fps = 10.0s
       expect(text).toContain('10.0s');
-      // YouTubeLongForm: 1800 frames / 30 fps = 60.0s
-      expect(text).toContain('60.0s');
-      // TwitterAd: 450 frames / 30 fps = 15.0s
+      // DataVizDashboard: 450 frames / 30 fps = 15.0s
       expect(text).toContain('15.0s');
-      // ProductAd: 2130 / 30 = 71.0s
-      expect(text).toContain('71.0s');
-      // ProductAd-30s: 900 / 30 = 30.0s
-      expect(text).toContain('30.0s');
+      // ReviewsTestimonial: 600 frames / 30 fps = 20.0s
+      expect(text).toContain('20.0s');
     });
   });
 
@@ -145,6 +151,15 @@ describe('remotion tools', () => {
       expect(text).toContain('Composition: CaptionedClip');
       expect(text).toContain('Format: mp4');
       expect(text).toContain('1080x1920');
+    });
+
+    it('still permits local-only ad compositions such as ProductAd-30s', async () => {
+      const handler = server.getHandler('render_demo_video')!;
+      const result = await handler({ composition_id: 'ProductAd-30s' });
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content[0].text).toContain('Video rendered successfully');
+      expect(result.content[0].text).toContain('Composition: ProductAd-30s');
     });
   });
 
@@ -314,6 +329,26 @@ describe('remotion tools', () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('Unknown composition "NonExistentComp"');
     });
+
+    it.each([
+      'YouTubeLongForm',
+      'TwitterAd',
+      'ProductAd',
+      'ProductAd-60s',
+      'ProductAd-GTM-A',
+      'ProductAd-30s',
+      'ProductAd-15s',
+    ])(
+      'rejects internal/blocked composition %s locally before calling edge function',
+      async blockedId => {
+        const handler = server.getHandler('render_template_video')!;
+        const result = await handler({ composition_id: blockedId, input_props: '{}' });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain(`Unknown composition "${blockedId}"`);
+        expect(mockCallEdge).not.toHaveBeenCalled();
+      }
+    );
 
     it('returns error for invalid input_props JSON', async () => {
       const handler = server.getHandler('render_template_video')!;

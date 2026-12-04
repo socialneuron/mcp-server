@@ -36,7 +36,14 @@ const repoRoot = resolve(__dirname, '..');
 // merged via a packages/sdk Dependabot bump) got through because only the
 // root manifest was checked. Keep this list in sync with the dep-surface
 // regex in .github/workflows/ci.yml.
-const SURFACES = ['.', 'packages/sdk', 'apps/content-calendar', 'apps/analytics-pulse'];
+const SURFACES = [
+  '.',
+  'packages/sdk',
+  'apps/content-calendar',
+  'apps/analytics-pulse',
+  'apps/upload-session',
+  'apps/media-preview',
+];
 const resolutionErrors = [];
 
 // Resolve the EXACT installed version from the lockfile, not the package.json

@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { callEdgeFunction } from '../lib/edge-function.js';
-import { getDefaultProjectId } from '../lib/supabase.js';
+import { resolveProjectStrict } from '../lib/supabase.js';
 import { MCP_VERSION } from '../lib/version.js';
 import type { ResponseEnvelope } from '../types/index.js';
 
@@ -18,7 +18,7 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
 export function registerPlanApprovalTools(server: McpServer): void {
   server.tool(
     'create_plan_approvals',
-    'Create pending approval rows for each post in a content plan — one row per post, status="pending". Use after submit_content_plan_for_approval to materialize the approval queue. Each entry in posts becomes a row that respond_plan_approval can later approve, reject, or edit. Idempotent on (plan_id, post_id) — calling twice with the same posts is a no-op for already-existing rows. Returns IDs of created items for use with list_plan_approvals.',
+    'Create pending approval rows for each post in a content plan — one row per post, status="pending". Works on a plan submitted with submit_content_plan_for_approval and materialises its approval queue. Each entry in posts becomes a row that respond_plan_approval can later approve, reject, or edit. Idempotent on (plan_id, post_id) — calling twice with the same posts is a no-op for already-existing rows. Returns IDs of created items for use with list_plan_approvals.',
     {
       plan_id: z.string().uuid().describe('Content plan ID'),
       posts: z
@@ -44,15 +44,21 @@ export function registerPlanApprovalTools(server: McpServer): void {
       response_format: z.enum(['text', 'json']).optional(),
     },
     async ({ plan_id, posts, project_id, response_format }) => {
-      const projectId = project_id || (await getDefaultProjectId());
-      if (!projectId) {
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
         return {
           content: [
-            { type: 'text' as const, text: 'No project_id provided and no default project found.' },
+            {
+              type: 'text' as const,
+              text:
+                projectResolution.error ??
+                'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
+            },
           ],
           isError: true,
         };
       }
+      const projectId = projectResolution.projectId;
 
       const { data: result, error } = await callEdgeFunction<{
         success: boolean;
@@ -92,9 +98,7 @@ export function registerPlanApprovalTools(server: McpServer): void {
 
       if (!result?.success) {
         return {
-          content: [
-            { type: 'text' as const, text: 'Failed to create plan approvals.' },
-          ],
+          content: [{ type: 'text' as const, text: 'Failed to create plan approvals.' }],
           isError: true,
         };
       }

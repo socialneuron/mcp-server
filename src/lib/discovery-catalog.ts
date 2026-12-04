@@ -21,8 +21,26 @@ import { MCP_VERSION } from './version.js';
 
 export type DiscoveryTool = {
   name: string;
+  title?: string;
   description: string;
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[] };
+  /**
+   * The shape of `structuredContent`, copied from the registration. Present only
+   * for tools that register one: a host that sees it expects structured results.
+   */
+  outputSchema?: Record<string, unknown> & { type?: string };
+  /** Safety hints (title, readOnlyHint, destructiveHint, …) — drive host auto-permissions. */
+  annotations?: Record<string, unknown> & { title?: string };
+  /** MCP Apps discovery (`_meta.ui.resourceUri`) — hosts render UI only from this. */
+  _meta?: Record<string, unknown> & { ui?: Record<string, unknown> };
+};
+
+type ListedToolMetadata = Pick<
+  DiscoveryTool,
+  'title' | 'annotations' | '_meta' | 'outputSchema'
+> & {
+  /** The registered description: what the tool does, its limits and its cost. */
+  description?: string;
 };
 
 const PUBLIC_SCHEMA_OMIT_PROPERTIES: Record<string, string[]> = {};
@@ -45,6 +63,7 @@ export function __resetDiscoveryCatalogCache(): void {
 
 async function computeDiscoveryCatalog(profile: ToolProfile): Promise<DiscoveryTool[]> {
   const schemaByName = new Map<string, DiscoveryTool['inputSchema']>();
+  const metadataByName = new Map<string, ListedToolMetadata>();
   try {
     // Throwaway server — mirrors the HTTP-mode registration (skipScreenshots:true,
     // as http.ts does for the live transport). No user context, no session.
@@ -61,6 +80,11 @@ async function computeDiscoveryCatalog(profile: ToolProfile): Promise<DiscoveryT
             ) => Promise<{
               tools: Array<{
                 name: string;
+                title?: string;
+                description?: string;
+                outputSchema?: DiscoveryTool['outputSchema'];
+                annotations?: DiscoveryTool['annotations'];
+                _meta?: DiscoveryTool['_meta'];
                 inputSchema?: {
                   type?: 'object';
                   properties?: Record<string, unknown>;
@@ -76,6 +100,13 @@ async function computeDiscoveryCatalog(profile: ToolProfile): Promise<DiscoveryT
     if (listHandler) {
       const out = await listHandler({ method: 'tools/list', params: {} }, {});
       for (const t of out.tools) {
+        metadataByName.set(t.name, {
+          ...(t.title ? { title: t.title } : {}),
+          ...(t.description?.trim() ? { description: t.description } : {}),
+          ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
+          ...(t.annotations ? { annotations: t.annotations } : {}),
+          ...(t._meta ? { _meta: t._meta } : {}),
+        });
         const props = t.inputSchema?.properties;
         if (props && Object.keys(props).length > 0) {
           schemaByName.set(t.name, {
@@ -96,14 +127,27 @@ async function computeDiscoveryCatalog(profile: ToolProfile): Promise<DiscoveryT
   // localOnly tools (e.g. screenshots needing Playwright) aren't registered on
   // the HTTP transport — don't advertise them in HTTP discovery. Internal
   // operations tools are registered but likewise not advertised.
-  return publicToolsForProfile(profile).map(t => ({
-    name: t.name,
-    description: t.description,
-    inputSchema: sanitizePublicInputSchema(
-      t.name,
-      schemaByName.get(t.name) ?? { type: 'object' as const, properties: {} }
-    ),
-  }));
+  // Carry the SDK listing's title, description, output schema, annotations and
+  // _meta through as well:
+  // claude.ai discovers MCP Apps from `_meta.ui.resourceUri` and derives
+  // per-tool auto-permissions from annotations, both from this catalog.
+  return publicToolsForProfile(profile).map(t => {
+    const meta = metadataByName.get(t.name);
+    return {
+      name: t.name,
+      ...(meta?.title ? { title: meta.title } : {}),
+      // The registered description is what stdio clients already read. The short
+      // TOOL_CATALOG line is the fallback when the probe build failed.
+      description: meta?.description ?? t.description,
+      inputSchema: sanitizePublicInputSchema(
+        t.name,
+        schemaByName.get(t.name) ?? { type: 'object' as const, properties: {} }
+      ),
+      ...(meta?.outputSchema ? { outputSchema: meta.outputSchema } : {}),
+      ...(meta?.annotations ? { annotations: meta.annotations } : {}),
+      ...(meta?._meta ? { _meta: meta._meta } : {}),
+    };
+  });
 }
 
 function sanitizePublicInputSchema(

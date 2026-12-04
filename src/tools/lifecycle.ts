@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { callEdgeFunction } from '../lib/edge-function.js';
-import { getDefaultProjectId } from '../lib/supabase.js';
+import { resolveProjectStrict } from '../lib/supabase.js';
 import { toolError } from '../lib/tool-error.js';
 import { MCP_VERSION } from '../lib/version.js';
 
@@ -47,22 +47,24 @@ function lifecycleFailure(error: string) {
   );
 }
 
-async function projectContext(projectId?: string): Promise<string | null> {
-  return projectId ?? (await getDefaultProjectId());
-}
-
 async function invokeLifecycle(
   action: string,
   projectId: string | undefined,
   identifiers: Record<string, string>
 ): Promise<CallToolResult> {
-  const resolvedProjectId = await projectContext(projectId);
-  if (!resolvedProjectId) {
+  // 1g-style fix (2026-07-22): mirror resolveProjectStrict's helpful
+  // project-list error instead of a generic "no default project" message —
+  // these are destructive (cancel/delete) actions, so guessing is worse
+  // here than anywhere else.
+  const projectResolution = await resolveProjectStrict(projectId);
+  if (!projectResolution.projectId) {
     return toolError(
       'validation_error',
-      'A project_id is required because no default project is configured.'
+      projectResolution.error ??
+        'A project_id is required because no default project is configured.'
     );
   }
+  const resolvedProjectId = projectResolution.projectId;
   const { data, error } = await callEdgeFunction<LifecycleResult>('mcp-data', {
     action,
     projectId: resolvedProjectId,

@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { getDefaultUserId, getDefaultProjectId } from '../lib/supabase.js';
+import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { MCP_VERSION } from '../lib/version.js';
 import type { ResponseEnvelope } from '../types/index.js';
@@ -32,19 +32,21 @@ export function registerLoopSummaryTools(server: McpServer): void {
     },
     async ({ project_id, response_format }) => {
       const userId = await getDefaultUserId();
-      const projectId = project_id || (await getDefaultProjectId());
-
-      if (!projectId) {
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: 'No project_id provided and no default project is configured.',
+              text:
+                projectResolution.error ??
+                'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
             },
           ],
           isError: true,
         };
       }
+      const projectId = projectResolution.projectId;
 
       // Route through mcp-data EF (works in cloud mode with API key)
       const { data, error } = await callEdgeFunction<{

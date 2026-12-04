@@ -42,7 +42,9 @@ export async function handlePosts(args: SnArgs, asJson: boolean): Promise<void> 
       .limit(50);
 
     if (typeof args.platform === 'string') {
-      query = query.eq('platform', args.platform);
+      // Normalize casing so this direct-Supabase branch matches the EF
+      // fallback branch below, which resolves case-insensitively.
+      query = query.eq('platform', args.platform.toLowerCase());
     }
     if (typeof args.status === 'string') {
       query = query.eq('status', args.status);

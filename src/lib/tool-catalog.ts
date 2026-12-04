@@ -27,6 +27,9 @@ export type ToolEntry = {
   next_tools?: string[];
 };
 
+export const URL_EXTRACTION_DESCRIPTION =
+  'Fetch an accessible article or product page and return an AI-generated summary for repurposing, not verbatim page text. Returns title and description, with available features/key points, benefits, usp and suggested_hooks. Choose article for article summaries; product or auto uses product-style extraction. YouTube links are not supported; transcript requests return an error. Does not retrieve video/audio transcripts or modify the source page.';
+
 export const TOOL_CATALOG: ToolEntry[] = [
   // ideation
   {
@@ -142,7 +145,8 @@ export const TOOL_CATALOG: ToolEntry[] = [
   },
   {
     name: 'get_media_url',
-    description: 'Sign an R2 key to get a fresh download URL',
+    description:
+      'Get a temporary link for stored media, with an optional read-only interactive image preview when enabled',
     module: 'media',
     scope: 'mcp:read',
   },
@@ -201,10 +205,48 @@ export const TOOL_CATALOG: ToolEntry[] = [
     scope: 'mcp:read',
   },
 
+  // Browser handoff and direct signed uploads.
+  {
+    name: 'request_upload_session',
+    description:
+      'Request an owner-bound browser upload link for an ordered set of image, video or audio files',
+    module: 'media',
+    scope: 'mcp:write',
+    hiddenFromPublicCount: true,
+    task_intent: 'Get files from a user without sending file bytes through chat',
+    use_when: 'The user has local files to upload into their project',
+    next_tools: ['wait_for_upload', 'create_upload_url'],
+  },
+  {
+    name: 'wait_for_upload',
+    description: 'Wait for verified upload completion and return ordered durable media keys',
+    module: 'media',
+    scope: 'mcp:read',
+    hiddenFromPublicCount: true,
+    next_tools: ['schedule_post'],
+  },
+  {
+    name: 'create_upload_url',
+    description: 'Create signed media-domain PUT URLs for a session slot or multipart batch',
+    module: 'media',
+    scope: 'mcp:write',
+    hiddenFromPublicCount: true,
+    next_tools: ['complete_upload_session'],
+  },
+  {
+    name: 'complete_upload_session',
+    description: 'Verify one upload slot and finish the session when every file is ready',
+    module: 'media',
+    scope: 'mcp:write',
+    hiddenFromPublicCount: true,
+    next_tools: ['wait_for_upload'],
+  },
+
   // analytics
   {
     name: 'fetch_analytics',
-    description: 'Fetch post performance analytics',
+    description:
+      'Read stored cumulative post snapshots selected by capture time, including missing-metric coverage',
     module: 'analytics',
     scope: 'mcp:read',
   },
@@ -232,7 +274,8 @@ export const TOOL_CATALOG: ToolEntry[] = [
   // brand
   {
     name: 'extract_brand',
-    description: 'Extract brand identity from URL or text',
+    description:
+      'Return suggested brand details inferred from a website or supported social-profile URL. Results can be sparse or use inferred defaults; the user should review them before they are saved. Accepts URLs, not pasted brand text.',
     module: 'brand',
     scope: 'mcp:read',
   },
@@ -292,6 +335,7 @@ export const TOOL_CATALOG: ToolEntry[] = [
   // remotion
   {
     name: 'render_demo_video',
+    localOnly: true,
     description: 'Render a demo video using Remotion',
     module: 'remotion',
     scope: 'mcp:write',
@@ -339,7 +383,8 @@ export const TOOL_CATALOG: ToolEntry[] = [
   },
   {
     name: 'moderate_comment',
-    description: 'Moderate a YouTube comment (approve/hide/flag) (YouTube only today)',
+    description:
+      "Set a YouTube comment's moderation status to published (approve) or rejected (reject). Requires channel-owner access; returns success or an API error. Use list_comments to obtain comment_id.",
     module: 'comments',
     scope: 'mcp:comments',
   },
@@ -453,6 +498,14 @@ export const TOOL_CATALOG: ToolEntry[] = [
     scope: 'mcp:read',
   },
 
+  {
+    name: 'get_generation_options',
+    description:
+      'Read current image model IDs and customer credit estimates without charging or reserving a price. Video and other paid workflows are not covered.',
+    module: 'credits',
+    scope: 'mcp:read',
+  },
+
   // credits
   {
     name: 'get_credit_balance',
@@ -466,12 +519,20 @@ export const TOOL_CATALOG: ToolEntry[] = [
     module: 'credits',
     scope: 'mcp:read',
   },
+
+  // account
   {
-    name: 'get_generation_options',
+    name: 'get_account_status',
     description:
-      'Read current image model IDs and customer credit estimates without charging or reserving a price. Video and other paid workflows are not covered.',
-    module: 'credits',
+      'One-call readiness check: capabilities, granted MCP scopes, connected platforms, credits, next steps',
+    module: 'account',
     scope: 'mcp:read',
+    task_intent: 'Verify what this connection can do before starting work',
+    use_when:
+      'At the start of a session, after connecting Social Neuron, or when any tool fails with a permission or connection error and you need to see what the account is missing.',
+    avoid_when:
+      'You only need one specific number — use get_credit_balance for credits or list_connected_accounts for full per-account detail.',
+    next_tools: ['generate_content', 'start_platform_connection', 'list_connected_accounts'],
   },
 
   // autopilot
@@ -508,16 +569,24 @@ export const TOOL_CATALOG: ToolEntry[] = [
   // extraction
   {
     name: 'extract_url_content',
-    description: 'Extract content from a URL for repurposing',
+    description: URL_EXTRACTION_DESCRIPTION,
     module: 'extraction',
     scope: 'mcp:read',
   },
 
   // niche research
   {
-    name: 'find_winning_content',
+    name: 'get_niche_inspiration',
     description:
-      "Find QA-gated high-performing short-form videos in the project's niche. Returns extracted hook patterns, content structures, and pre-compiled replication prompts.",
+      'Read stored, QA-filtered niche inspiration for the project. Returns source links, reported metrics, inferred text-based patterns, and an original-content drafting template. Video and audio observations and high performance are not verified.',
+    module: 'research',
+    scope: 'mcp:read',
+  },
+  {
+    name: 'find_winning_content',
+    hiddenFromPublicCount: true,
+    description:
+      'Legacy alias for get_niche_inspiration. Read stored, QA-filtered niche inspiration for the project. Returns source links, reported metrics, inferred text-based patterns, and an original-content drafting template. Video and audio observations and high performance are not verified.',
     module: 'research',
     scope: 'mcp:read',
   },
@@ -657,14 +726,15 @@ export const TOOL_CATALOG: ToolEntry[] = [
   },
   {
     name: 'get_recipe_details',
-    description: 'Get full details of a recipe template including steps and required inputs',
+    description:
+      'Get full recipe details and inputs; pass project_id for recipes scoped to that accessible brand, or omit it for global templates only',
     module: 'recipes',
     scope: 'mcp:read',
   },
   {
     name: 'execute_recipe',
     description:
-      'Execute a recipe template with provided inputs to run a multi-step workflow. Recipes containing a distribution step (publishing or webhook egress) additionally require the mcp:distribute scope.',
+      'Preview a recipe for an explicit project without starting a run. Execute with the returned preview_fingerprint and unchanged definition/project/inputs plus dry_run=false, confirm=true, and approval_confirmed=true. Fingerprints bind operations, not authorization or replay protection; recipe approval gates still apply. Publishing or webhook steps additionally require mcp:distribute.',
     module: 'recipes',
     scope: 'mcp:write',
   },
@@ -690,6 +760,7 @@ export const TOOL_CATALOG: ToolEntry[] = [
     module: 'hyperframes',
     scope: 'mcp:write',
   },
+
   // skills (workflow skills — multi-step brand-locked content pipelines)
   {
     name: 'list_skills',
@@ -701,14 +772,21 @@ export const TOOL_CATALOG: ToolEntry[] = [
   {
     name: 'get_skill',
     description:
-      'Fetch the full body of a single Social Neuron skill by slug — hand-maintained strategy/specs plus the machine-maintained "what\'s working now" compiled section. Use after list_skills for the actual platform playbook.',
+      'Fetch the full body of a single Social Neuron skill by slug — hand-maintained strategy/specs plus the machine-maintained "what\'s working now" compiled section. The actual platform playbook; slugs come from list_skills.',
+    module: 'skills',
+    scope: 'mcp:read',
+  },
+  {
+    name: 'preview_skill',
+    description:
+      'Preview a workflow from the local skill manifest with supplied inputs, estimated credits, and a dashboard link. Does not execute, generate content, load brand defaults, or schedule anything.',
     module: 'skills',
     scope: 'mcp:read',
   },
   {
     name: 'run_skill',
     description:
-      'Preview only: returns a structured run preview, estimated credits, and a dashboard deep link — it does not execute the skill. Run a Social Neuron workflow skill end-to-end (brand-locked content production). Returns a structured run preview with the step plan, credit cost, and a deep-link to launch in the SN dashboard.',
+      'Preview only: returns a structured run preview, estimated credits, and a dashboard deep link — it does not execute the skill. Covers Social Neuron workflow skills (brand-locked content production): the preview lists the step plan and credit cost, and the link launches the run in the Social Neuron dashboard.',
     module: 'skills',
     scope: 'mcp:write',
   },
@@ -724,12 +802,128 @@ export function getToolsByScope(scope: string): ToolEntry[] {
   return TOOL_CATALOG.filter(t => t.scope === scope);
 }
 
-/** Case-insensitive search across tool name and description. */
+// Common English filler words that appear in tool descriptions and would
+// otherwise match nearly every tool, drowning the ranking on natural-language
+// queries. Kept small and intentional — only words that carry no discovery signal.
+const SEARCH_STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'the',
+  'of',
+  'to',
+  'for',
+  'with',
+  'in',
+  'on',
+  'at',
+  'by',
+  'is',
+  'are',
+  'be',
+  'this',
+  'that',
+  'it',
+  'its',
+  'as',
+  'from',
+  'into',
+  'per',
+  'use',
+  'using',
+  'your',
+  'you',
+  'my',
+  'me',
+  'i',
+  'we',
+  'our',
+  'want',
+  'need',
+  'make',
+  'get',
+  'please',
+  'all',
+  'any',
+  'how',
+  'do',
+  'can',
+  // Interrogatives. Without these, "what can you do" tokenizes to ['what'],
+  // which happens to appear in exactly one description, so the opening
+  // question an agent asks returns a single misleading tool instead of
+  // degenerating to the all-stopwords fallback.
+  'what',
+  'which',
+  'when',
+  'where',
+  'should',
+  'would',
+  'could',
+  // NOT stopwords, deliberately: 'week' and 'day' are real catalog
+  // vocabulary (plan_content_week, get_best_posting_times). Dropping them
+  // made "content for the week" rank plan_content_week only by alphabetical
+  // tie-break among every content-matching tool.
+]);
+
+/**
+ * Max tools returned from the tokenized (natural-language) search path.
+ * The exact-substring fallback is left uncapped — that path is a deliberate
+ * lookup, not a broad query.
+ */
+const SEARCH_RESULT_LIMIT = 25;
+
+/** Split a query into lowercase terms, dropping stopwords and 1-char noise. */
+function tokenizeQuery(query: string): string[] {
+  return query
+    .toLowerCase()
+    .split(/[^a-z0-9:_-]+/)
+    .map(token => token.trim())
+    .filter(token => token.length >= 2 && !SEARCH_STOPWORDS.has(token));
+}
+
+/**
+ * Search across tool name and description.
+ *
+ * Tokenizes the query and ranks each tool by how many distinct query terms it
+ * matches (name matches weighted above description matches), so natural-language
+ * queries like "make a week of instagram content and schedule it" still surface
+ * the relevant tools instead of returning nothing — the old behavior was a single
+ * literal whole-string substring match, which returned 0 tools for any phrase
+ * longer than a tool name/description contained verbatim (#2608).
+ */
 export function searchTools(query: string): ToolEntry[] {
-  const q = query.toLowerCase();
-  return TOOL_CATALOG.filter(
-    t => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)
-  );
+  const q = query.toLowerCase().trim();
+  if (!q) return [];
+
+  const tokens = [...new Set(tokenizeQuery(query))];
+  if (tokens.length === 0) {
+    // Query was only stopwords/punctuation — fall back to whole-string
+    // containment so a deliberate exact substring query still works.
+    return TOOL_CATALOG.filter(
+      t => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)
+    );
+  }
+
+  const scored = TOOL_CATALOG.map(t => {
+    const name = t.name.toLowerCase();
+    const description = t.description.toLowerCase();
+    let score = 0;
+    for (const token of tokens) {
+      if (name.includes(token)) score += 3;
+      else if (description.includes(token)) score += 1;
+    }
+    // Exact whole-query phrase in the tool name is the strongest signal, keeps
+    // single-word queries (e.g. "schedule") ranked the same as before.
+    if (name.includes(q)) score += 4;
+    return { tool: t, score };
+  }).filter(entry => entry.score > 0);
+
+  scored.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+  // Cap the tokenized path. This is the tool agents call first, and an
+  // uncapped natural-language query returns ~a third of the catalog at
+  // summary detail (name + full description) — a 3x response-size increase
+  // on the hot path. Ranking is sound, so the tail past 25 is noise.
+  return scored.slice(0, SEARCH_RESULT_LIMIT).map(entry => entry.tool);
 }
 
 /** Get unique module names. */

@@ -75,17 +75,15 @@ function hasScope(userScopes: string[], required: string): boolean {
 }
 
 // Scope-denied responses arrive as success-shaped tool calls with a content
-// prefix. See the internal design spec's auth flow.
+// prefix. See `the content-calendar MCP-app design spec (private tracker)` Auth flow.
 function isScopeDenied(result: {
   isError?: boolean;
   structuredContent?: unknown;
   content?: Array<{ type: string; text?: string }>;
 }): boolean {
-  const structured = result.structuredContent as
-    | { error?: { error_type?: string } }
-    | undefined;
+  const structured = result.structuredContent as { error?: { error_type?: string } } | undefined;
   if (structured?.error?.error_type === 'permission_denied') return true;
-  const text = result.content?.find((c) => c.type === 'text')?.text ?? '';
+  const text = result.content?.find(c => c.type === 'text')?.text ?? '';
   if (!result.isError) return false;
   try {
     return (JSON.parse(text) as { error_type?: string }).error_type === 'permission_denied';
@@ -113,7 +111,7 @@ function calendarPayloadFromResult(result: {
 
   // Compatibility fallback for older hosts that do not forward
   // structuredContent. New servers never rely on narration text.
-  const text = result.content?.find((c) => c.type === 'text')?.text;
+  const text = result.content?.find(c => c.type === 'text')?.text;
   if (!text) return null;
   try {
     const payload = JSON.parse(text) as Partial<CalendarPayload>;
@@ -165,12 +163,42 @@ const state: {
   },
 };
 
+interface HostContextLike {
+  theme?: string;
+  safeAreaInsets?: { top: number; right: number; bottom: number; left: number };
+}
+
+// Follow the host's theme and keep content clear of a phone's notch and home bar.
+function applyHostContext(context: HostContextLike | undefined) {
+  if (!context) return;
+  if (context.theme === 'dark' || context.theme === 'light') {
+    document.documentElement.style.colorScheme = context.theme;
+    document.documentElement.dataset.theme = context.theme;
+  }
+  const insets = context.safeAreaInsets;
+  if (insets) {
+    // Fixed layers (drilldown, toast, modal) don't move with body padding.
+    const root = document.documentElement.style;
+    root.setProperty('--safe-top', `${insets.top}px`);
+    root.setProperty('--safe-right', `${insets.right}px`);
+    root.setProperty('--safe-bottom', `${insets.bottom}px`);
+    root.setProperty('--safe-left', `${insets.left}px`);
+    document.body.style.paddingTop = `calc(${insets.top}px + 16px)`;
+    document.body.style.paddingRight = `calc(${insets.right}px + 16px)`;
+    document.body.style.paddingBottom = `calc(${insets.bottom}px + 16px)`;
+    document.body.style.paddingLeft = `calc(${insets.left}px + 16px)`;
+  }
+}
+
 const app = new App({ name: 'Content Calendar', version: '0.5.0' });
 app.onteardown = () => ({});
-app.connect();
+app.onhostcontextchanged = context => applyHostContext(context as HostContextLike);
+void Promise.resolve(app.connect()).then(() =>
+  applyHostContext(app.getHostContext?.() as HostContextLike | undefined)
+);
 
 // Global Escape key — close whichever overlay is open (modal first, then drilldown).
-document.addEventListener('keydown', (ev) => {
+document.addEventListener('keydown', ev => {
   if (ev.key !== 'Escape') return;
   if (state.modal.open && !state.modal.submitting) {
     closeQuickCreate();
@@ -182,7 +210,7 @@ document.addEventListener('keydown', (ev) => {
   }
 });
 
-app.ontoolresult = (result) => {
+app.ontoolresult = result => {
   const payload = calendarPayloadFromResult(result);
   // Ignore callback results from reschedule/schedule/find_next_slots. Only the
   // open_content_calendar payload owns the calendar state.
@@ -196,13 +224,26 @@ app.ontoolresult = (result) => {
 };
 
 function getWeekDates(): string[] {
-  const monday = new Date(`${state.startDate}T00:00:00.000Z`);
-  if (!Number.isFinite(monday.getTime())) return [];
+  const start = new Date(`${state.startDate}T00:00:00.000Z`);
+  if (!Number.isFinite(start.getTime())) return [];
   return Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(monday);
-    d.setUTCDate(monday.getUTCDate() + i);
+    const d = new Date(start);
+    d.setUTCDate(start.getUTCDate() + i);
     return d.toISOString().split('T')[0];
   });
+}
+
+// The server queries a UTC week. Keep all calendar dates and controls in UTC,
+// including rows whose timestamp happens to carry a non-zero ISO offset.
+function utcIso(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function utcLabel(value: string | null | undefined): string {
+  const iso = utcIso(value);
+  return iso ? `${iso.slice(0, 19).replace('T', ' ')} UTC` : '—';
 }
 
 function el(tag: string, className?: string, text?: string): HTMLElement {
@@ -214,7 +255,7 @@ function el(tag: string, className?: string, text?: string): HTMLElement {
 
 function visiblePosts(): ScheduledPost[] {
   if (!state.platformFilter) return state.posts;
-  return state.posts.filter((p) => p.platform === state.platformFilter);
+  return state.posts.filter(p => p.platform === state.platformFilter);
 }
 
 // ─── Toolbar (filter pills + suggest button) ──────────────────────────
@@ -233,7 +274,7 @@ function renderToolbar() {
   pills.append(allPill);
 
   // Surface only the platforms with at least one post (avoid pill noise).
-  const presentPlatforms = new Set(state.posts.map((p) => p.platform.toLowerCase()));
+  const presentPlatforms = new Set(state.posts.map(p => p.platform.toLowerCase()));
   for (const platform of PLATFORMS) {
     if (!presentPlatforms.has(platform)) continue;
     const pill = el('div', `pill${state.platformFilter === platform ? ' active' : ''}`, platform);
@@ -271,7 +312,7 @@ function renderToolbar() {
 
 function renderAccessBanner(): HTMLElement | null {
   if (state.canSchedule) return null;
-  const wrap = el('div', 'upgrade-banner');
+  const wrap = el('div', 'permission-banner');
   wrap.append(
     document.createTextNode(
       'Read-only — scheduling and rescheduling require the mcp:distribute scope. '
@@ -324,7 +365,7 @@ function renderSlot(date: string, posts: ScheduledPost[]): HTMLElement {
     const addBtn = document.createElement('button');
     addBtn.className = 'add-btn';
     addBtn.textContent = '+ Post';
-    addBtn.addEventListener('click', (ev) => {
+    addBtn.addEventListener('click', ev => {
       ev.stopPropagation();
       openQuickCreate(date);
     });
@@ -336,33 +377,34 @@ function renderSlot(date: string, posts: ScheduledPost[]): HTMLElement {
 function renderCalendar() {
   const root = document.getElementById('root');
   const subtitle = document.getElementById('subtitle');
-  const banner = document.getElementById('upgrade-banner-slot');
+  const banner = document.getElementById('permission-banner-slot');
   if (!root || !subtitle || !banner) return;
 
   const accessBanner = renderAccessBanner();
   banner.replaceChildren(...(accessBanner ? [accessBanner] : []));
 
   const visible = visiblePosts();
+  const dates = getWeekDates();
+  const range = `${dates[0]} – ${dates[dates.length - 1]} · UTC`;
 
   if (visible.length === 0) {
     subtitle.textContent = state.platformFilter
-      ? `No ${state.platformFilter} posts this week.`
-      : 'No scheduled posts this week.';
+      ? `No ${state.platformFilter} posts · ${range}`
+      : `No scheduled posts · ${range}`;
     root.replaceChildren(el('div', 'empty-state', "When you schedule posts, they'll appear here."));
     return;
   }
 
   subtitle.textContent =
     state.platformFilter !== null
-      ? `${visible.length} ${state.platformFilter} post${visible.length === 1 ? '' : 's'}`
-      : `${visible.length} scheduled post${visible.length === 1 ? '' : 's'}`;
+      ? `${visible.length} ${state.platformFilter} post${visible.length === 1 ? '' : 's'} · ${range}`
+      : `${visible.length} scheduled post${visible.length === 1 ? '' : 's'} · ${range}`;
 
-  const dates = getWeekDates();
-  const dayLabels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const dayLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
   const postsByDate = new Map<string, ScheduledPost[]>();
   for (const post of visible) {
-    const ts = post.scheduled_at ?? post.published_at ?? post.created_at;
+    const ts = utcIso(post.scheduled_at ?? post.published_at ?? post.created_at);
     if (!ts) continue;
     const date = ts.split('T')[0];
     if (!postsByDate.has(date)) postsByDate.set(date, []);
@@ -371,8 +413,9 @@ function renderCalendar() {
 
   const grid = el('div', 'week-grid');
   grid.append(el('div', 'header'));
-  for (let i = 0; i < 7; i++) {
-    grid.append(el('div', 'header', `${dayLabels[i]} ${dates[i].slice(5)}`));
+  for (const date of dates) {
+    const weekday = new Date(`${date}T00:00:00.000Z`).getUTCDay();
+    grid.append(el('div', 'header', `${dayLabels[weekday]} ${date.slice(5)}`));
   }
   grid.append(el('div', 'hour-label', 'All day'));
   for (const date of dates) {
@@ -394,7 +437,7 @@ function renderDrilldown() {
     return;
   }
 
-  const post = state.posts.find((p) => p.id === state.selectedPostId);
+  const post = state.posts.find(p => p.id === state.selectedPostId);
   if (!post) {
     state.selectedPostId = null;
     panel.classList.remove('open');
@@ -415,8 +458,8 @@ function renderDrilldown() {
   const fields: Array<[string, string]> = [
     ['Platform', post.platform],
     ['Status', post.status],
-    ['Scheduled for', post.scheduled_at ?? post.published_at ?? '—'],
-    ['Created', post.created_at],
+    ['Scheduled for (UTC)', utcLabel(post.scheduled_at ?? post.published_at)],
+    ['Created (UTC)', utcLabel(post.created_at)],
     ['External ID', post.external_post_id ?? '—'],
     ['Internal ID', post.id],
   ];
@@ -438,12 +481,57 @@ function renderDrilldown() {
     return row;
   });
 
-  panel.replaceChildren(close, heading, ...rows);
+  const control = renderRescheduleControl(post);
+  panel.replaceChildren(close, heading, ...rows, ...(control ? [control] : []));
   panel.classList.add('open');
   panel.setAttribute('aria-hidden', 'false');
   // Move focus into the panel so screen readers announce it and Escape works
   // even if the user dragged-and-dropped just before clicking a card.
   close.focus();
+}
+
+// Tap route for phones, where drag and drop doesn't work.
+function renderRescheduleControl(post: ScheduledPost): HTMLElement | null {
+  if (!state.canSchedule || !RESCHEDULABLE_STATUSES.includes(post.status.toLowerCase())) {
+    return null;
+  }
+  const current = post.scheduled_at ?? post.published_at ?? post.created_at;
+  const instant = utcIso(current);
+  if (!instant) return null;
+
+  const section = el('div', 'reschedule');
+  section.append(el('h3', 'reschedule-heading', 'Change date and time (UTC)'));
+
+  const dateLabel = el('label', undefined, 'Date') as HTMLLabelElement;
+  dateLabel.htmlFor = 'reschedule-date';
+  const date = document.createElement('input');
+  date.id = 'reschedule-date';
+  date.type = 'date';
+  date.value = instant.slice(0, 10);
+
+  const timeLabel = el('label', undefined, 'Time') as HTMLLabelElement;
+  timeLabel.htmlFor = 'reschedule-time';
+  const time = document.createElement('input');
+  time.id = 'reschedule-time';
+  time.type = 'time';
+  time.value = instant.slice(11, 16);
+
+  const save = document.createElement('button');
+  save.id = 'reschedule-save';
+  save.className = 'primary';
+  save.textContent = 'Save new time';
+  save.addEventListener('click', () => {
+    const next = new Date(`${date.value}T${time.value}:00.000Z`);
+    if (!date.value || !time.value || !Number.isFinite(next.getTime())) {
+      showError('Choose a date and time.');
+      return;
+    }
+    if (next.toISOString() === instant) return;
+    void reschedulePost(post, current, next.toISOString());
+  });
+
+  section.append(dateLabel, date, timeLabel, time, save);
+  return section;
 }
 
 // ─── Suggest next slot ────────────────────────────────────────────────
@@ -468,16 +556,17 @@ async function suggestNextSlot(platforms: string[]) {
     }
 
     const structured = result.structuredContent as
-      | { data?: { slots?: PostingSlot[] }; slots?: PostingSlot[] }
-      | undefined;
-    const text = result.content?.find((c) => c.type === 'text')?.text ?? '';
-    const parsed = structured ?? (() => {
-      try {
-        return JSON.parse(text) as { data?: { slots?: PostingSlot[] }; slots?: PostingSlot[] };
-      } catch {
-        return null;
-      }
-    })();
+      { data?: { slots?: PostingSlot[] }; slots?: PostingSlot[] } | undefined;
+    const text = result.content?.find(c => c.type === 'text')?.text ?? '';
+    const parsed =
+      structured ??
+      (() => {
+        try {
+          return JSON.parse(text) as { data?: { slots?: PostingSlot[] }; slots?: PostingSlot[] };
+        } catch {
+          return null;
+        }
+      })();
 
     const slots: PostingSlot[] = parsed?.data?.slots ?? parsed?.slots ?? [];
     const label = platforms.length === 1 ? platforms[0] : 'any platform';
@@ -487,22 +576,29 @@ async function suggestNextSlot(platforms: string[]) {
     }
 
     const slot = slots[0];
-    const date = slot.datetime.split('T')[0];
+    const instant = utcIso(slot.datetime);
+    if (!instant) {
+      showError('The suggested slot has an invalid time. Try another slot.');
+      return;
+    }
+    const date = instant.split('T')[0];
     const dates = getWeekDates();
     if (!dates.includes(date)) {
-      showToast(`Next ${slot.platform} slot: ${slot.datetime} (outside current week view).`);
+      showToast(`Next ${slot.platform} slot: ${utcLabel(instant)} (outside current week view).`);
       return;
     }
 
     state.suggestedSlot = { date, platform: slot.platform };
     renderCalendar();
-    showToast(`Suggested ${slot.platform} slot: ${slot.datetime}`);
+    showToast(`Suggested ${slot.platform} slot: ${utcLabel(instant)}`);
   } catch {
     showError('Failed to find a slot. Please retry.');
   }
 }
 
 // ─── Drag-drop reschedule ─────────────────────────────────────────────
+
+const RESCHEDULABLE_STATUSES = ['pending', 'scheduled', 'draft'];
 
 let draggingPostId: string | null = null;
 
@@ -540,24 +636,31 @@ async function onSlotDrop(ev: DragEvent) {
   const postId = ev.dataTransfer?.getData('text/plain') ?? draggingPostId;
   if (!postId || !newDate) return;
 
-  const post = state.posts.find((p) => p.id === postId);
+  const post = state.posts.find(p => p.id === postId);
   if (!post) return;
-  if (!['pending', 'scheduled', 'draft'].includes(post.status.toLowerCase())) {
+  if (!RESCHEDULABLE_STATUSES.includes(post.status.toLowerCase())) {
     showError(`A ${post.status} post cannot be rescheduled.`);
     return;
   }
 
   const oldScheduledAt = post.scheduled_at ?? post.published_at ?? post.created_at;
-  const oldDate = oldScheduledAt?.split('T')[0];
+  const oldInstant = utcIso(oldScheduledAt);
+  if (!oldInstant) {
+    showError('This post has an invalid schedule time. Refresh the calendar.');
+    return;
+  }
+  const oldDate = oldInstant.split('T')[0];
   if (oldDate === newDate) return;
 
-  const time = oldScheduledAt && oldScheduledAt.includes('T')
-    ? oldScheduledAt.split('T')[1]
-    : '12:00:00.000Z';
-  const newScheduledAt = `${newDate}T${time}`;
+  const time = oldInstant.split('T')[1];
+  await reschedulePost(post, oldScheduledAt, `${newDate}T${time}`);
+}
 
+async function reschedulePost(post: ScheduledPost, oldScheduledAt: string, newScheduledAt: string) {
+  const postId = post.id;
   post.scheduled_at = newScheduledAt;
   renderCalendar();
+  renderDrilldown();
 
   try {
     const result = await app.callServerTool({
@@ -577,12 +680,12 @@ async function onSlotDrop(ev: DragEvent) {
       return;
     }
     if ((result as { isError?: boolean }).isError) {
-      const text = result.content?.find((c) => c.type === 'text')?.text ?? 'Reschedule failed.';
+      const text = result.content?.find(c => c.type === 'text')?.text ?? 'Reschedule failed.';
       revertPost(postId, oldScheduledAt);
       showError(text);
       return;
     }
-    showToast(`Rescheduled to ${newDate}.`);
+    showToast(`Rescheduled to ${utcLabel(newScheduledAt)}.`);
   } catch {
     revertPost(postId, oldScheduledAt);
     showError('Reschedule failed. Please refresh and retry.');
@@ -590,10 +693,11 @@ async function onSlotDrop(ev: DragEvent) {
 }
 
 function revertPost(postId: string, oldScheduledAt: string | null) {
-  const post = state.posts.find((p) => p.id === postId);
+  const post = state.posts.find(p => p.id === postId);
   if (!post) return;
   post.scheduled_at = oldScheduledAt;
   renderCalendar();
+  renderDrilldown();
 }
 
 // ─── Toast / error UI ─────────────────────────────────────────────────
@@ -655,7 +759,7 @@ function ensureBackdropHandler() {
   if (backdropHandlerAttached) return;
   const backdrop = document.getElementById('modal-backdrop');
   if (!backdrop) return;
-  backdrop.addEventListener('click', (ev) => {
+  backdrop.addEventListener('click', ev => {
     if (ev.target === backdrop && !state.modal.submitting) {
       closeQuickCreate();
     }
@@ -679,7 +783,7 @@ function renderModal() {
 
   const headingId = 'modal-heading';
   modal.setAttribute('aria-labelledby', headingId);
-  const heading = el('h2', undefined, `Schedule post for ${state.modal.date}`);
+  const heading = el('h2', undefined, `Schedule post for ${state.modal.date} UTC`);
   heading.id = headingId;
 
   // Platform select
@@ -719,7 +823,7 @@ function renderModal() {
 
   // Time picker
   const timeRow = el('div', 'modal-row');
-  timeRow.append(el('label', undefined, 'Time (24h, local)'));
+  timeRow.append(el('label', undefined, 'Time (24h, UTC)'));
   const timeInput = document.createElement('input');
   timeInput.type = 'time';
   timeInput.value = state.modal.time;
@@ -769,6 +873,11 @@ function updateCharCount() {
   const limit = PLATFORM_CHAR_LIMITS[state.modal.platform] ?? 5000;
   node.textContent = `${state.modal.caption.length} / ${limit}`;
   node.classList.toggle('over', state.modal.caption.length > limit);
+  const saveButton = document.querySelector<HTMLButtonElement>('#modal button.primary');
+  if (saveButton) {
+    saveButton.disabled =
+      state.modal.submitting || !state.modal.caption.trim() || state.modal.caption.length > limit;
+  }
 }
 
 async function submitQuickCreate() {
@@ -784,7 +893,7 @@ async function submitQuickCreate() {
     return;
   }
 
-  const picked = new Date(`${state.modal.date}T${state.modal.time}`);
+  const picked = new Date(`${state.modal.date}T${state.modal.time}:00.000Z`);
   if (Number.isNaN(picked.getTime()) || picked.getTime() < Date.now()) {
     state.modal.error = 'Schedule time must be in the future.';
     renderModal();
@@ -816,8 +925,7 @@ async function submitQuickCreate() {
       return;
     }
     if ((result as { isError?: boolean }).isError) {
-      const text =
-        result.content?.find((c) => c.type === 'text')?.text ?? 'Failed to schedule post.';
+      const text = result.content?.find(c => c.type === 'text')?.text ?? 'Failed to schedule post.';
       state.modal.submitting = false;
       state.modal.error = text;
       renderModal();
@@ -825,7 +933,7 @@ async function submitQuickCreate() {
     }
 
     closeQuickCreate();
-    showToast(`Scheduled for ${state.modal.date} ${state.modal.time}.`);
+    showToast(`Scheduled for ${utcLabel(scheduleAt)}.`);
     void refreshCalendar();
   } catch {
     state.modal.submitting = false;

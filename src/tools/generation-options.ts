@@ -54,7 +54,7 @@ export function registerGenerationOptionsTools(server: McpServer): void {
       if (error || !data?.success || !parsed.success) {
         return toolError(
           'upstream_error',
-          'Current image pricing is unavailable. Do not use a remembered price or generate until this check succeeds.'
+          'Current image credit estimates are unavailable. Do not use remembered estimates or generate until this check succeeds.'
         );
       }
       return {

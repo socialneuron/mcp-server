@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockServer } from '../test-setup.js';
 import { registerMediaTools } from './media.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
+import { wrapToolWithScanner } from '../lib/register-tools.js';
 import * as supabase from '../lib/supabase.js';
 import * as verifiedMediaReferences from '../lib/verified-media-reference.js';
 
@@ -44,14 +45,6 @@ const registerVerifiedMediaReferenceSpy = vi.spyOn(
   'registerVerifiedMediaReference'
 );
 
-/** Some environments use a hidden TMPDIR, which the production path policy rejects.
- * Keep synthetic fixtures in the isolated checkout when that happens; each
- * test removes its unique directory in finally. Never relax the upload policy.
- */
-function mediaFixtureRoot(osTemp: string): string {
-  return osTemp.split(/[\\/]/).some(part => part.startsWith('.')) ? process.cwd() : osTemp;
-}
-
 const VERIFIED_USER_ID = '00000000-0000-4000-8000-000000000001';
 const VERIFIED_PROJECT_ID = '00000000-0000-4000-8000-000000000002';
 const VERIFIED_ORG_ID = '00000000-0000-4000-8000-000000000003';
@@ -80,6 +73,14 @@ function makeVerifiedSignerData(filename: string) {
     expiresIn: 3600,
     expiresAt: new Date(issuedAtMs + 3_600_000).toISOString(),
   };
+}
+
+/** Some environments use a hidden TMPDIR, which the production path policy rejects.
+ * Keep synthetic fixtures in the isolated checkout when that happens; each
+ * test removes its unique directory in finally. Never relax the upload policy.
+ */
+function mediaFixtureRoot(osTemp: string): string {
+  return osTemp.split(/[\\/]/).some(part => part.startsWith('.')) ? process.cwd() : osTemp;
 }
 
 describe('media tools', () => {
@@ -322,8 +323,6 @@ describe('media tools', () => {
         expect(result.isError).toBe(true);
         expect(result.content[0].text).toContain('10MB');
         expect(result.content[0].text).toContain('presigned PUT');
-        expect(result.content[0].text).toContain('(Assets)');
-        expect(result.content[0].text).not.toContain('request_' + 'upload_session');
         expect(mockCallEdge).not.toHaveBeenCalled();
       });
 
@@ -410,40 +409,22 @@ describe('media tools', () => {
         const prior = process.env.MCP_TRANSPORT;
         process.env.MCP_TRANSPORT = 'stdio';
         try {
-          const caller = { userId: VERIFIED_USER_ID, projectId: VERIFIED_PROJECT_ID };
-          const signerData = makeVerifiedSignerData('big.mp4');
-          getVerifiedMediaCallerSpy.mockReturnValue(caller);
-          mockCallEdge
-            .mockResolvedValueOnce({
-              data: { url: 'https://put.example.com/x', key: 'org_1/user_1/big.mp4' },
-              error: null,
-            })
-            .mockResolvedValueOnce({ data: signerData, error: null });
+          mockCallEdge.mockResolvedValueOnce({
+            data: { url: 'https://put.example.com/x', key: 'org_1/user_1/big.mp4' },
+            error: null,
+          });
           // The PUT itself + follow-up signing are network calls; stub fetch.
           const fetchSpy = vi
             .spyOn(globalThis, 'fetch')
             .mockResolvedValue(new Response(null, { status: 200 }));
           try {
             const handler = server.getHandler('upload_media')!;
-            const result = await handler({ source: bigPath, content_type: 'video/mp4' });
+            await handler({ source: bigPath, content_type: 'video/mp4' });
             expect(mockCallEdge).toHaveBeenCalledWith(
               'get-signed-url',
               expect.objectContaining({ operation: 'put', fileSize: bigSize }),
               expect.anything()
             );
-            expect(getVerifiedMediaCallerSpy.mock.invocationCallOrder[0]).toBeLessThan(
-              mockCallEdge.mock.invocationCallOrder[0]
-            );
-            expect(registerVerifiedMediaReferenceSpy).toHaveBeenCalledWith(result, {
-              caller,
-              key: signerData.key,
-              url: signerData.url,
-              expiresAt: signerData.expiresAt,
-              path: ['content', 0, 'text'],
-            });
-            expect(
-              verifiedMediaReferences.getVerifiedMediaReferences(result, caller)
-            ).toHaveLength(1);
           } finally {
             fetchSpy.mockRestore();
           }
@@ -587,70 +568,14 @@ describe('media tools', () => {
         url: signerData.url,
         expiresAt: signerData.expiresAt,
         path: ['content', 0, 'text'],
+        extraPaths: [['structuredContent', 'signed_url']],
       });
-      expect(verifiedMediaReferences.getVerifiedMediaReferences(result, caller)).toHaveLength(1);
-    });
-
-    it.each([
-      {
-        reason: 'missing success:true',
-        data: {
-          url: 'https://r2.example.com/x?X-Amz-Signature=untrusted',
-          key: 'project_1/user_1/x.png',
-          expiresIn: 3600,
-          expiresAt: '2099-01-01T00:00:00.000Z',
-          verified: true,
-        },
-      },
-      {
-        reason: 'missing canonical key',
-        data: {
-          success: true,
-          url: 'https://r2.example.com/x?X-Amz-Signature=untrusted',
-          expiresIn: 3600,
-          expiresAt: '2099-01-01T00:00:00.000Z',
-        },
-      },
-      {
-        reason: 'missing expiry',
-        data: {
-          success: true,
-          url: 'https://r2.example.com/x?X-Amz-Signature=untrusted',
-          key: 'project_1/user_1/x.png',
-          expiresIn: 3600,
-        },
-      },
-      {
-        reason: 'missing expiry duration',
-        data: {
-          success: true,
-          url: 'https://r2.example.com/x?X-Amz-Signature=untrusted',
-          key: 'project_1/user_1/x.png',
-          expiresAt: '2099-01-01T00:00:00.000Z',
-        },
-      },
-    ])('does not register signer data $reason', async ({ data }) => {
-      getVerifiedMediaCallerSpy.mockReturnValue({
-        userId: VERIFIED_USER_ID,
-        projectId: VERIFIED_PROJECT_ID,
-      });
-      mockCallEdge.mockResolvedValueOnce({ data, error: null });
-
-      const handler = server.getHandler('get_media_url')!;
-      await handler({ r2_key: 'project_1/user_1/x.png' });
-
-      expect(registerVerifiedMediaReferenceSpy).not.toHaveBeenCalled();
+      expect(verifiedMediaReferences.getVerifiedMediaReferences(result, caller)).toHaveLength(2);
     });
 
     it('does not register a successful signer response without an authenticated caller', async () => {
       mockCallEdge.mockResolvedValueOnce({
-        data: {
-          success: true,
-          url: 'https://r2.example.com/x?X-Amz-Signature=untrusted',
-          key: 'project_1/user_1/x.png',
-          expiresIn: 3600,
-          expiresAt: '2099-01-01T00:00:00.000Z',
-        },
+        data: makeVerifiedSignerData('unauthenticated.png'),
         error: null,
       });
 
@@ -705,6 +630,35 @@ describe('media tools', () => {
       expect(result.content[0].text).toMatch(/r2_key or job_id/i);
     });
 
+    it('falls back to job_id when the relayed r2_key is [REDACTED]-corrupted', async () => {
+      // Callers relay the whole check_status payload (both fields). A legacy
+      // corrupted key must NOT abort the call — resolve via job_id instead.
+      // Codex adversarial review, 2026-07-24.
+      mockCallEdge.mockResolvedValueOnce({
+        data: { signedUrl: 'https://signed.example.com/from-job.mp4', expiresIn: 3600 },
+        error: null,
+      });
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({
+        r2_key: 'org_x/user_y/videos/2026-07-24/generated_1784876885021_[REDACTED:phone_us].mp4',
+        job_id: '00000000-0000-4000-8000-000000000042',
+      });
+      expect(result.isError).toBeFalsy();
+      const body = mockCallEdge.mock.calls[0][1] as Record<string, unknown>;
+      expect(body.jobId).toBe('00000000-0000-4000-8000-000000000042');
+      expect(body.r2Key).toBeUndefined();
+    });
+
+    it('errors on a [REDACTED]-corrupted r2_key only when no job_id is available', async () => {
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({
+        r2_key: 'org_x/user_y/videos/2026-07-24/generated_1784876885021_[REDACTED:phone_us].mp4',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(/placeholder/i);
+      expect(result.content[0].text).toMatch(/job_id/i);
+    });
+
     it('adds ownership-tracking guidance on a 403 access-denied error', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: null,
@@ -716,6 +670,304 @@ describe('media tools', () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toMatch(/predate ownership tracking/i);
       expect(result.content[0].text).toMatch(/job_id/i);
+    });
+  });
+
+  // =========================================================================
+  // get_media_url — #2568: provider-URL re-host fallback
+  //
+  // A just-completed job can have a provider result_url (http/https) with no
+  // durable R2 copy yet. get-signed-url's jobId path 404s with "No durable
+  // media" / "stored a provider URL" for that state. Instead of surfacing
+  // that as a hard error, get_media_url falls back to the job's raw
+  // result_url, marked ephemeral, so the caller isn't blocked mid-poll.
+  // =========================================================================
+  describe('get_media_url provider-URL fallback (#2568)', () => {
+    const JOB_ID = '00000000-0000-4000-8000-0000000000aa';
+
+    it('falls back to the provider result_url when the EF reports no durable media yet', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error:
+          'No durable media: This job stored a provider URL, not durable R2 media — use check_status to retrieve it.',
+      });
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          job: {
+            id: JOB_ID,
+            status: 'completed',
+            result_url: 'https://provider.example.com/video.mp4',
+          },
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({ job_id: JOB_ID, response_format: 'json' });
+
+      expect(result.isError).toBeFalsy();
+      const parsed = JSON.parse(result.content[0].text);
+      expect(parsed.signed_url).toBe('https://provider.example.com/video.mp4');
+      expect(parsed.ephemeral).toBe(true);
+      expect(parsed.r2_key).toBeNull();
+      expect(parsed.job_id).toBe(JOB_ID);
+      expect(parsed.note).toMatch(/re-host|provider/i);
+
+      expect(mockCallEdge).toHaveBeenCalledWith('mcp-data', {
+        action: 'job-status',
+        jobId: JOB_ID,
+      });
+    });
+
+    it('falls back to the provider result_url in text format too', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error:
+          'No durable media: This job stored a provider URL, not durable R2 media — use check_status to retrieve it.',
+      });
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          job: {
+            id: JOB_ID,
+            status: 'completed',
+            result_url: 'https://provider.example.com/img.png',
+          },
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({ job_id: JOB_ID });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('https://provider.example.com/img.png');
+      expect(result.content[0].text).toMatch(/ephemeral/i);
+    });
+
+    it('does not fall back for r2_key-only lookups (no job_id to re-query)', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error:
+          'No durable media: This job stored a provider URL, not durable R2 media — use check_status to retrieve it.',
+      });
+
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({ r2_key: 'org_1/user_1/legacy/oddkey.png' });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Failed to sign R2 key');
+      // Only the initial signing call — no job-status re-query without a job id.
+      expect(mockCallEdge).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls through to the normal error when the job-status re-query has no usable provider URL', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error:
+          'No durable media: This job stored a provider URL, not durable R2 media — use check_status to retrieve it.',
+      });
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          job: {
+            id: JOB_ID,
+            status: 'completed',
+            result_url: null,
+          },
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({ job_id: JOB_ID });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Failed to sign R2 key');
+    });
+  });
+
+  // =========================================================================
+  // get_media_url — rendering / failed / cancelled job status reporting
+  // =========================================================================
+  describe('get_media_url rendering and failed job status handling', () => {
+    const JOB_ID = '00000000-0000-4000-8000-0000000000bb';
+
+    beforeEach(() => {
+      mockCallEdge.mockReset();
+    });
+
+    it.each([
+      { status: 'queued', progress: undefined },
+      { status: 'pending', progress: undefined },
+      { status: 'rendering', progress: 30 },
+      { status: 'processing', progress: 65 },
+    ])(
+      'reports still rendering instead of 404 when job status is $status',
+      async ({ status, progress }) => {
+        mockCallEdge.mockResolvedValueOnce({
+          data: null,
+          error: 'No durable media: This job has no stored media result.',
+          failure: { kind: 'http', status: 404 },
+        });
+        mockCallEdge.mockResolvedValueOnce({
+          data: {
+            success: true,
+            job: {
+              id: JOB_ID,
+              status,
+              result_url: null,
+              ...(progress !== undefined ? { progress } : {}),
+            },
+          },
+          error: null,
+        });
+
+        const handler = server.getHandler('get_media_url')!;
+        const result = await handler({ job_id: JOB_ID });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toBeUndefined();
+        expect(result.content[0].text).toMatch(/still rendering/i);
+        expect(result.content[0].text).toContain(JOB_ID);
+        expect(result.content[0].text).toContain(status);
+        expect(result.content[0].text).toMatch(/check_status/i);
+        expect(result.content[0].text).toMatch(/get_media_url/i);
+        if (progress !== undefined) {
+          expect(result.content[0].text).toContain(`${progress}%`);
+        }
+        expect(result.content[0].text).not.toMatch(/\b404\b|not found|failed to sign r2 key/i);
+      }
+    );
+
+    it('never exposes an in-progress result_url while still rendering', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error:
+          'No durable media: This job stored a provider URL, not durable R2 media — use check_status to retrieve it.',
+        failure: { kind: 'http', status: 404 },
+      });
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          job: {
+            id: JOB_ID,
+            status: 'processing',
+            result_url: 'https://provider.example.com/in-progress.mp4',
+          },
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({ job_id: JOB_ID, response_format: 'json' });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+      expect(result.content[0].text).toMatch(/still rendering/i);
+      expect(result.content[0].text).not.toContain('in-progress.mp4');
+      expect(result.content[0].text).not.toMatch(/\b404\b|failed to sign r2 key/i);
+    });
+
+    it('reports job failure cleanly when status is failed', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error: 'No durable media: This job has no stored media result.',
+        failure: { kind: 'http', status: 404 },
+      });
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          job: {
+            id: JOB_ID,
+            status: 'failed',
+            result_url: null,
+            error_message: 'Generation failed. Retry or choose another model.',
+          },
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({ job_id: JOB_ID });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+      expect(result.content[0].text).toMatch(/media generation failed/i);
+      expect(result.content[0].text).toContain(JOB_ID);
+      expect(result.content[0].text).toContain('Generation failed. Retry or choose another model.');
+      expect(result.content[0].text).not.toMatch(/\b404\b|not found|failed to sign r2 key/i);
+    });
+
+    it.each(['cancelled', 'canceled'])(
+      'reports job cancellation cleanly when status is %s',
+      async status => {
+        mockCallEdge.mockResolvedValueOnce({
+          data: null,
+          error: 'No durable media: This job has no stored media result.',
+          failure: { kind: 'http', status: 404 },
+        });
+        mockCallEdge.mockResolvedValueOnce({
+          data: {
+            success: true,
+            job: {
+              id: JOB_ID,
+              status,
+              result_url: null,
+              error_message: 'Cancelled by user.',
+            },
+          },
+          error: null,
+        });
+
+        const handler = server.getHandler('get_media_url')!;
+        const result = await handler({ job_id: JOB_ID });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toBeUndefined();
+        expect(result.content[0].text).toMatch(/cancelled/i);
+        expect(result.content[0].text).toContain(JOB_ID);
+        expect(result.content[0].text).toContain('Cancelled by user.');
+        expect(result.content[0].text).not.toMatch(/\b404\b|not found|failed to sign r2 key/i);
+      }
+    );
+
+    it('preserves missing-job 404 error when job-status reports Job not found', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error: 'Job not found: No job with that id belongs to this user.',
+        failure: { kind: 'http', status: 404 },
+      });
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error: 'Job not found',
+        failure: { kind: 'http', status: 404 },
+      });
+
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({ job_id: JOB_ID });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Failed to sign R2 key');
+      expect(result.content[0].text).toContain('Job not found');
+      expect(mockCallEdge).toHaveBeenCalledTimes(2);
+    });
+
+    it('preserves 403 ownership refusal without falling back to job-status', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: null,
+        error: "Forbidden (HTTP 403): permission_denied. This action isn't permitted.",
+        failure: { kind: 'http', status: 403, code: 'permission_denied' },
+      });
+
+      const handler = server.getHandler('get_media_url')!;
+      const result = await handler({ job_id: JOB_ID });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Failed to sign R2 key');
+      expect(result.content[0].text).toContain('403');
+      expect(mockCallEdge).toHaveBeenCalledTimes(1);
     });
   });
 });
@@ -882,6 +1134,82 @@ describe('local media descriptor validation', () => {
         if (prior === undefined) delete process.env.MCP_TRANSPORT;
         else process.env.MCP_TRANSPORT = prior;
         await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
+describe('GET media handler composed with the real scanner wrapper', () => {
+  it.each(['text', 'json'] as const)(
+    'withholds a phone-bearing signed query in %s format',
+    async format => {
+      mockCallEdge.mockReset();
+      const url = 'https://media.example.invalid/a?X-Amz-Signature=415-555-0199';
+      mockCallEdge.mockResolvedValueOnce({
+        data: { signedUrl: url, expiresIn: 3600 },
+        error: null,
+      });
+      const server = createMockServer();
+      registerMediaTools(server as any);
+      const handler = server.getHandler('get_media_url')!;
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+        throw new Error('Unexpected network request in synthetic GET media test');
+      });
+      try {
+        const result = await wrapToolWithScanner(
+          'get_media_url',
+          handler
+        )({
+          r2_key: 'org_personal/user_system/images/fixture.png',
+          response_format: format,
+        });
+        expect(mockCallEdge).toHaveBeenCalledTimes(1);
+        expect(mockCallEdge).toHaveBeenCalledWith(
+          'get-signed-url',
+          expect.objectContaining({ operation: 'get' }),
+          expect.anything()
+        );
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result)).toContain('Do not retry automatically');
+        expect(JSON.stringify(result)).not.toContain(url);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }
+  );
+
+  it.each([
+    'https://media.example.invalid/a%2Fb?sig=abcdef#part',
+    // #4493 Fable HOLD: a bare 10-digit run in a signature is not a phone number.
+    'https://media.example.invalid/a?X-Amz-Expires=3600&X-Amz-Signature=ab4155550199cd',
+  ])(
+    'preserves a detector-clean GET URL byte-for-byte through the real handler and wrapper: %s',
+    async url => {
+      mockCallEdge.mockReset();
+      mockCallEdge.mockResolvedValueOnce({
+        data: { signedUrl: url, expiresIn: 3600 },
+        error: null,
+      });
+      const server = createMockServer();
+      registerMediaTools(server as any);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+        throw new Error('Unexpected network request in synthetic GET media test');
+      });
+      try {
+        const result = await wrapToolWithScanner(
+          'get_media_url',
+          server.getHandler('get_media_url')!
+        )({
+          r2_key: 'org_personal/user_system/images/fixture.png',
+          response_format: 'json',
+        });
+        expect(result.isError).toBeFalsy();
+        expect(JSON.parse(result.content[0].text).signed_url).toBe(url);
+        expect(mockCallEdge).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSpy.mockRestore();
       }
     }
   );

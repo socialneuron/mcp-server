@@ -59,7 +59,7 @@ export function registerYouTubeAnalyticsTools(server: McpServer): void {
         .uuid()
         .optional()
         .describe(
-          'Exact YouTube connected-account ID from list_connections. Optional when exactly ' +
+          'Exact YouTube connected-account ID from list_connected_accounts. Optional when exactly ' +
             'one active YouTube account is bound to the resolved project — auto-resolved. ' +
             'Required (with a clear list of candidates) when the project has multiple ' +
             'YouTube accounts.'

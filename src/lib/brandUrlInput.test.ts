@@ -1,8 +1,9 @@
 /**
  * mcp-server/src/lib/brandUrlInput.ts — Node-twin unit tests.
  *
- * Mirrors the frontend twin's test coverage, since the two implementations
- * must stay in sync (see the file header comment for the maintenance rule).
+ * Ported from the monorepo SSOT (lib/brandUrlInput.ts) — mirrors its test
+ * coverage since the two implementations must stay in sync (see the file
+ * header comment for the twin-maintenance rule).
  */
 import { describe, it, expect } from 'vitest';
 import { normalizeBrandUrlInput, BRAND_INPUT_PLATFORMS } from './brandUrlInput.js';
@@ -24,18 +25,18 @@ describe('normalizeBrandUrlInput (mcp-server twin)', () => {
   });
 
   it('does NOT synthesize a URL from a bare handle (no dot, no scheme)', () => {
-    const result = normalizeBrandUrlInput('acmefoods');
+    const result = normalizeBrandUrlInput('littleworldloops');
     expect(result.url).toBeNull();
-    expect(result.handle).toBe('acmefoods');
+    expect(result.handle).toBe('littleworldloops');
     expect(result.ambiguous).toBe(true);
   });
 
   it('does NOT trust a scheme guessed onto a bare handle (LLM self-prepend case)', () => {
     // The scenario this whole fix exists for: the tool's zod schema used to
     // force the calling agent to guess a scheme before ever reaching us.
-    const result = normalizeBrandUrlInput('https://acmefoods');
+    const result = normalizeBrandUrlInput('https://littleworldloops');
     expect(result.url).toBeNull();
-    expect(result.handle).toBe('acmefoods');
+    expect(result.handle).toBe('littleworldloops');
     expect(result.ambiguous).toBe(true);
   });
 
@@ -44,16 +45,16 @@ describe('normalizeBrandUrlInput (mcp-server twin)', () => {
   // while an ideographic-dot-separated IDN is a REAL two-label domain.
   it('demotes trailing-dot handles (ASCII + Unicode variants, bare + scheme forms)', () => {
     for (const input of [
-      'acmefoods.',
-      'acmefoods。',
-      'https://acmefoods.',
-      'https://acmefoods。',
-      'https://acmefoods．',
-      'https://acmefoods｡',
+      'littleworldloops.',
+      'littleworldloops。',
+      'https://littleworldloops.',
+      'https://littleworldloops。',
+      'https://littleworldloops．',
+      'https://littleworldloops｡',
     ]) {
       const result = normalizeBrandUrlInput(input);
       expect(result.url).toBeNull();
-      expect(result.handle).toBe('acmefoods');
+      expect(result.handle).toBe('littleworldloops');
       expect(result.ambiguous).toBe(true);
     }
   });

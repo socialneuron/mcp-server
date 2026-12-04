@@ -227,7 +227,7 @@ Steps:
 5. Call \`get_best_posting_times\` for scheduling optimization
 
 Deliver a report covering:
-- **Account health** — credits remaining, plan tier, usage patterns
+- **Account health** — credits remaining, capabilities, usage patterns
 - **Performance summary** — posts published, total engagement, trends
 - **Top performers** — what's working and why
 - **Underperformers** — what's not working and why

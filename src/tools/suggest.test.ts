@@ -50,6 +50,75 @@ describe('suggest tools', () => {
       expect(text).toContain('Data Quality:');
     });
 
+    it('never surfaces taxonomy catch-all hooks as suggestions (2026-07-23 dogfood: "Other" @ 90% confidence)', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          insights: [
+            {
+              insight_type: 'winning_hooks',
+              insight_data: {
+                hooks: ['Other', 'unknown', 'The real reason your posts flop'],
+                platform: 'instagram',
+              },
+              confidence_score: 0.9,
+              generated_at: '2026-07-23T10:00:00Z',
+            },
+          ],
+          recentContent: [],
+          swipeItems: [],
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('suggest_next_content')!;
+      const result = await handler({ count: 5, response_format: 'json' });
+      const parsed = JSON.parse(result.content[0].text);
+      const topics = (parsed.data.suggestions as Array<{ topic: string }>).map(s => s.topic);
+      expect(topics.some(t => /winning hook: "Other"/i.test(t))).toBe(false);
+      expect(topics.some(t => /winning hook: "unknown"/i.test(t))).toBe(false);
+      expect(topics.some(t => t.includes('The real reason your posts flop'))).toBe(true);
+    });
+
+    it('skips nullish hook entries without aborting suggestion generation', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          insights: [
+            {
+              insight_type: 'winning_hooks',
+              insight_data: {
+                hooks: [
+                  'First valid hook',
+                  'Other',
+                  null,
+                  undefined,
+                  { text: 'Second valid hook' },
+                ],
+                platform: 'instagram',
+              },
+              confidence_score: 0.9,
+              generated_at: '2026-07-24T10:00:00Z',
+            },
+          ],
+          recentContent: [],
+          swipeItems: [],
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('suggest_next_content')!;
+      const result = await handler({ count: 5, response_format: 'json' });
+      expect(result.isError).not.toBe(true);
+
+      const parsed = JSON.parse(result.content[0].text);
+      const hooks = (parsed.data.suggestions as Array<{ suggested_hook: string }>).map(
+        s => s.suggested_hook
+      );
+      expect(hooks).toContain('First valid hook');
+      expect(hooks).toContain('Second valid hook');
+    });
+
     it('returns JSON format', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: { success: true, insights: [], recentContent: [], swipeItems: [] },

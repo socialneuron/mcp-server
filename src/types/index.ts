@@ -11,14 +11,7 @@ export type ContentType = 'script' | 'caption' | 'blog' | 'hook' | 'generation';
 
 /** Video generation model identifiers (matches kie-video-generate MODEL_CONFIG). */
 export type VideoModel =
-  | 'veo3-fast'
-  | 'veo3-quality'
-  | 'runway-aleph'
-  | 'sora2'
-  | 'sora2-pro'
-  | 'kling'
-  | 'luma'
-  | 'midjourney-video';
+  'veo3-fast' | 'veo3-quality' | 'runway-aleph' | 'kling' | 'luma' | 'midjourney-video';
 
 /** Image generation model identifiers (matches kie-image-generate MODEL_CONFIG). */
 export type ImageModel =
@@ -57,20 +50,6 @@ export interface GenerateVideoResponse {
   model: string;
   estimatedTime: number;
   creditsDeducted: number;
-}
-
-/** Generation-start response from the kie-music-generate Edge Function. */
-export interface GenerateMusicResponse {
-  taskId: string;
-  asyncJobId: string | null;
-  /** Compatibility alias for asyncJobId. */
-  jobId?: string | null;
-  status: string;
-  model: string;
-  estimatedTime: number;
-  creditsDeducted: number;
-  /** Canonical alias for creditsDeducted. */
-  credits_used?: number;
 }
 
 export interface GenerateImageResponse {
@@ -181,6 +160,14 @@ export interface ResponseEnvelope<T> {
   data: T;
 }
 
+/**
+ * Per-platform AI-disclosure receipt — the Article 50 provenance record the
+ * EF persists on the posts row, surfaced verbatim in the response so callers
+ * can verify what was disclosed without reading the post back.
+ * `aiDisclosureAdded` (kept for backwards compat) only reports whether the
+ * caption label was APPENDED — false also means "already present" or
+ * "disclosed via the platform-native flag instead".
+ */
 export interface AiDisclosureReceipt {
   schema_version: number;
   policy_version: string;
@@ -191,6 +178,10 @@ export interface AiDisclosureReceipt {
     native_flag_name: string | null;
     native_flag_value: boolean | null;
     caption_disclosure_added: boolean;
+    // Which visible-label decision was made. 'delegated-to-user' means
+    // neither the caption nor the native flag reached the platform (TikTok
+    // inbox video) — the receipt renderer must say the user has to add the
+    // platform's own AI label manually, not "already present / opted out".
     caption_label_decision?:
       'caption-applied' | 'suppressed-native-covers' | 'delegated-to-user' | null;
   };
@@ -227,9 +218,17 @@ export interface ConnectedAccount {
   expires_at?: string | null;
   has_refresh_token?: boolean;
   project_id?: string | null;
+  /** 'bridge' = Composio-managed connection; 'native' = first-party OAuth. */
   connection_rail?: 'bridge' | 'native';
+  /**
+   * True when a bridge connection can move to the native rail by
+   * reconnecting (start_platform_connection → wait_for_connection).
+   * Informational — the bridge keeps working until the user reconnects.
+   */
   upgrade_available?: boolean;
 }
+
+export type AnalyticsMetric = 'views' | 'likes' | 'comments' | 'shares';
 
 export interface AnalyticsSummary {
   platform: string | null;
@@ -237,6 +236,12 @@ export interface AnalyticsSummary {
   totalEngagement: number;
   postCount: number;
   posts: AnalyticsPost[];
+  measurement_basis?: 'latest_cumulative_snapshots_by_capture_window';
+  /** Coverage of metrics on returned posts, not platform or publication-cohort coverage. */
+  metric_coverage?: 'empty' | 'partial' | 'complete';
+  missing_metric_counts?: Record<AnalyticsMetric, number>;
+  total_views_partial?: boolean;
+  total_engagement_partial?: boolean;
 }
 
 export interface AnalyticsPost {
@@ -245,7 +250,12 @@ export interface AnalyticsPost {
   title: string | null;
   views: number;
   engagement: number;
+  /** Legacy field; falls back to capture time when publication time is unavailable. */
   posted_at: string;
+  captured_at?: string;
+  published_at?: string | null;
+  /** Numeric compatibility fields use zero for missing values; these metrics are unknown. */
+  missing_metrics?: AnalyticsMetric[];
   content_type?: string | null;
   model_used?: string | null;
 }
@@ -268,6 +278,10 @@ export interface PostRecord {
   published_at: string | null;
   scheduled_at: string | null;
   created_at: string;
+  /** Instagram first comment outcome, when one was requested (#4524). */
+  first_comment_status?: 'posted' | 'truncated' | 'failed';
+  /** Fixed failure code, only when first_comment_status is 'failed'. */
+  first_comment_error_code?: 'rate_limited' | 'permission' | 'not_found' | 'network' | 'unknown';
 }
 
 export interface BestPostingTime {
@@ -375,6 +389,10 @@ export interface ContentPlan {
     ideation_context?: Record<string, unknown>;
     loop_summary?: Record<string, unknown>;
     project_id?: string;
+    /** Set when source_url was given: whether any of its content reached the plan prompt. */
+    source_used?: boolean;
+    /** Why source_url contributed nothing (for example, YouTube links are not supported). */
+    source_error?: string;
   };
   insights_applied?: {
     top_hooks: string[];

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Social Neuron — Upload files</title>
+    <style>
+      /* Host tokens take precedence; fallbacks are the repository index.css tokens. */
+      :root {
+        color-scheme: light dark;
+        --sn-background: light-dark(hsl(0 0% 100%), hsl(220 10% 5%));
+        --sn-foreground: light-dark(hsl(0 0% 11%), hsl(0 0% 98%));
+        --sn-muted: light-dark(hsl(0 0% 42%), hsl(0 0% 65%));
+        --sn-border: light-dark(hsl(0 0% 90%), hsl(220 6% 16%));
+        --sn-primary: light-dark(hsl(155 84% 27%), hsl(155 84% 45%));
+        --sn-radius: 0.625rem;
+        font-family: var(--font-sans, Manrope, ui-sans-serif, system-ui, sans-serif);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 24px;
+        background: var(--color-background-primary, var(--sn-background));
+        color: var(--color-text-primary, var(--sn-foreground));
+        font-size: 14px;
+        line-height: 1.5;
+      }
+      h1 {
+        font-size: 20px;
+        line-height: 1.2;
+        margin: 0 0 8px;
+        letter-spacing: -0.02em;
+      }
+      #subtitle,
+      .secondary {
+        color: var(--color-text-secondary, var(--sn-muted));
+        font-size: 12px;
+      }
+      #subtitle,
+      .file-status {
+        font-variant-numeric: tabular-nums;
+      }
+      #notice {
+        min-height: 3em;
+        max-width: 65ch;
+        margin: 16px 0;
+      }
+      ol {
+        list-style: decimal;
+        list-style-position: inside;
+        margin: 0 0 20px;
+        padding: 0;
+      }
+      li {
+        padding: 16px 0;
+        border-bottom: 1px solid var(--color-border-primary, var(--sn-border));
+      }
+      label {
+        font-weight: 650;
+      }
+      .secondary,
+      .file-status {
+        margin-top: 4px;
+        overflow-wrap: anywhere;
+      }
+      input {
+        display: block;
+        max-width: 100%;
+        margin-top: 12px;
+        min-height: 44px;
+        font: inherit;
+        color: inherit;
+      }
+      input::file-selector-button,
+      button {
+        min-height: 44px;
+        border: 1px solid var(--color-border-primary, var(--sn-border));
+        border-radius: var(--border-radius-md, var(--sn-radius));
+        padding: 8px 16px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+      }
+      button:hover,
+      input::file-selector-button:hover {
+        border-color: var(--sn-primary);
+      }
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--sn-primary);
+        outline-offset: 3px;
+      }
+      button:disabled,
+      input:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      #upload {
+        background: var(--sn-primary);
+        color: light-dark(hsl(0 0% 100%), hsl(220 10% 5%));
+        border-color: var(--sn-primary);
+        font-weight: 650;
+      }
+      footer {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      @media (max-width: 420px) {
+        body {
+          padding: 16px;
+        }
+        footer {
+          flex-direction: column;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Upload files</h1>
+      <div id="subtitle">Social Neuron</div>
+    </header>
+    <p id="notice" role="status" aria-live="polite">Waiting for an upload request…</p>
+    <main id="root" aria-label="Requested files"></main>
+    <footer>
+      <button id="upload" disabled>Upload files</button
+      ><button id="browser" hidden>Open in browser</button>
+    </footer>
+    <script type="module" src="/src/mcp-app.ts"></script>
+  </body>
+</html>

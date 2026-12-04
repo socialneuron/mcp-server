@@ -18,18 +18,6 @@ updates:
         update-types:
           - patch
           - minor
-    ignore:
-      # Vitest 5+ requires Node 22. Keep Vitest 4 while CI runs npm test
-      # on Node 20; revisit with a supported test-toolchain migration (#503).
-      - dependency-name: "vitest"
-        versions:
-          - ">=5.0.0"
-      # The repo still supports Node 20. @supabase/supabase-js >=2.110 requires
-      # Node 22; remove this ignore only in the same PR that migrates engines,
-      # CI, docs, deployment runtime, and release notes to Node 22.
-      - dependency-name: "@supabase/supabase-js"
-        versions:
-          - ">=2.110.0"
   - package-ecosystem: npm
     directory: /packages/sdk
     schedule:
@@ -46,6 +34,20 @@ updates:
       default-days: 14
   - package-ecosystem: npm
     directory: /apps/analytics-pulse
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 14
+  - package-ecosystem: npm
+    directory: /apps/upload-session
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 14
+  - package-ecosystem: npm
+    directory: /apps/media-preview
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

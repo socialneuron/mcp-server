@@ -90,7 +90,7 @@ export function registerCommentsTools(server: McpServer): void {
         .uuid()
         .optional()
         .describe(
-          'Exact YouTube connected-account ID from list_connections. Optional when exactly ' +
+          'Exact YouTube connected-account ID from list_connected_accounts. Optional when exactly ' +
             'one active YouTube account is bound to the resolved project — auto-resolved. ' +
             'Required (with a clear list of candidates) when the project has multiple ' +
             'YouTube accounts.'
@@ -196,7 +196,7 @@ export function registerCommentsTools(server: McpServer): void {
         .uuid()
         .optional()
         .describe(
-          'Exact YouTube connected-account ID from list_connections. Optional when exactly ' +
+          'Exact YouTube connected-account ID from list_connected_accounts. Optional when exactly ' +
             'one active YouTube account is bound to the resolved project — auto-resolved. ' +
             'Required (with a clear list of candidates) when the project has multiple ' +
             'YouTube accounts.'
@@ -274,7 +274,7 @@ export function registerCommentsTools(server: McpServer): void {
         .uuid()
         .optional()
         .describe(
-          'Exact YouTube connected-account ID from list_connections. Optional when exactly ' +
+          'Exact YouTube connected-account ID from list_connected_accounts. Optional when exactly ' +
             'one active YouTube account is bound to the resolved project — auto-resolved. ' +
             'Required (with a clear list of candidates) when the project has multiple ' +
             'YouTube accounts.'
@@ -343,7 +343,7 @@ export function registerCommentsTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'moderate_comment',
-    'Moderate a YouTube comment on your channel (YouTube only today) — set status to "published" (approve) or "rejected" (hide from public view but kept in moderation queue). Use after list_comments surfaces a comment that needs action. For permanent removal use delete_comment instead. comment_id comes from list_comments results.',
+    "Set a YouTube comment's moderation status to published (approve) or rejected (reject). Requires channel-owner access; returns success or an API error. Use list_comments to obtain comment_id.",
     {
       comment_id: z.string().describe('The comment ID to moderate.'),
       moderation_status: z
@@ -354,7 +354,7 @@ export function registerCommentsTools(server: McpServer): void {
         .uuid()
         .optional()
         .describe(
-          'Exact YouTube connected-account ID from list_connections. Optional when exactly ' +
+          'Exact YouTube connected-account ID from list_connected_accounts. Optional when exactly ' +
             'one active YouTube account is bound to the resolved project — auto-resolved. ' +
             'Required (with a clear list of candidates) when the project has multiple ' +
             'YouTube accounts.'
@@ -449,7 +449,7 @@ export function registerCommentsTools(server: McpServer): void {
         .uuid()
         .optional()
         .describe(
-          'Exact YouTube connected-account ID from list_connections. Optional when exactly ' +
+          'Exact YouTube connected-account ID from list_connected_accounts. Optional when exactly ' +
             'one active YouTube account is bound to the resolved project — auto-resolved. ' +
             'Required (with a clear list of candidates) when the project has multiple ' +
             'YouTube accounts.'

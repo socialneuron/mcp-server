@@ -46,4 +46,90 @@ describe('applyScopeEnforcement', () => {
     expect(challenge).toContain('error="insufficient_scope"');
     expect(challenge).toContain('scope="mcp:read"');
   });
+
+  it('names the unlocking plan tier in scope denials (paywall honesty)', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+    const server = {
+      tool: vi.fn(
+        (name: string, _schema: unknown, handler: (...args: unknown[]) => Promise<unknown>) => {
+          handlers.set(name, handler);
+        }
+      ),
+    };
+
+    // A Pro-shaped scope set: full engine, no autopilot/comments.
+    applyScopeEnforcement(server as never, () => [
+      'mcp:read',
+      'mcp:write',
+      'mcp:distribute',
+      'mcp:analytics',
+    ]);
+    server.tool('run_content_pipeline', {}, async () => ({
+      content: [{ type: 'text', text: 'ok' }],
+    }));
+
+    const result = await handlers.get('run_content_pipeline')?.();
+    expect(result).toMatchObject({ isError: true });
+    const error = JSON.parse((result as any).content[0].text);
+    const advice = error.recover_with.join(' ');
+    // Plugin directories forbid promoting upgrades inside tool output, so the
+    // denial stays neutral and points at the one-call readiness tool.
+    expect(advice).not.toMatch(/pricing|upgrade|trial|Team or Agency/i);
+    expect(advice).toContain('Developers page');
+    expect(advice).toContain('get_account_status');
+    // An OAuth connector has no API key to regenerate; the advice must work for
+    // both kinds of connection.
+    expect(advice).toContain('remove and re-add the connector');
+    expect(advice).not.toContain('regenerate the API key');
+    // The pre-existing contract stays intact.
+    expect(advice).toContain('available_only=true');
+  });
+
+  it('tells scopeless (Free/Starter) connections that MCP needs Trial or Pro', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+    const server = {
+      tool: vi.fn(
+        (name: string, _schema: unknown, handler: (...args: unknown[]) => Promise<unknown>) => {
+          handlers.set(name, handler);
+        }
+      ),
+    };
+
+    applyScopeEnforcement(server as never, () => []);
+    server.tool('generate_content', {}, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+
+    const result = await handlers.get('generate_content')?.();
+    expect(result).toMatchObject({ isError: true });
+    const error = JSON.parse((result as any).content[0].text);
+    const advice = error.recover_with.join(' ');
+    expect(advice).toContain('no MCP scopes');
+    expect(advice).not.toMatch(/pricing|upgrade|trial/i);
+  });
+
+  it('lets a scopeless key call the exempt readiness tool the denial guidance points at', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+    const server = {
+      tool: vi.fn(
+        (name: string, _schema: unknown, handler: (...args: unknown[]) => Promise<unknown>) => {
+          handlers.set(name, handler);
+        }
+      ),
+    };
+
+    applyScopeEnforcement(server as never, () => []);
+    server.tool('get_account_status', {}, async () => ({
+      content: [{ type: 'text', text: 'status-ran' }],
+    }));
+    server.tool('generate_content', {}, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+
+    // The exempt tool runs; a sibling write tool with the same empty scope
+    // set stays denied — the exemption is per-tool, not a bypass.
+    const statusResult = (await handlers.get('get_account_status')?.()) as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(statusResult.isError).toBeUndefined();
+    expect(statusResult.content[0].text).toBe('status-ran');
+    expect(await handlers.get('generate_content')?.()).toMatchObject({ isError: true });
+  });
 });

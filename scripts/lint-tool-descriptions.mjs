@@ -18,6 +18,22 @@
  */
 
 import { enumerateLockedTools, collectModelVisibleText } from './lib/enumerate-runtime-tools.mjs';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+// The steering rule applies to the tools the Claude directory profile exposes.
+// Read the exclusion list from its source so the two can't drift; fail loudly if
+// the parse finds too few names rather than silently linting nothing.
+const profileSource = readFileSync(
+  fileURLToPath(new URL('../src/lib/tool-profile.ts', import.meta.url)),
+  'utf8'
+);
+const excludedBlock = profileSource.split('ANTHROPIC_DIRECTORY_EXCLUDED_TOOLS = new Set<string>([')[1]?.split(']);')[0] ?? '';
+const DIRECTORY_EXCLUDED = new Set([...excludedBlock.matchAll(/'([a-z_]+)'/g)].map(m => m[1]));
+if (DIRECTORY_EXCLUDED.size < 20) {
+  console.error(`❌ Could not read the directory exclusion list (found ${DIRECTORY_EXCLUDED.size} names).`);
+  process.exit(1);
+}
 
 // Invisible / formatting characters that have no place in a tool description.
 const ZERO_WIDTH = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
@@ -36,8 +52,21 @@ const URL_ALLOWLIST = new Set([
 ]);
 // Three or more consecutive newlines is the classic truncation-hiding trick.
 const NEWLINE_RUN = /\n{3,}/;
+// Anthropic Software Directory Policy §2D: a description must not coerce Claude
+// into calling tools. Saying what a tool needs ("needs an account id from
+// list_connected_accounts") is fine; ordering Claude about is not.
+const STEERING = [
+  /\b(always|must)\s+call\b/i,
+  /\bcall\s+(this|it)\s+(first|before)\b/i,
+  /\bstart\s+here\b/i,
+  /\b(then|only\s+then)\s+call\b/i,
+  /\buse\s+(this\s+)?after\s+`?[a-z]+_[a-z_]+/i,
+  /\bbefore\s+calling\s+`?[a-z]+_[a-z_]+/i,
+  /\buse\s+`?[a-z]+_[a-z_]+`?\s+first\b/i,
+  /\b(call|check|run)\s+`?[a-z]+_[a-z_]+`?(\s+or\s+`?[a-z]+_[a-z_]+`?)?\s+first\b/i,
+];
 
-function lintText(desc) {
+function lintText(desc, { directory = false } = {}) {
   const findings = [];
   if (typeof desc !== 'string') {
     findings.push(`metadata text is not a string: ${typeof desc}`);
@@ -48,6 +77,10 @@ function lintText(desc) {
   }
   if (ZERO_WIDTH.test(desc)) {
     findings.push('contains zero-width or bidi-override characters');
+  }
+  for (const pattern of directory ? STEERING : []) {
+    const hit = desc.match(pattern);
+    if (hit) findings.push(`steers Claude toward a call (directory policy §2D): "${hit[0]}"`);
   }
   if (ROLE_PLAY.test(desc)) {
     findings.push('contains role-play / instruction-override markers');
@@ -73,7 +106,7 @@ const perTool = [];
 for (const [name, info] of Object.entries(locked)) {
   const findings = [];
   for (const text of collectModelVisibleText(info)) {
-    findings.push(...lintText(text));
+    findings.push(...lintText(text, { directory: !DIRECTORY_EXCLUDED.has(name) }));
   }
   if (findings.length) {
     perTool.push({ name, findings });

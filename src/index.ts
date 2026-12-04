@@ -27,7 +27,9 @@ process.env.MCP_TRANSPORT = 'stdio';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { MCP_VERSION } from './lib/version.js';
+import { buildServerInstructions } from './lib/server-instructions.js';
 import { applyScopeEnforcement, registerAllTools } from './lib/register-tools.js';
+import { hasScope } from './auth/scopes.js';
 import { registerPrompts } from './prompts.js';
 import { registerResources } from './resources.js';
 import { initPostHog, shutdownPostHog } from './lib/posthog.js';
@@ -153,7 +155,7 @@ Environment:
   SOCIALNEURON_API_KEY          API key (recommended — secure cloud mode)
   SOCIALNEURON_SUPABASE_URL     Supabase project URL (optional in cloud mode)
 
-Requires a paid plan (Starter+): https://socialneuron.com/pricing
+MCP access requires an eligible plan or trial: https://socialneuron.com/pricing
 Docs: https://github.com/socialneuron/mcp-server#readme
 `.trim()
     );
@@ -233,10 +235,17 @@ initPostHog();
 
 // ── Start MCP Server ─────────────────────────────────────────────────
 
-const server = new McpServer({
-  name: 'socialneuron',
-  version: MCP_VERSION,
-});
+const server = new McpServer(
+  {
+    name: 'socialneuron',
+    version: MCP_VERSION,
+  },
+  {
+    // Connect-time guidance injected by hosts at initialize. Stdio skips the
+    // MCP Apps (below), so this variant must not advertise them.
+    instructions: buildServerInstructions({ appsAvailable: false }),
+  }
+);
 
 // ── Scope Enforcement + Tool Registration ────────────────────────────
 applyScopeEnforcement(server, getAuthenticatedScopes);

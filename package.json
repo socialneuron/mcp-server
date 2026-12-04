@@ -1,7 +1,7 @@
 {
   "name": "@socialneuron/mcp-server",
   "mcpName": "com.socialneuron/mcp-server",
-  "version": "2.1.6",
+  "version": "3.0.0",
   "description": "Official MCP server, REST API & CLI for Social Neuron — create, schedule, and optimize social content across video, image, text, and avatar AI model families on YouTube, TikTok, Instagram, X, and LinkedIn.",
   "type": "module",
   "main": "dist/index.js",
@@ -64,7 +64,7 @@
     "prepare": "git config core.hooksPath .githooks || true",
     "check:paths": "node scripts/verify-public-paths.mjs",
     "check:public-leak": "node scripts/check-public-mcp-leak.mjs .",
-    "lint:lockfile": "node scripts/lint-lockfile.mjs package-lock.json packages/sdk/package-lock.json apps/content-calendar/package-lock.json apps/analytics-pulse/package-lock.json",
+    "lint:lockfile": "node scripts/lint-lockfile.mjs package-lock.json packages/sdk/package-lock.json apps/content-calendar/package-lock.json apps/analytics-pulse/package-lock.json apps/upload-session/package-lock.json apps/media-preview/package-lock.json",
     "check:dep-age": "node scripts/check-dep-age.mjs",
     "verify:deps": "node scripts/verify-dependency-contracts.mjs",
     "build": "esbuild src/http.ts --bundle --minify --platform=node --target=es2022 --format=esm --outfile=dist/http.js --packages=external",
@@ -72,8 +72,8 @@
     "prebuild:sn": "node scripts/write-version.mjs",
     "build:sn": "esbuild src/sn.ts --bundle --minify --platform=node --target=es2022 --format=esm --outfile=dist/sn.js --banner:js='#!/usr/bin/env node' --packages=external && chmod +x dist/sn.js",
     "build:lock": "node scripts/build-tools-lock.mjs",
-    "install:apps": "npm ci --prefix apps/content-calendar --ignore-scripts --no-audit --no-fund && npm ci --prefix apps/analytics-pulse --ignore-scripts --no-audit --no-fund",
-    "build:apps": "npm --prefix apps/content-calendar run typecheck && npm --prefix apps/content-calendar run build && npm --prefix apps/analytics-pulse run typecheck && npm --prefix apps/analytics-pulse run build && node scripts/copy-app-assets.mjs",
+    "install:apps": "npm ci --prefix apps/content-calendar --ignore-scripts --no-audit --no-fund && npm ci --prefix apps/analytics-pulse --ignore-scripts --no-audit --no-fund && npm ci --prefix apps/upload-session --ignore-scripts --no-audit --no-fund && npm ci --prefix apps/media-preview --ignore-scripts --no-audit --no-fund",
+    "build:apps": "npm --prefix apps/content-calendar run typecheck && npm --prefix apps/content-calendar run build && npm --prefix apps/analytics-pulse run typecheck && npm --prefix apps/analytics-pulse run build && npm --prefix apps/upload-session run typecheck && npm --prefix apps/upload-session run build && npm --prefix apps/media-preview run typecheck && npm --prefix apps/media-preview run build && node scripts/copy-app-assets.mjs",
     "build:all": "npm run build:stdio && npm run build && npm run build:sn && npm run build:lock && npm run build:apps",
     "verify:lock": "node scripts/verify-tools-lock.mjs",
     "validate:plugin": "node scripts/validate-plugin.mjs",
@@ -94,10 +94,11 @@
     "verify:release:live": "node scripts/verify-release-consistency.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.31.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@sentry/node": "11.12.0",
-    "@supabase/supabase-js": "2.109.0",
-    "express": "^5.1.0",
+    "@supabase/supabase-js": "2.118.0",
+    "express": "5.3.0",
+    "express-rate-limit": "8.5.2",
     "jose": "6.2.17",
     "open": "11.0.4",
     "posthog-node": "5.68.2",
@@ -115,15 +116,33 @@
     "vitest": "^4.1.12"
   },
   "overrides": {
-    "vite": "7.3.7",
+    "vite": "7.3.8",
     "esbuild": "$esbuild",
     "@hono/node-server": "2.1.6",
     "hono": "4.13.18",
+    "cross-spawn": "7.1.2",
     "ip-address": "10.7.4",
-    "path-to-regexp": "8.4.2"
+    "path-to-regexp": "8.4.2",
+    "glob@13": "14.0.3",
+    "minimatch@10": "11.0.3",
+    "@remotion/elevenlabs": {
+      "zod": "4.6.7"
+    },
+    "@remotion/media": {
+      "zod": "4.6.7"
+    },
+    "@remotion/openai-whisper": {
+      "zod": "4.6.7"
+    },
+    "@remotion/studio": {
+      "zod": "4.6.7"
+    },
+    "@remotion/studio-protocol": {
+      "zod": "4.6.7"
+    }
   },
   "engines": {
-    "node": ">=20.20.0 <21.0.0 || >=22.22.0"
+    "node": ">=22.23.5 <23 || >=24.22.1 <25 || >=26.12.1"
   },
   "peerDependencies": {
     "playwright": "^1.59.1"

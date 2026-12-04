@@ -49,7 +49,7 @@ export function classifyError(err: unknown): ClassifiedError {
       message,
       errorType: 'AUTH',
       retryable: false,
-      hint: 'Run: npx @socialneuron/mcp-server login — Requires a paid plan (Starter+). See https://socialneuron.com/pricing',
+      hint: 'Run: npx @socialneuron/mcp-server login — MCP access requires an eligible plan or trial. See https://socialneuron.com/pricing',
     };
   }
 

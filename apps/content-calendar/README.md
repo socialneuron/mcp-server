@@ -101,7 +101,7 @@ Day 4 of the 7-day spec. Currently shipped:
 
 ## Scope cuts (not in this version)
 
-Per the parent design spec:
+Per the parent spec at `the content-calendar MCP-app design spec (private tracker)`:
 
 - Per-platform analytics overlay
 - Bulk multi-select reschedule

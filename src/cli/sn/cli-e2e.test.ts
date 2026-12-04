@@ -13,11 +13,16 @@ import { existsSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TOOL_CATALOG } from '../../lib/tool-catalog.js';
+import { HIDDEN_FAILING_TOOLS } from '../../lib/tool-profile.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BINARY = resolve(__dirname, '../../../dist/index.js');
 const PUBLIC_STDIO_TOOL_COUNT = TOOL_CATALOG.filter(
-  tool => !tool.internal && !tool.hiddenFromPublicCount && tool.module !== 'apps'
+  tool =>
+    !tool.internal &&
+    !tool.hiddenFromPublicCount &&
+    tool.module !== 'apps' &&
+    !HIDDEN_FAILING_TOOLS.has(tool.name)
 ).length;
 
 function run(

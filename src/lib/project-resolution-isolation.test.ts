@@ -334,7 +334,7 @@ describe('MCP default project isolation', () => {
       expect(result.error).toContain('project_id is required');
     });
 
-    it('NEVER auto-resolves based on connected accounts, even when exactly one project owns one', async () => {
+    it('fails closed without disclosing project metadata when multiple projects are accessible', async () => {
       accessibleProjects.push(
         { id: 'project-a', name: 'Brand A' },
         { id: 'project-b', name: 'Brand B' }
@@ -342,18 +342,26 @@ describe('MCP default project isolation', () => {
       // This is exactly the shape that WOULD auto-resolve under
       // resolveProjectForConnectedAccountTool — resolveProjectStrict must
       // still fail closed, because starting a brand-new connection (or
-      // reading historical analytics) must never bind on unrelated
-      // existing accounts.
+      // reading historical analytics) must never bind on unrelated existing
+      // accounts. It must ALSO never leak project names, project IDs, or
+      // connected-account hints back to the caller: this resolver is shared
+      // by tools whose API-key scope does not independently grant
+      // project-list disclosure.
       connectedAccountRows.push({ project_id: 'project-a', status: 'active', platform: 'youtube' });
       const { resolveProjectStrict } = await import('./supabase.js');
 
       const result = await resolveProjectStrict();
 
       expect(result.projectId).toBeUndefined();
-      expect(result.error).toContain('project_id is required');
-      expect(result.error).toContain('Brand A');
-      expect(result.error).toContain('Brand B');
-      expect(result.projects).toHaveLength(2);
+      expect(result.error).toBe(
+        'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.'
+      );
+      expect(result.error).not.toContain('Brand A');
+      expect(result.error).not.toContain('Brand B');
+      expect(result.error).not.toContain('project-a');
+      expect(result.error).not.toContain('project-b');
+      expect(result.error).not.toContain('connected account');
+      expect(result.projects).toBeUndefined();
     });
   });
 });

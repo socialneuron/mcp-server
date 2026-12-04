@@ -1,3 +1,5 @@
+import { toolError } from '../lib/tool-error.js';
+import { appUiMetadata } from './ui-metadata.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import fs from 'node:fs/promises';
@@ -5,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { getRequestScopes } from '../lib/request-context.js';
-import { getAuthenticatedScopes, getDefaultProjectId } from '../lib/supabase.js';
+import { getAuthenticatedScopes, resolveProjectStrict } from '../lib/supabase.js';
 
 const RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
 
@@ -111,6 +113,7 @@ async function readCalendarHtml(): Promise<string> {
 }
 
 export function registerContentCalendarApp(server: McpServer): void {
+  const resourceMeta = appUiMetadata(CALENDAR_CSP);
   server.registerTool(
     'open_content_calendar',
     {
@@ -148,18 +151,14 @@ export function registerContentCalendarApp(server: McpServer): void {
     },
     async ({ project_id, start_date }) => {
       const userScopes = getRequestScopes() ?? getAuthenticatedScopes();
-      const resolvedProjectId = project_id ?? (await getDefaultProjectId());
-      if (!resolvedProjectId) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'No project_id was provided and no default project is configured.',
-            },
-          ],
-          isError: true,
-        };
+      const projectResolution = await resolveProjectStrict(project_id);
+      if (!projectResolution.projectId) {
+        return toolError(
+          'validation_error',
+          projectResolution.error ?? 'An explicit project_id is required.'
+        );
       }
+      const resolvedProjectId = projectResolution.projectId;
       const fromDate = start_date ?? startOfCurrentWeekMonday();
       if (!isStrictIsoDate(fromDate)) {
         return {
@@ -225,7 +224,7 @@ export function registerContentCalendarApp(server: McpServer): void {
     {
       mimeType: RESOURCE_MIME_TYPE,
       description: 'Self-contained Social Neuron project content calendar.',
-      _meta: { ui: { csp: CALENDAR_CSP } },
+      _meta: resourceMeta,
     },
     async () => {
       try {
@@ -236,7 +235,7 @@ export function registerContentCalendarApp(server: McpServer): void {
               uri: CALENDAR_URI,
               mimeType: RESOURCE_MIME_TYPE,
               text: html,
-              _meta: { ui: { csp: CALENDAR_CSP } },
+              _meta: resourceMeta,
             },
           ],
         };
@@ -254,7 +253,7 @@ export function registerContentCalendarApp(server: McpServer): void {
               uri: CALENDAR_URI,
               mimeType: RESOURCE_MIME_TYPE,
               text: errorHtml,
-              _meta: { ui: { csp: CALENDAR_CSP } },
+              _meta: resourceMeta,
             },
           ],
         };

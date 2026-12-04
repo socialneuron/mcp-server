@@ -9,6 +9,36 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
   return { _meta: { version: MCP_VERSION, timestamp: new Date().toISOString() }, data };
 }
 
+// Hook-taxonomy catch-all buckets that must never surface as suggestions —
+// "inspired by winning hook: 'Other'" tells the user nothing.
+export const DEGENERATE_HOOK_VALUES = new Set([
+  'other',
+  'others',
+  'unknown',
+  'general',
+  'misc',
+  'miscellaneous',
+  'n/a',
+  'none',
+  '',
+]);
+
+function normalizeUsableHook(hook: unknown): string | null {
+  if (hook == null) return null;
+
+  const hookText =
+    typeof hook === 'string'
+      ? hook
+      : typeof hook === 'object' && 'text' in hook
+        ? (hook as { text?: unknown }).text
+        : hook;
+
+  const hookStr = String(hookText).trim();
+  if (DEGENERATE_HOOK_VALUES.has(hookStr.toLowerCase())) return null;
+
+  return hookStr;
+}
+
 export function registerSuggestTools(server: McpServer): void {
   server.tool(
     'suggest_next_content',
@@ -83,11 +113,21 @@ export function registerSuggestTools(server: McpServer): void {
               ? data.top_hooks
               : [];
 
-          for (const hook of hooks.slice(0, 2)) {
-            const hookStr =
-              typeof hook === 'string'
-                ? hook
-                : String((hook as Record<string, unknown>).text ?? hook);
+          // Taxonomy catch-alls are not recommendations. Dogfood 2026-07-23:
+          // the hook-family bucket "Other" surfaced as a 90%-confidence
+          // suggestion ("Content inspired by winning hook: 'Other'") — a
+          // near-tautology. Drop degenerate values BEFORE taking the top 2 so
+          // they don't consume the suggestion slots either.
+          const usableHooks: string[] = [];
+          for (const hook of hooks) {
+            const hookStr = normalizeUsableHook(hook);
+            if (!hookStr) continue;
+
+            usableHooks.push(hookStr);
+            if (usableHooks.length >= 2) break;
+          }
+
+          for (const hookStr of usableHooks) {
             if (suggestions.length >= count) break;
 
             suggestions.push({

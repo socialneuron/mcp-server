@@ -74,8 +74,8 @@ export async function extractUrlContent(
   opts: { extractType?: ExtractType } = {}
 ): Promise<{ content?: ExtractedContent; error?: string }> {
   const extractType = opts.extractType ?? 'auto';
-  if (isYouTubeUrl(url)) {
-    // No backend call: YouTube content is not read through the MCP surface.
+  if (extractType === 'transcript' || isYouTubeUrl(url)) {
+    // No backend call: YouTube content and transcripts are not read through the MCP surface.
     return { error: YOUTUBE_UNSUPPORTED_MESSAGE };
   }
 
@@ -94,7 +94,7 @@ export async function extractUrlContent(
   const info = result.payload;
   return {
     content: {
-      source_type: extractType === 'product' ? 'product' : 'article',
+      source_type: extractType === 'article' ? 'article' : 'product',
       url,
       title: info.name ?? '',
       description: info.description ?? '',

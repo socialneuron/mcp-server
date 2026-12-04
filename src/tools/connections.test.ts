@@ -21,6 +21,58 @@ describe('connection tools', () => {
   // start_platform_connection
   // =========================================================================
   describe('start_platform_connection', () => {
+    const schemaFor = (name: string) =>
+      (server.tool as any).mock.calls.find((call: unknown[]) => call[0] === name)[2];
+
+    it.each(['bluesky', 'shopify', 'etsy'])(
+      'does not offer %s, which has no browser connect path',
+      platform => {
+        expect(schemaFor('start_platform_connection').platform.safeParse(platform).success).toBe(
+          false
+        );
+        expect(schemaFor('wait_for_connection').platform.safeParse(platform).success).toBe(false);
+      }
+    );
+
+    it.each(['youtube', 'tiktok', 'instagram', 'twitter', 'linkedin', 'facebook', 'threads'])(
+      'still offers %s',
+      platform => {
+        expect(schemaFor('start_platform_connection').platform.safeParse(platform).success).toBe(
+          true
+        );
+      }
+    );
+
+    it('reports link lifetime from expires_at rather than a fixed duration', async () => {
+      const now = Date.parse('2026-11-07T10:00:00.000Z');
+      vi.useFakeTimers({ now });
+      try {
+        for (const [minutes, label] of [
+          [10, '~10 minutes'],
+          [2, '~2 minutes'],
+        ] as const) {
+          mockCallEdge.mockResolvedValueOnce({
+            data: {
+              success: true,
+              nonce: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+              platform: 'Instagram',
+              project_id: 'test-project-id',
+              expires_at: new Date(now + minutes * 60_000).toISOString(),
+              deep_link:
+                'https://www.socialneuron.com/settings/connections?start=instagram&t=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            },
+            error: null,
+          });
+          const result = await server.getHandler('start_platform_connection')!({
+            platform: 'instagram',
+          });
+          expect(result.content[0].text).toContain(label);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('returns deep link + expiry for a valid platform', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
@@ -79,7 +131,7 @@ describe('connection tools', () => {
           success: true,
           nonce: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
           platform: 'Twitter',
-          project_id: 'beta-project',
+          project_id: 'vpn-project',
           expires_at: '2026-04-25T20:00:00.000Z',
           deep_link: 'https://www.socialneuron.com/settings/connections?start=twitter&t=xxx',
         },
@@ -87,17 +139,17 @@ describe('connection tools', () => {
       });
 
       const handler = server.getHandler('start_platform_connection')!;
-      const result = await handler({ platform: 'twitter', project_id: 'beta-project' });
+      const result = await handler({ platform: 'twitter', project_id: 'vpn-project' });
 
       expect(result.isError).toBeFalsy();
-      expect(result.content[0].text).toContain('Brand/project: beta-project');
+      expect(result.content[0].text).toContain('Brand/project: vpn-project');
       expect(mockCallEdge).toHaveBeenCalledWith(
         'mcp-data',
         expect.objectContaining({
           action: 'mint-connection-nonce',
           platform: 'twitter',
-          projectId: 'beta-project',
-          project_id: 'beta-project',
+          projectId: 'vpn-project',
+          project_id: 'vpn-project',
         }),
         expect.objectContaining({ timeoutMs: 10_000 })
       );
@@ -109,7 +161,7 @@ describe('connection tools', () => {
           success: true,
           nonce: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
           platform: 'Twitter',
-          project_id: 'beta-project',
+          project_id: 'vpn-project',
           expires_at: '2026-04-25T20:00:00.000Z',
           deep_link: 'https://www.socialneuron.com/settings/connections?start=twitter&t=xxx',
         },
@@ -119,12 +171,12 @@ describe('connection tools', () => {
       const handler = server.getHandler('start_platform_connection')!;
       const result = await handler({
         platform: 'twitter',
-        project_id: 'beta-project',
+        project_id: 'vpn-project',
         response_format: 'json',
       });
       const parsed = JSON.parse(result.content[0].text);
 
-      expect(parsed.project_id).toBe('beta-project');
+      expect(parsed.project_id).toBe('vpn-project');
     });
 
     it('surfaces EF errors cleanly', async () => {
@@ -258,8 +310,8 @@ describe('connection tools', () => {
               platform: 'Twitter',
               status: 'active',
               effective_status: 'active',
-              username: 'example-brand-two',
-              project_id: 'beta-project',
+              username: 'thevpnmatrix',
+              project_id: 'vpn-project',
               created_at: '2026-04-25T19:55:00.000Z',
               expires_at: null,
               has_refresh_token: true,
@@ -272,18 +324,18 @@ describe('connection tools', () => {
       const handler = server.getHandler('wait_for_connection')!;
       const result = await handler({
         platform: 'twitter',
-        project_id: 'beta-project',
+        project_id: 'vpn-project',
         poll_interval_s: 2,
       });
 
       expect(result.isError).toBeFalsy();
-      expect(result.content[0].text).toContain('Brand/project: beta-project');
+      expect(result.content[0].text).toContain('Brand/project: vpn-project');
       expect(mockCallEdge).toHaveBeenCalledWith(
         'mcp-data',
         expect.objectContaining({
           action: 'connected-accounts',
-          projectId: 'beta-project',
-          project_id: 'beta-project',
+          projectId: 'vpn-project',
+          project_id: 'vpn-project',
         }),
         expect.objectContaining({ timeoutMs: 10_000 })
       );
@@ -341,6 +393,30 @@ describe('connection tools', () => {
       expect(result.isError).toBeFalsy();
       expect(result.content[0].text).toContain('Instagram is connected');
       expect(mockCallEdge).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns inside host tool-call limits by default, and says to call again', async () => {
+      mockCallEdge.mockResolvedValue({
+        data: { success: true, accounts: [] },
+        error: null,
+      });
+
+      const handler = server.getHandler('wait_for_connection')!;
+      let settled = false;
+      const promise = handler({ platform: 'instagram' }).then((value: unknown) => {
+        settled = true;
+        return value;
+      });
+
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(settled).toBe(true);
+
+      const result = (await promise) as { content: Array<{ text: string }> };
+      expect(result.content[0].text).toContain('did not connect within 50s');
+      expect(result.content[0].text).toContain('call `wait_for_connection` again');
+      expect(result.content[0].text).toContain('only if the link has expired');
     });
 
     it('returns timeout message when connection never appears', async () => {

@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Social Neuron — Existing image</title>
+    <style>
+      /* Standalone App fallbacks mirror index.css; host theme tokens take precedence. */
+      :root {
+        color-scheme: light dark;
+        --sn-background: light-dark(hsl(0 0% 100%), hsl(220 10% 5%));
+        --sn-foreground: light-dark(hsl(0 0% 11%), hsl(0 0% 98%));
+        --sn-surface: light-dark(hsl(0 0% 96%), hsl(220 8% 8%));
+        --sn-card: light-dark(hsl(0 0% 100%), hsl(220 8% 10%));
+        --sn-muted: light-dark(hsl(0 0% 42%), hsl(220 8% 64%));
+        --sn-border: light-dark(hsl(0 0% 90%), hsl(220 8% 18%));
+        --sn-primary: light-dark(hsl(155 84% 27%), hsl(155 84% 45%));
+        --sn-on-primary: light-dark(hsl(0 0% 100%), hsl(150 50% 9%));
+        --sn-tint: light-dark(hsl(155 40% 95%), hsl(155 40% 13%));
+        --sn-destructive: light-dark(hsl(0 84% 45%), hsl(0 72% 55%));
+        --sn-radius: 0.625rem;
+        --canvas: var(--color-background-primary, var(--sn-background));
+        --surface: var(--color-background-secondary, var(--sn-surface));
+        --ink: var(--color-text-primary, var(--sn-foreground));
+        --muted: var(--color-text-secondary, var(--sn-muted));
+        --line: var(--color-border-primary, var(--sn-border));
+        font-family: var(--font-sans, Manrope, ui-sans-serif, system-ui, sans-serif);
+        font-size: 14px;
+        line-height: 1.5;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 24px;
+        color: var(--ink);
+        background: var(--canvas);
+      }
+      ::selection {
+        color: var(--sn-on-primary);
+        background: var(--sn-primary);
+      }
+      .view-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 24px;
+        margin-bottom: 24px;
+      }
+      h1 {
+        font-size: 24px;
+        font-weight: 650;
+        line-height: 1.25;
+        letter-spacing: -0.025em;
+        margin: 0;
+      }
+      .brand {
+        display: inline-flex;
+        flex: none;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        padding-top: 4px;
+      }
+      .brand-mark {
+        display: block;
+        width: 24px;
+        height: 24px;
+        background: url('data:image/png;base64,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')
+          center / 48px 48px no-repeat;
+      }
+      button,
+      input,
+      select,
+      textarea {
+        font: inherit;
+      }
+      button {
+        min-height: 44px;
+        border: 1px solid var(--line);
+        border-radius: var(--sn-radius);
+        padding: 10px 16px;
+        color: var(--ink);
+        background: var(--canvas);
+        cursor: pointer;
+        font-weight: 600;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--sn-primary);
+        background: var(--surface);
+      }
+      button:active:not(:disabled) {
+        transform: translateY(1px);
+      }
+      button:disabled {
+        background: var(--surface);
+        color: var(--muted);
+        cursor: not-allowed;
+        opacity: 0.65;
+      }
+      :focus-visible {
+        outline: 2px solid var(--sn-primary);
+        outline-offset: 3px;
+      }
+      a {
+        color: var(--sn-primary);
+        text-underline-offset: 3px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 600px) {
+        body {
+          padding: 16px;
+        }
+        .view-header {
+          gap: 12px;
+          margin-bottom: 20px;
+        }
+        h1 {
+          font-size: 20px;
+        }
+        .brand {
+          font-size: 0;
+          gap: 0;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation: none !important;
+          transition: none !important;
+        }
+      }
+      main {
+        max-width: 1040px;
+        margin: 0 auto;
+      }
+      #status {
+        min-height: 1.5em;
+        margin: 8px 0 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .media-stage {
+        margin: 0;
+        min-height: 240px;
+        padding: 24px;
+        display: grid;
+        place-items: center;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        background: var(--surface);
+      }
+      #preview {
+        display: block;
+        max-width: 100%;
+        max-height: min(65vh, 640px);
+        width: auto;
+        height: auto;
+        object-fit: contain;
+        border-radius: 6px;
+      }
+      .media-placeholder {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 16px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .media-placeholder svg {
+        width: 32px;
+        height: 32px;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 1.5;
+      }
+      .media-stage:has(#preview:not([hidden])) .media-placeholder {
+        display: none;
+      }
+      #expiry {
+        max-width: 66ch;
+        margin: 16px 0 0;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.6;
+        font-variant-numeric: tabular-nums;
+      }
+      #expiry:empty {
+        display: none;
+      }
+      footer {
+        display: flex;
+        gap: 12px;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        margin-top: 24px;
+        padding-top: 20px;
+        border-top: 1px solid var(--line);
+      }
+      #open:not(:disabled) {
+        background: var(--sn-primary);
+        color: var(--sn-on-primary);
+        border-color: var(--sn-primary);
+      }
+      #open:hover:not(:disabled) {
+        filter: brightness(0.94);
+      }
+      @media (max-width: 600px) {
+        .media-stage {
+          min-height: 220px;
+          padding: 12px;
+        }
+        footer {
+          flex-direction: column-reverse;
+          gap: 8px;
+          margin-top: 20px;
+          padding-top: 16px;
+        }
+        button {
+          width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header class="view-header">
+        <div>
+          <h1>Existing image</h1>
+          <p id="status" role="status" aria-live="polite">Waiting for an image preview request…</p>
+        </div>
+        <!-- Existing public/favicon-48.png brand asset, embedded for the standalone App. -->
+        <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Social Neuron</span>
+      </header>
+      <figure class="media-stage" aria-label="Existing image preview">
+        <img id="preview" alt="Requested existing image" referrerpolicy="no-referrer" hidden />
+        <div class="media-placeholder" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+            <circle cx="8" cy="8" r="1.5" />
+            <path d="m3 16 5-5 4 4 3-3 6 6" />
+          </svg>
+          <span>Image preview</span>
+        </div>
+      </figure>
+      <p id="expiry"></p>
+      <footer>
+        <button id="refresh" disabled>Refresh access</button>
+        <button id="open" disabled>Open existing image</button>
+      </footer>
+    </main>
+    <script type="module" src="/src/mcp-app.ts"></script>
+  </body>
+</html>

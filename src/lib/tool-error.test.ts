@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { toolError, isToolError, classifyToolError, type ToolErrorCode } from './tool-error.js';
+import {
+  toolError,
+  isToolError,
+  classifyToolError,
+  stripInternalRefs,
+  withNextStep,
+  type ToolErrorCode,
+} from './tool-error.js';
 
 describe('toolError', () => {
   it('returns an MCP isError result with a machine-readable error_type', () => {
@@ -114,5 +121,55 @@ describe('classifyToolError', () => {
   it('ignores an unknown error_type and falls through', () => {
     const bogus = { structuredContent: { error: { error_type: 'totally_made_up' } } };
     expect(classifyToolError(bogus)).toBe('server_error');
+  });
+});
+
+describe('stripInternalRefs', () => {
+  it('removes an issue number and keeps the words around it', () => {
+    expect(
+      stripInternalRefs(
+        'Voice "Daniel" is unavailable (provider outage, #1234); substituted the closest voice.'
+      )
+    ).toBe('Voice "Daniel" is unavailable (provider outage); substituted the closest voice.');
+  });
+
+  it.each([
+    ['Failed, see issue #2345.', 'Failed, see.'],
+    ['Known problem (#1234)', 'Known problem'],
+    ['Tracked in PR #3456 and ticket #12', 'Tracked in and'],
+    ['internal error (#1234, #4567)', 'internal error'],
+  ])('strips every reference from %s', (input, expected) => {
+    expect(stripInternalRefs(input)).toBe(expected);
+    expect(stripInternalRefs(input)).not.toMatch(/#\d/);
+  });
+
+  it('leaves ordinary text, hashtags and single-digit counts alone', () => {
+    for (const text of [
+      'Slide #1 of 5',
+      'Post with #marketing tag',
+      'No reference here.',
+      'Use #2026 theme',
+      'price #12345',
+      'colour #123456',
+      '(see #1234 for details)',
+      'express #1234 delivery',
+      'line one\nline two',
+    ]) {
+      expect(stripInternalRefs(text)).toBe(text);
+    }
+  });
+});
+
+describe('withNextStep', () => {
+  it('joins what happened and the next step as two sentences', () => {
+    expect(withNextStep('No job found', 'use the job_id from generate_image.')).toBe(
+      'No job found. Next step: use the job_id from generate_image.'
+    );
+  });
+
+  it('does not double the full stop', () => {
+    expect(withNextStep('Save failed.', 'call update_content_plan.')).toBe(
+      'Save failed. Next step: call update_content_plan.'
+    );
   });
 });

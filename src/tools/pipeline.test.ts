@@ -72,6 +72,29 @@ describe('pipeline tools', () => {
       expect(text).not.toContain('NOT READY');
     });
 
+    it('describes waiting approvals without blaming earlier pipeline runs', async () => {
+      mockCallEdgeFunction.mockResolvedValueOnce({
+        data: {
+          success: true,
+          credits: 500,
+          estimated_cost: 25,
+          connected_platforms: ['tiktok'],
+          missing_platforms: [],
+          has_brand: true,
+          pending_approvals: 2,
+          latest_insight: { id: 'i1', generated_at: new Date().toISOString() },
+          insight_age: 1,
+          insights_fresh: true,
+        },
+        error: null,
+      } as any);
+
+      const handler = server.getHandler('check_pipeline_readiness')!;
+      const text = (await handler({ platforms: ['tiktok'], estimated_posts: 5 })).content[0].text;
+      expect(text).toContain('2 planned post(s) are waiting for approval');
+      expect(text).not.toContain('previous runs');
+    });
+
     it('returns not ready with insufficient credits', async () => {
       mockCallEdgeFunction.mockResolvedValueOnce({
         data: {
@@ -156,6 +179,43 @@ describe('pipeline tools', () => {
   // run_content_pipeline
   // =========================================================================
   describe('run_content_pipeline', () => {
+    it.each([0, 1, 15, 100])(
+      'rejects cap %s before any downstream work, including dry runs',
+      async max_credits => {
+        for (const dry_run of [false, true]) {
+          const result = await server.getHandler('run_content_pipeline')!({
+            topic: 'Budget test',
+            platforms: ['youtube'],
+            max_credits,
+            dry_run,
+            schedule_confirmed: true,
+          });
+          expect(result.isError).toBe(true);
+          expect(result.content[0].text).toContain('pipeline_credit_limit_unsupported');
+          expect(result.content[0].text).toContain(
+            'Do not retry without max_credits unless the user explicitly approves uncapped spend.'
+          );
+          expect(result.structuredContent.error).toMatchObject({
+            error_type: 'policy_block',
+            reason: 'pipeline_credit_limit_unsupported',
+          });
+          expect(mockCallEdgeFunction).not.toHaveBeenCalled();
+          expect(mockResolveProjectStrict).not.toHaveBeenCalled();
+          expect(mockGetUserId).not.toHaveBeenCalled();
+        }
+      }
+    );
+
+    it.each([-1, Infinity, -Infinity, NaN, '15', null])(
+      'rejects invalid cap %s in the registered schema',
+      value => {
+        const registration = server.tool.mock.calls.find(
+          call => call[0] === 'run_content_pipeline'
+        )!;
+        expect(registration[2].max_credits.safeParse(value).success).toBe(false);
+      }
+    );
+
     it('fails closed before dry-run generation spend when project scope is ambiguous', async () => {
       mockResolveProjectStrict.mockResolvedValueOnce({
         error: 'project_id is required — your account has 2 projects.',
@@ -290,6 +350,43 @@ describe('pipeline tools', () => {
       expect(mockCallEdgeFunction).not.toHaveBeenCalled();
     });
 
+    // A run that cannot be recorded must stop before the paid planning call.
+    it.each([
+      [
+        'refuses',
+        { data: { success: false, error: 'pipeline_unavailable: switched off' }, error: null },
+        'pipeline_unavailable',
+      ],
+      ['errors', { data: null, error: 'Backend request failed (HTTP 500).' }, 'HTTP 500'],
+    ])(
+      'stops before the paid planning call when run creation %s',
+      async (_label, createResult, expectedText) => {
+        // budget-check
+        mockCallEdgeFunction.mockResolvedValueOnce({
+          data: { success: true, credits: 500 },
+          error: null,
+        } as any);
+        // create pipeline run
+        mockCallEdgeFunction.mockResolvedValueOnce(createResult as any);
+
+        const result = await server.getHandler('run_content_pipeline')!({
+          topic: 'AI tips',
+          platforms: ['tiktok'],
+          days: 1,
+          posts_per_day: 1,
+          dry_run: true,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('Pipeline did not start');
+        expect(result.content[0].text).toContain(expectedText);
+        expect(result.content[0].text).toContain('Nothing was generated or charged');
+        const calledFunctions = mockCallEdgeFunction.mock.calls.map(call => call[0]);
+        expect(calledFunctions).not.toContain('social-neuron-ai');
+        expect(mockCallEdgeFunction).toHaveBeenCalledTimes(2);
+      }
+    );
+
     it('runs full pipeline in dry_run mode', async () => {
       // budget-check
       mockCallEdgeFunction.mockResolvedValueOnce({
@@ -356,6 +453,138 @@ describe('pipeline tools', () => {
       expect(parsed.data.stages_completed).toContain('quality_check');
       expect(parsed.data.stages_skipped).toContain('schedule');
     });
+
+    it('assigns distinct ids when the generated plan repeats a post id', async () => {
+      mockCallEdgeFunction.mockImplementation((fn: string) => {
+        if (fn === 'social-neuron-ai') {
+          return Promise.resolve({
+            data: {
+              text: JSON.stringify([
+                {
+                  id: 'repeated-id',
+                  day: 1,
+                  platform: 'tiktok',
+                  content_type: 'caption',
+                  caption: 'First generated post',
+                  hook: 'First hook',
+                  angle: 'First angle',
+                },
+                {
+                  id: 'repeated-id',
+                  day: 1,
+                  platform: 'tiktok',
+                  content_type: 'caption',
+                  caption: 'Second generated post',
+                  hook: 'Second hook',
+                  angle: 'Second angle',
+                },
+              ]),
+            },
+            error: null,
+          } as any);
+        }
+        return Promise.resolve({ data: { success: true, credits: 500 }, error: null } as any);
+      });
+
+      const result = await server.getHandler('run_content_pipeline')!({
+        topic: 'AI tips',
+        platforms: ['tiktok'],
+        days: 1,
+        posts_per_day: 2,
+        approval_mode: 'auto',
+        auto_approve_threshold: 1,
+        dry_run: true,
+        skip_stages: ['quality'],
+        response_format: 'json',
+      });
+
+      const persistCall = mockCallEdgeFunction.mock.calls.find(
+        call => call[0] === 'mcp-data' && (call[1] as any)?.plan_status === 'persist-plan'
+      );
+      const approvalCall = mockCallEdgeFunction.mock.calls.find(
+        call => call[0] === 'mcp-data' && (call[1] as any)?.plan_status === 'upsert-approvals'
+      );
+      const persistedIds = ((persistCall?.[1] as any)?.plan_payload.posts ?? []).map(
+        (post: { id: string }) => post.id
+      );
+      const approvalIds = ((approvalCall?.[1] as any)?.posts ?? []).map(
+        (post: { post_id: string }) => post.post_id
+      );
+
+      expect(result.isError).toBeUndefined();
+      expect(persistedIds).toHaveLength(2);
+      expect(new Set(persistedIds).size).toBe(2);
+      expect(approvalIds).toEqual(persistedIds);
+    });
+
+    it.each(['persist-plan', 'upsert-approvals'] as const)(
+      'returns an error and skips scheduling when %s fails',
+      async failedAction => {
+        mockCallEdgeFunction.mockImplementation((fn: string, body: any) => {
+          if (fn === 'mcp-data' && body?.action === 'connected-accounts') {
+            return Promise.resolve({
+              data: {
+                success: true,
+                accounts: [
+                  {
+                    id: 'tiktok-account-1',
+                    platform: 'TikTok',
+                    project_id: 'test-project-id',
+                    status: 'active',
+                  },
+                ],
+              },
+              error: null,
+            } as any);
+          }
+          if (fn === 'social-neuron-ai') {
+            return Promise.resolve({
+              data: {
+                text: JSON.stringify([
+                  {
+                    id: 'post-1',
+                    day: 1,
+                    platform: 'tiktok',
+                    content_type: 'caption',
+                    caption:
+                      'How to build a repeatable content workflow for your audience — save this practical framework and try it today!',
+                    hook: 'Stop guessing what to post',
+                    angle: 'Practical workflow',
+                    title: 'A practical workflow',
+                  },
+                ]),
+              },
+              error: null,
+            } as any);
+          }
+          if (fn === 'mcp-data' && body?.plan_status === failedAction) {
+            return Promise.resolve({ data: null, error: `${failedAction} failed` } as any);
+          }
+          return Promise.resolve({ data: { success: true, credits: 500 }, error: null } as any);
+        });
+
+        const result = await server.getHandler('run_content_pipeline')!({
+          topic: 'AI tips',
+          platforms: ['tiktok'],
+          days: 1,
+          posts_per_day: 1,
+          approval_mode: 'auto',
+          auto_approve_threshold: 1,
+          dry_run: false,
+          schedule_confirmed: true,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain(
+          failedAction === 'persist-plan'
+            ? 'Plan persistence was rejected'
+            : 'Approval queue persistence was rejected'
+        );
+        expect(mockCallEdgeFunction.mock.calls.some(call => call[0] === 'schedule-post')).toBe(
+          false
+        );
+      }
+    );
 
     it('fails gracefully when AI returns bad data', async () => {
       // Stage 0 preflight: connected-account routing check
@@ -613,7 +842,6 @@ describe('pipeline tools', () => {
         auto_approve_threshold: 1,
         dry_run: false,
         schedule_confirmed: true,
-        max_credits: 16,
         response_format: 'json',
       });
 
@@ -775,6 +1003,44 @@ describe('pipeline tools', () => {
       const result = await handler({ plan_id: TEST_PLAN_ID });
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('No content plan found');
+    });
+
+    it('returns an error when approval results cannot be saved', async () => {
+      mockCallEdgeFunction.mockResolvedValueOnce({
+        data: {
+          success: true,
+          plan: {
+            id: TEST_PLAN_ID,
+            project_id: 'proj-1',
+            status: 'draft',
+            plan_payload: {
+              posts: [
+                {
+                  id: 'p1',
+                  platform: 'tiktok',
+                  caption:
+                    'A practical breakdown of the workflow that helped us grow to 50K followers',
+                  hook: 'From 0 to 50K in 6 months',
+                  angle: 'Case study',
+                  content_type: 'caption',
+                  day: 1,
+                  date: '2026-03-19',
+                },
+              ],
+            },
+          },
+        },
+        error: null,
+      } as any);
+      mockCallEdgeFunction.mockResolvedValueOnce({
+        data: null,
+        error: 'approval result write failed',
+      } as any);
+
+      const result = await server.getHandler('auto_approve_plan')!({ plan_id: TEST_PLAN_ID });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Approval result persistence was rejected');
     });
 
     it('returns JSON format', async () => {

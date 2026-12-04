@@ -95,6 +95,7 @@ vi.mock('./lib/supabase.js', async importOriginal => {
     resolveProjectForConnectedAccountTool,
     resolveProjectStrict,
     listAccessibleProjectsWithAccountStatus: vi.fn(async () => []),
+    getCredentialProjectIds: vi.fn(() => null),
     getSupabaseUrl: vi.fn(() => 'https://test.supabase.co'),
     getServiceKey: vi.fn(() => 'test-service-key'),
     initializeAuth: vi.fn(async () => {}),

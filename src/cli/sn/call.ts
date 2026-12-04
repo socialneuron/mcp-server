@@ -1,5 +1,5 @@
 /**
- * `sn call <tool> [--json '{...}'] [--arg k=v ...]`
+ * `sn call <tool> [--json '{...}'] [--arg k=v ...] [--project <id>]`
  *
  * Generic tool invoker — the CLI's local mirror of what an agent sees over MCP /
  * REST. It runs the tool through the SAME projection the `/v1/tools/{name}` REST
@@ -16,6 +16,34 @@ function fail(message: string, asJson: boolean): never {
   if (asJson) emitSnResult({ ok: false, command: 'call', error: message }, true);
   else console.error(`Error: ${message}`);
   process.exit(1);
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Applies `--project` to the tool arguments. The body's `project_id` stays the
+ * only brand selector on the wire; two different brands are refused, not chosen.
+ */
+export function applyProjectFlag(
+  args: SnArgs,
+  toolArgs: Record<string, unknown>
+): { args: Record<string, unknown>; error?: string } {
+  const project = args.project ?? args['project-id'];
+  if (project === undefined) return { args: toolArgs };
+  if (
+    args.project !== undefined &&
+    args['project-id'] !== undefined &&
+    args.project !== args['project-id']
+  ) {
+    return { args: toolArgs, error: '--project and --project-id name different brands.' };
+  }
+  if (typeof project !== 'string' || !UUID_PATTERN.test(project)) {
+    return { args: toolArgs, error: '--project must be a project UUID.' };
+  }
+  if (toolArgs.project_id !== undefined && toolArgs.project_id !== project) {
+    return { args: toolArgs, error: '--project and project_id name different brands.' };
+  }
+  return { args: { ...toolArgs, project_id: project } };
 }
 
 /** Parse the tool arguments from `--json` (preferred) or repeated `--arg k=v`. */
@@ -54,13 +82,15 @@ function parseToolArgs(args: SnArgs, asJson: boolean): Record<string, unknown> {
 export async function handleCall(args: SnArgs, asJson: boolean): Promise<void> {
   const toolName = args._[0];
   if (!toolName) {
-    fail("Usage: sn call <tool> [--json '{...}'] [--arg k=v]", asJson);
+    fail("Usage: sn call <tool> [--json '{...}'] [--arg k=v] [--project <id>]", asJson);
   }
   if (!restToolNames().has(toolName)) {
     fail(`Unknown tool '${toolName}'. Run 'sn tools' to list callable tools.`, asJson);
   }
 
-  const toolArgs = parseToolArgs(args, asJson);
+  const withProject = applyProjectFlag(args, parseToolArgs(args, asJson));
+  if (withProject.error) fail(withProject.error, asJson);
+  const toolArgs = withProject.args;
 
   // Resolve the caller's real scopes from their stored key (same path as `sn info`).
   const { loadApiKey } = await import('../credentials.js');
@@ -83,6 +113,7 @@ export async function handleCall(args: SnArgs, asJson: boolean): Promise<void> {
       assetsGenerated: 0,
       surface: 'cli',
       projectId: auth.projectId ?? null,
+      projectIds: auth.projectIds ?? null,
     },
     () => invokeToolRest(toolName, toolArgs)
   );

@@ -2,6 +2,26 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 3.0.0 - 2026-12-04
+
+### Breaking Changes
+
+- Dropped Node.js 20 support (Node 20 reached end-of-life); declared engine floors are now `>=22.23.5 <23 || >=24.22.1 <25 || >=26.12.1`.
+
+### Added
+
+- Separated `src/tools/music.ts` module (`generate_music`) with updated rate-limit and tool-catalog integration.
+- Upload session workflow (`request_upload_session`, `create_upload_url`, `complete_upload_session`, `wait_for_upload`) and `upload-session` interactive MCP App (hidden behind `HIDDEN_FAILING_TOOLS` until backend activation).
+- Media preview interactive MCP App (`apps/media-preview`) gated by `MCP_MEDIA_PREVIEW_APP_ENABLED=true`.
+- Account status readiness tool (`get_account_status`, scope-exempt) and `get_niche_inspiration` ideation alias; `preview_skill` workflow preview tool.
+- HTTP/REST hardening: `idempotency_key` replay protection (`src/lib/idempotency.ts`), machine-readable `agent-error` JSON envelopes including `/v1` 404 responses, frame-aware SSE keepalive, RFC 9207 `iss` authorization response middleware, `ToolProfile` request routing, and post-hoc `outputSchema` wiring (`src/lib/tool-output-schemas.ts`).
+
+### Fixed
+
+- Fail closed with project-list `validation_error` guidance when multi-project resolution is ambiguous across read/write tools.
+- Generalized `scripts/verify-dependency-contracts.mjs` to enforce full-version Node engine compatibility across all direct production dependencies.
+- Normalized brand color hex codes into color words (`src/lib/hexColorWords.ts`) for carousel prompts and improved `get_media_url` fallback reporting when async jobs are still rendering or failed.
+
 ## 2.1.6 - 2026-11-07
 
 ### Fixed

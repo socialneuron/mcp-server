@@ -16,17 +16,20 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerAllTools, applyScopeEnforcement } from './register-tools.js';
 import { getRequestScopes } from './request-context.js';
 import { MCP_VERSION } from './version.js';
-import { TOOL_CATALOG } from './tool-catalog.js';
+import { publicToolsForProfile, toolDispatchError, type ToolProfile } from './tool-profile.js';
 
 export interface McpToolResult {
   content?: Array<{ type: string; text?: string; [k: string]: unknown }>;
-  structuredContent?: { error?: { error_type?: string; message?: string; [k: string]: unknown } };
+  structuredContent?: {
+    error?: { error_type?: string; message?: string; [k: string]: unknown };
+    [k: string]: unknown;
+  };
   isError?: boolean;
 }
 
 type CallHandler = (req: unknown, ctx: unknown) => Promise<McpToolResult>;
 
-let cachedCallHandler: CallHandler | null | undefined;
+const cachedHandlers = new Map<ToolProfile, CallHandler | null>();
 
 /**
  * Build (once) a shared MCP server for REST invocation and return its
@@ -34,8 +37,9 @@ let cachedCallHandler: CallHandler | null | undefined;
  * from `requestContext`, so a single shared server safely serves concurrent
  * requests — the AsyncLocalStorage store is what varies, not the server.
  */
-function getCallHandler(): CallHandler | null {
-  if (cachedCallHandler !== undefined) return cachedCallHandler;
+function getCallHandler(profile: ToolProfile): CallHandler | null {
+  if (cachedHandlers.has(profile)) return cachedHandlers.get(profile)!;
+  let cachedCallHandler: CallHandler | null;
 
   try {
     const server = new McpServer({ name: 'socialneuron-rest', version: MCP_VERSION });
@@ -43,7 +47,7 @@ function getCallHandler(): CallHandler | null {
     // exactly as the /mcp route does. Falls back to [] (default-deny) if no
     // request context — never to a permissive default.
     applyScopeEnforcement(server, () => getRequestScopes() ?? []);
-    registerAllTools(server, { skipScreenshots: true });
+    registerAllTools(server, { skipScreenshots: true, toolProfile: profile });
 
     const handlers = (
       server as unknown as { server: { _requestHandlers: Map<string, CallHandler> } }
@@ -53,21 +57,18 @@ function getCallHandler(): CallHandler | null {
     console.error('[rest] failed to build REST invocation server:', (err as Error)?.message);
     cachedCallHandler = null;
   }
+  cachedHandlers.set(profile, cachedCallHandler);
   return cachedCallHandler;
 }
 
 /** Test-only: drop the memoized handler so a fresh build can be exercised. */
 export function __resetRestInvokeCache(): void {
-  cachedCallHandler = undefined;
+  cachedHandlers.clear();
 }
 
-/** The set of tool names reachable over REST (the public catalog surface). */
-export function restToolNames(): Set<string> {
-  return new Set(
-    TOOL_CATALOG.filter(t => !t.localOnly && !t.internal && !t.hiddenFromPublicCount).map(
-      t => t.name
-    )
-  );
+/** Public REST names; hidden-count operations remain authenticated-MCP-only. */
+export function restToolNames(profile: ToolProfile = 'full'): Set<string> {
+  return new Set(publicToolsForProfile(profile).map(t => t.name));
 }
 
 /**
@@ -78,9 +79,12 @@ export function restToolNames(): Set<string> {
  */
 export async function invokeToolRest(
   name: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  profile: ToolProfile = 'full'
 ): Promise<McpToolResult> {
-  const handler = getCallHandler();
+  const denied = toolDispatchError(name, profile, true);
+  if (denied) return denied;
+  const handler = getCallHandler(profile);
   if (!handler) {
     return {
       isError: true,
@@ -100,6 +104,19 @@ export async function invokeToolRest(
   }
   // Same shape the SDK's tools/call handler expects.
   return handler({ method: 'tools/call', params: { name, arguments: args ?? {} } }, {});
+}
+
+/** The structured `code` detail of an error result, from either output channel. */
+function errorCode(result: McpToolResult): string | undefined {
+  const sc = result.structuredContent?.error as { code?: unknown } | undefined;
+  if (typeof sc?.code === 'string') return sc.code;
+  const text = result.content?.find(c => c.type === 'text')?.text ?? '';
+  try {
+    const parsed = JSON.parse(text) as { code?: unknown };
+    return typeof parsed.code === 'string' ? parsed.code : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const KNOWN_ERROR_TYPES = new Set([
@@ -154,6 +171,8 @@ export function extractRestError(result: McpToolResult): { error_type: string; m
  */
 export function httpStatusForResult(result: McpToolResult): number {
   if (!result.isError) return 200;
+  // A body `request_id` reused for a different payload is a conflict, not bad input.
+  if (errorCode(result) === 'idempotency_conflict') return 409;
   switch (extractRestError(result).error_type) {
     case 'validation_error':
     case 'policy_block':

@@ -120,15 +120,10 @@ export interface ClientIdentitySignal {
 }
 
 /**
- * Derive a stable identity key for the connecting client so repeated
- * `initialize` calls from the SAME logical client (e.g. a browser tab
- * reconnecting, or a connector re-handshaking) can be recognized and
- * replaced instead of accumulating a new session every time.
- *
- * Preference order: MCP `clientInfo.name`+`version` (protocol-level, most
- * stable) > `User-Agent` header (coarser — collapses all clients sharing one
- * UA string, e.g. every tab of the same browser) > a constant bucket for
- * clients that supply neither (still caps accumulation, just coarsely).
+ * Group sessions by client software for confirmed-dead cleanup. This is NOT
+ * a connection identity: independent host requests, tabs and devices can all
+ * advertise the same name/version or User-Agent. Never evict a healthy session
+ * merely because a new initialization derives the same key.
  */
 export function deriveClientKey(signal: ClientIdentitySignal): string {
   const name = typeof signal.clientInfo?.name === 'string' ? signal.clientInfo.name.trim() : '';
@@ -147,17 +142,13 @@ export function deriveClientKey(signal: ClientIdentitySignal): string {
 }
 
 /**
- * Find every session for `userId` sharing `clientKey` that is safe to
- * replace. 🔴 An in-flight RPC is sacred: safe means idle
- * (`activeRequests === 0`) — NEVER a session with `activeRequests > 0`, not
- * even one whose SSE stream is confirmed dead (the POST and the stream are
- * separate requests; see `isSessionForceReclaimable`), and never on the
- * strength of staleness/age alone. `generate_content` allows up to 90s and
- * `wait_for_connection` up to 600s; an age-based heuristic here would kill
- * exactly those calls and lose the paid external work in flight (the P0 this
- * function was rewritten to close, 2026-07-15). Used on `initialize` to
- * collapse repeated handshakes from the same logical client into a single
- * session instead of stacking a new one every time.
+ * Eagerly reclaim only confirmed-dead, drained sessions for this user/client.
+ * A healthy idle session may belong to another live connection between calls,
+ * even immediately after initialize. Client software identity is not evidence
+ * that a new initialization replaces that connection.
+ *
+ * Capacity-pressure LRU and the periodic idle sweeper remain separate bounds.
+ * Neither confirmed-dead cleanup nor those paths may interrupt an active POST.
  */
 export function findReplaceableClientSessionIds(
   sessions: ReadonlyMap<string, SessionUsage>,
@@ -168,6 +159,7 @@ export function findReplaceableClientSessionIds(
 
   for (const [sessionId, entry] of sessions) {
     if (entry.userId !== userId || entry.clientKey !== clientKey) continue;
+    if (entry.streamDead !== true) continue;
     if (!isSessionForceReclaimable(entry)) continue; // protects any in-flight request
 
     ids.push(sessionId);

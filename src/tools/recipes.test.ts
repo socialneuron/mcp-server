@@ -1,15 +1,18 @@
 /**
  * P1.3 — recipe tools were dead-routed (mcp-data had no recipe actions → "Unknown
  * action"). The handlers now live in mcp-data and return TOP-LEVEL shapes. These
- * tests pin the contract recipes.ts consumes (recipes.ts itself is unchanged), so a
- * future change to either side that breaks the shape is caught.
+ * tests pin the backend response shapes and the explicit preview/confirmation
+ * contract required before a recipe can spend credits or publish.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockServer } from '../test-setup.js';
 import { registerRecipeTools } from './recipes.js';
+import { recipePreviewFingerprint } from '../lib/recipe-preview.js';
+import { classifyToolError } from '../lib/tool-error.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { getAuthenticatedScopes } from '../lib/supabase.js';
 import { getRequestScopes } from '../lib/request-context.js';
+import { z } from 'zod';
 
 vi.mock('../lib/edge-function.js');
 vi.mock('../lib/supabase.js', async importOriginal => {
@@ -23,13 +26,38 @@ vi.mock('../lib/request-context.js', async importOriginal => {
 const mockCallEdge = vi.mocked(callEdgeFunction);
 const mockAuthScopes = vi.mocked(getAuthenticatedScopes);
 const mockRequestScopes = vi.mocked(getRequestScopes);
+const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
+const CONFIRMED_EXECUTION = {
+  project_id: PROJECT_ID,
+  dry_run: false,
+  confirm: true,
+  approval_confirmed: true,
+};
+
+beforeEach(() => {
+  mockCallEdge.mockReset();
+  mockAuthScopes.mockReturnValue(['mcp:read', 'mcp:write']);
+  mockRequestScopes.mockReturnValue(null);
+});
 
 /** Details response for a recipe with no distribution step. */
 const NON_DISTRIBUTING_DETAILS = {
   data: {
     recipe: {
+      id: 'recipe-1',
+      version: '1.0.0' as string | null,
+      project_id: null as string | null,
       slug: 'weekly-ig',
       name: 'Weekly IG',
+      estimated_credits: 18,
+      estimated_duration_seconds: 120,
+      requires_approval: true,
+      approval_policy: null as Record<string, unknown> | null,
+      graduation_config: {} as Record<string, unknown> | null,
+      max_retries: 3,
+      pillar_slug: [] as string[] | null,
+      default_inputs: { platform: 'instagram' },
+      inputs_schema: [{ id: 'topic', type: 'string', required: true }],
       steps: [
         { id: 's1', type: 'ideate', name: 'Ideate' },
         { id: 's2', type: 'generate_content', name: 'Generate' },
@@ -43,6 +71,7 @@ const NON_DISTRIBUTING_DETAILS = {
 const DISTRIBUTING_DETAILS = {
   data: {
     recipe: {
+      ...NON_DISTRIBUTING_DETAILS.data.recipe,
       slug: 'weekly-ig',
       name: 'Weekly IG',
       steps: [
@@ -53,6 +82,16 @@ const DISTRIBUTING_DETAILS = {
   },
   error: null,
 };
+
+function confirmedExecutionFor(
+  recipe = NON_DISTRIBUTING_DETAILS.data.recipe,
+  inputs: Record<string, unknown> = { topic: 'AI' }
+) {
+  return {
+    ...CONFIRMED_EXECUTION,
+    preview_fingerprint: recipePreviewFingerprint(recipe, PROJECT_ID, inputs),
+  };
+}
 
 describe('recipe tools (P1.3 mcp-data routing)', () => {
   let server: ReturnType<typeof createMockServer>;
@@ -204,6 +243,7 @@ describe('recipe tools (P1.3 mcp-data routing)', () => {
       error: null,
     });
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(),
       slug: 'weekly-ig',
       inputs: { topic: 'AI' },
       response_format: 'text',
@@ -264,6 +304,7 @@ describe('execute_recipe requires mcp:distribute for distributing recipes', () =
   it('refuses a distribute-step recipe when the session lacks mcp:distribute', async () => {
     mockCallEdge.mockResolvedValueOnce(DISTRIBUTING_DETAILS);
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(DISTRIBUTING_DETAILS.data.recipe),
       slug: 'weekly-ig',
       inputs: { topic: 'AI' },
     });
@@ -284,6 +325,7 @@ describe('execute_recipe requires mcp:distribute for distributing recipes', () =
       error: null,
     });
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(DISTRIBUTING_DETAILS.data.recipe),
       slug: 'weekly-ig',
       inputs: { topic: 'AI' },
     });
@@ -300,6 +342,7 @@ describe('execute_recipe requires mcp:distribute for distributing recipes', () =
       error: null,
     });
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(),
       slug: 'weekly-ig',
       inputs: { topic: 'AI' },
     });
@@ -307,20 +350,13 @@ describe('execute_recipe requires mcp:distribute for distributing recipes', () =
   });
 
   it('refuses a webhook-step recipe when the session lacks mcp:distribute', async () => {
-    mockCallEdge.mockResolvedValueOnce({
-      data: {
-        recipe: {
-          slug: 'weekly-ig',
-          name: 'Weekly IG',
-          steps: [
-            { id: 's1', type: 'generate_content', name: 'Generate' },
-            { id: 's2', type: 'webhook', name: 'Notify endpoint' },
-          ],
-        },
-      },
-      error: null,
-    });
+    const recipe = {
+      ...NON_DISTRIBUTING_DETAILS.data.recipe,
+      steps: [{ id: 's1', type: 'webhook', name: 'Notify endpoint' }],
+    };
+    mockCallEdge.mockResolvedValueOnce({ data: { recipe }, error: null });
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(recipe),
       slug: 'weekly-ig',
       inputs: { topic: 'AI' },
     });
@@ -329,59 +365,57 @@ describe('execute_recipe requires mcp:distribute for distributing recipes', () =
     expect(mockCallEdge).toHaveBeenCalledTimes(1);
   });
 
-  it('proceeds to execution when the step list cannot be resolved (backend re-validates)', async () => {
-    // get-recipe-details hides recipes the details surface does not expose
-    // (and can fail transiently); execute-recipe re-reads steps and enforces
-    // effect scopes server-side, so the pre-flight must not block execution
-    // it cannot classify.
-    mockCallEdge.mockResolvedValueOnce({ data: null, error: 'Backend request failed (HTTP 500).' });
-    mockCallEdge.mockResolvedValueOnce({
-      data: { run_id: 'run-4', status: 'pending', message: 'queued' },
-      error: null,
-    });
+  it('does not use process-wide full scope to override restricted request scopes', async () => {
+    mockAuthScopes.mockReturnValue(['mcp:full']);
+    mockRequestScopes.mockReturnValue(['mcp:write']);
+    mockCallEdge.mockResolvedValueOnce(DISTRIBUTING_DETAILS);
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(DISTRIBUTING_DETAILS.data.recipe, {}),
+      slug: 'weekly-ig',
+      inputs: {},
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('mcp:distribute');
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not execute when the preview lookup fails', async () => {
+    mockCallEdge.mockResolvedValueOnce({ data: null, error: 'Backend request failed (HTTP 500).' });
+    const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(),
       slug: 'weekly-ig',
       inputs: { topic: 'AI' },
     });
-    expect(result.isError).toBeFalsy();
-    expect((mockCallEdge.mock.calls[1][1] as Record<string, unknown>).action).toBe(
-      'execute-recipe'
-    );
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('HTTP 500');
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
   });
 
-  it('proceeds when the recipe is not visible to the details lookup', async () => {
+  it('does not execute when the recipe is not visible to the details lookup', async () => {
     mockCallEdge.mockResolvedValueOnce({ data: { recipe: null }, error: null });
-    mockCallEdge.mockResolvedValueOnce({
-      data: { run_id: 'run-5', status: 'pending', message: 'queued' },
-      error: null,
-    });
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(),
       slug: 'project-scoped-recipe',
       inputs: { topic: 'AI' },
     });
-    expect(result.isError).toBeFalsy();
-    expect((mockCallEdge.mock.calls[1][1] as Record<string, unknown>).action).toBe(
-      'execute-recipe'
-    );
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('not visible');
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
   });
 
-  it('proceeds when steps are missing or not an array (backend re-validates)', async () => {
+  it('does not execute when steps are missing or not an array', async () => {
     mockCallEdge.mockResolvedValueOnce({
       data: { recipe: { slug: 'weekly-ig', name: 'Weekly IG', steps: null } },
       error: null,
     });
-    mockCallEdge.mockResolvedValueOnce({
-      data: { run_id: 'run-6', status: 'pending', message: 'queued' },
-      error: null,
-    });
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(),
       slug: 'weekly-ig',
       inputs: { topic: 'AI' },
     });
-    expect(result.isError).toBeFalsy();
-    expect((mockCallEdge.mock.calls[1][1] as Record<string, unknown>).action).toBe(
-      'execute-recipe'
-    );
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('steps are unavailable');
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
   });
 
   it('mcp:full grants mcp:distribute via the scope hierarchy (existing full-scope keys keep working)', async () => {
@@ -392,10 +426,519 @@ describe('execute_recipe requires mcp:distribute for distributing recipes', () =
       error: null,
     });
     const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(DISTRIBUTING_DETAILS.data.recipe),
       slug: 'weekly-ig',
       inputs: { topic: 'AI' },
     });
     expect(result.isError).toBeFalsy();
+  });
+});
+
+describe('execute_recipe preview and explicit execution contract', () => {
+  let server: ReturnType<typeof createMockServer>;
+
+  beforeEach(() => {
+    server = createMockServer();
+    registerRecipeTools(server as any);
+  });
+
+  it('registers a required project and safe preview defaults', () => {
+    const registration = server.tool.mock.calls.find(([name]) => name === 'execute_recipe')!;
+    const schema = z.object(registration[2]);
+    expect(schema.parse({ slug: 'weekly-ig', project_id: PROJECT_ID, inputs: {} })).toEqual({
+      slug: 'weekly-ig',
+      project_id: PROJECT_ID,
+      inputs: {},
+      dry_run: true,
+      confirm: false,
+      approval_confirmed: false,
+    });
+    expect(schema.safeParse({ slug: 'weekly-ig', inputs: {} }).success).toBe(false);
+    expect(
+      schema.safeParse({ slug: 'weekly-ig', project_id: 'not-a-uuid', inputs: {} }).success
+    ).toBe(false);
+  });
+
+  it('defaults to a visible recipe preview without starting a run', async () => {
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    const result = await server.getHandler('execute_recipe')!({
+      slug: 'weekly-ig',
+      project_id: PROJECT_ID,
+      inputs: { topic: 'Review a draft' },
+      response_format: 'json',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0].text).data).toMatchObject({
+      dry_run: true,
+      executed: false,
+      project_id: PROJECT_ID,
+      recipe: {
+        id: 'recipe-1',
+        requires_approval: true,
+        default_inputs: { platform: 'instagram' },
+        steps: NON_DISTRIBUTING_DETAILS.data.recipe.steps,
+      },
+      inputs: { topic: 'Review a draft' },
+      cost_estimate: { credits: 18, duration_seconds: 120 },
+      effects: { step_types: ['ideate', 'generate_content'], requires_distribution_scope: false },
+      execution_requirements: { dry_run: false, confirm: true, approval_confirmed: true },
+    });
+    expect(mockCallEdge).toHaveBeenCalledExactlyOnceWith('mcp-data', {
+      action: 'get-recipe-details',
+      slug: 'weekly-ig',
+      project_id: PROJECT_ID,
+    });
+  });
+
+  it('shows distribution effects and approval gates in a text preview without distribution scope', async () => {
+    mockCallEdge.mockResolvedValueOnce({
+      data: {
+        recipe: {
+          ...NON_DISTRIBUTING_DETAILS.data.recipe,
+          steps: [
+            { id: 'gate', type: 'approval_gate', name: 'Review draft' },
+            { id: 'publish', type: 'distribute', name: 'Publish to Instagram' },
+          ],
+        },
+      },
+      error: null,
+    });
+    const result = await server.getHandler('execute_recipe')!({
+      slug: 'weekly-ig',
+      project_id: PROJECT_ID,
+      inputs: {},
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('no run was started');
+    expect(result.content[0].text).toContain('18 credits');
+    expect(result.content[0].text).toContain('not a guaranteed final cost or spending cap');
+    expect(result.content[0].text).toContain('Review draft (approval_gate)');
+    expect(result.content[0].text).toContain('Publish to Instagram (distribute)');
+    expect(result.content[0].text).toContain('require mcp:distribute');
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { dry_run: false },
+    { dry_run: false, confirm: true },
+    { dry_run: false, approval_confirmed: true },
+    { dry_run: false, confirm: false, approval_confirmed: true },
+    { dry_run: false, confirm: true, approval_confirmed: false },
+  ])('refuses execution when confirmation is incomplete: %j', async flags => {
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    mockCallEdge.mockResolvedValueOnce({
+      data: { run_id: 'unexpected-run', status: 'pending' },
+      error: null,
+    });
+    const result = await server.getHandler('execute_recipe')!({
+      slug: 'weekly-ig',
+      project_id: PROJECT_ID,
+      inputs: {},
+      response_format: 'json',
+      ...flags,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent.error).toMatchObject({
+      error_type: 'validation_error',
+      message: expect.stringContaining('confirm=true and approval_confirmed=true'),
+      preview: { executed: false },
+    });
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, undefined])(
+    'keeps dry_run=%s as a preview even with both confirmations',
+    async dry_run => {
+      mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+      const result = await server.getHandler('execute_recipe')!({
+        ...confirmedExecutionFor(),
+        dry_run,
+        slug: 'weekly-ig',
+        inputs: {},
+        response_format: 'json',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(JSON.parse(result.content[0].text).data.executed).toBe(false);
+      expect(mockCallEdge).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each([undefined, '', 'not-a-uuid'])(
+    'refuses a missing or invalid project (%s) before any backend call',
+    async project_id => {
+      const result = await server.getHandler('execute_recipe')!({
+        ...confirmedExecutionFor(),
+        project_id,
+        slug: 'weekly-ig',
+        inputs: { project_id: PROJECT_ID },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('explicit project_id UUID');
+      expect(mockCallEdge).not.toHaveBeenCalled();
+    }
+  );
+
+  it('fails closed when recipe details return a failure envelope', async () => {
+    mockCallEdge.mockResolvedValueOnce({
+      data: {
+        success: false,
+        error: 'Recipe access denied',
+        recipe: NON_DISTRIBUTING_DETAILS.data.recipe,
+      },
+      error: null,
+    });
+    const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(),
+      slug: 'weekly-ig',
+      inputs: {},
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('Recipe access denied');
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ steps: [null] }, { steps: [{ id: 'unreadable', type: '' }] }])(
+    'does not execute malformed recipe steps: %j',
+    async ({ steps }) => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: { recipe: { ...NON_DISTRIBUTING_DETAILS.data.recipe, steps } },
+        error: null,
+      });
+      const result = await server.getHandler('execute_recipe')!({
+        ...confirmedExecutionFor(),
+        slug: 'weekly-ig',
+        inputs: {},
+      });
+      expect(result.isError).toBe(true);
+      expect(mockCallEdge).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('forwards only the explicit confirmed execution contract at the top level', async () => {
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    mockCallEdge.mockResolvedValueOnce({
+      data: { run_id: 'run-confirmed', status: 'pending' },
+      error: null,
+    });
+    const inputs = { topic: 'Review a generated post', connected_account_id: 'account-1' };
+    const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(NON_DISTRIBUTING_DETAILS.data.recipe, inputs),
+      slug: 'weekly-ig',
+      inputs,
+      response_format: 'json',
+    });
+    expect(mockCallEdge.mock.calls).toEqual([
+      ['mcp-data', { action: 'get-recipe-details', slug: 'weekly-ig', project_id: PROJECT_ID }],
+      ['mcp-data', { action: 'execute-recipe', slug: 'weekly-ig', inputs, ...CONFIRMED_EXECUTION }],
+    ]);
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0].text).data).toEqual({
+      run_id: 'run-confirmed',
+      status: 'pending',
+    });
+  });
+
+  it('keeps backend project authorization authoritative after a successful preview', async () => {
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    mockCallEdge.mockResolvedValueOnce({ data: null, error: 'Project access denied (HTTP 403).' });
+    const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(NON_DISTRIBUTING_DETAILS.data.recipe, {}),
+      slug: 'weekly-ig',
+      inputs: {},
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('Project access denied');
+    expect(result.content[0].text).not.toContain('started');
+  });
+
+  it('does not treat preview confirmation as permission to bypass a backend approval gate', async () => {
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    mockCallEdge.mockResolvedValueOnce({
+      data: { success: false, error: 'Recipe requires an executable approval gate.' },
+      error: null,
+    });
+    const result = await server.getHandler('execute_recipe')!({
+      ...confirmedExecutionFor(NON_DISTRIBUTING_DETAILS.data.recipe, { approval_confirmed: true }),
+      slug: 'weekly-ig',
+      inputs: { approval_confirmed: true },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('requires an executable approval gate');
+    expect(result.content[0].text).not.toContain('started');
+  });
+
+  it.each([
+    { success: false, error: 'Insufficient recipe budget', run_id: 'not-started' },
+    { success: true, status: 'pending' },
+    { run_id: '', status: 'pending' },
+    { run_id: '  ', status: 'pending' },
+    null,
+  ])(
+    'does not report execution success for a failed or unacknowledged backend result: %j',
+    async data => {
+      mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+      mockCallEdge.mockResolvedValueOnce({ data, error: null });
+      const result = await server.getHandler('execute_recipe')!({
+        ...confirmedExecutionFor(NON_DISTRIBUTING_DETAILS.data.recipe, {}),
+        slug: 'weekly-ig',
+        inputs: {},
+        response_format: 'json',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Error:');
+      expect(result.content[0].text).not.toContain('started.');
+    }
+  );
+});
+
+describe('recipe project details and preview operation binding', () => {
+  let server: ReturnType<typeof createMockServer>;
+  beforeEach(() => {
+    server = createMockServer();
+    registerRecipeTools(server as any);
+  });
+
+  async function preview(
+    recipe = NON_DISTRIBUTING_DETAILS.data.recipe,
+    inputs: Record<string, unknown> = {},
+    project_id = PROJECT_ID
+  ) {
+    mockCallEdge.mockResolvedValueOnce({ data: { recipe }, error: null });
+    const response = await server.getHandler('execute_recipe')!({
+      slug: recipe.slug,
+      project_id,
+      inputs,
+      response_format: 'json',
+    });
+    expect(response.isError).toBeFalsy();
+    return JSON.parse(response.content[0].text).data;
+  }
+
+  it('registers optional project details and forwards the chosen project', async () => {
+    const registration = server.tool.mock.calls.find(([name]) => name === 'get_recipe_details')!;
+    const schema = z.object(registration[2]);
+    expect(schema.safeParse({ slug: 'weekly-ig' }).success).toBe(true);
+    expect(schema.safeParse({ slug: 'weekly-ig', project_id: PROJECT_ID }).success).toBe(true);
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    await server.getHandler('get_recipe_details')!({ slug: 'weekly-ig', project_id: PROJECT_ID });
+    expect(mockCallEdge).toHaveBeenCalledExactlyOnceWith(
+      'mcp-data',
+      {
+        action: 'get-recipe-details',
+        slug: 'weekly-ig',
+        project_id: PROJECT_ID,
+      },
+      { skipProjectIdEnrichment: true }
+    );
+  });
+
+  it('preserves omitted-project intent if a scoped key later adds its project', async () => {
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    await server.getHandler('get_recipe_details')!({ slug: 'weekly-ig' });
+    expect(mockCallEdge).toHaveBeenCalledExactlyOnceWith(
+      'mcp-data',
+      {
+        action: 'get-recipe-details',
+        slug: 'weekly-ig',
+        global_only: true,
+      },
+      { skipProjectIdEnrichment: true }
+    );
+  });
+
+  it('classifies invalid project details input as validation_error without a backend call', async () => {
+    const result = await server.getHandler('get_recipe_details')!({
+      slug: 'weekly-ig',
+      project_id: 'invalid',
+    });
+    expect(result.structuredContent.error.error_type).toBe('validation_error');
+    expect(mockCallEdge).not.toHaveBeenCalled();
+  });
+
+  it('returns the fingerprint alongside the complete previewed operation', async () => {
+    const recipe = {
+      ...NON_DISTRIBUTING_DETAILS.data.recipe,
+      steps: [
+        {
+          id: 'step',
+          type: 'generate_content',
+          name: 'Generate',
+          config: { model: 'example-model', instructions: ['one', 'two'] },
+        },
+      ],
+    };
+    const result = await preview(recipe, { topic: 'Review' });
+    expect(result.preview_fingerprint).toMatch(/^v1:[a-f0-9]{64}$/);
+    expect(result.recipe.steps).toEqual(recipe.steps);
+    expect(result.recipe.version).toBe(recipe.version);
+    expect(result.execution_requirements.preview_fingerprint).toBe(result.preview_fingerprint);
+    expect(result.executed).toBe(false);
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
+  });
+
+  it('previews nullable live-schema fields without inventing version, approval, or cost values', async () => {
+    const recipe = {
+      ...NON_DISTRIBUTING_DETAILS.data.recipe,
+      version: null,
+      default_inputs: null,
+      requires_approval: null,
+      estimated_credits: null,
+      estimated_duration_seconds: null,
+      max_retries: null,
+      pillar_slug: null,
+    };
+    for (const response_format of ['json', 'text']) {
+      mockCallEdge.mockResolvedValueOnce({ data: { recipe }, error: null });
+      const response = await server.getHandler('execute_recipe')!({
+        slug: recipe.slug,
+        project_id: PROJECT_ID,
+        inputs: {},
+        response_format,
+      });
+      expect(response.isError).toBeFalsy();
+      if (response_format === 'json') {
+        expect(JSON.parse(response.content[0].text).data).toMatchObject({
+          recipe: {
+            version: null,
+            default_inputs: null,
+            requires_approval: null,
+            approval_policy: null,
+            graduation_config: {},
+            max_retries: null,
+            pillar_slug: null,
+          },
+          cost_estimate: { credits: null, duration_seconds: null },
+        });
+      } else {
+        expect(response.content[0].text).toContain('(version null)');
+        expect(response.content[0].text).toContain('**Recipe approval required:** null');
+        expect(response.content[0].text).toContain('**Recipe defaults:** null');
+        expect(response.content[0].text).toContain('**Stored estimate:** unavailable credits');
+      }
+    }
+  });
+
+  it.each([undefined, '', 'v1:bad', 42])(
+    'three flags cannot execute with missing or invalid fingerprint %j',
+    async preview_fingerprint => {
+      mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+      const result = await server.getHandler('execute_recipe')!({
+        ...CONFIRMED_EXECUTION,
+        slug: 'weekly-ig',
+        inputs: {},
+        preview_fingerprint,
+      });
+      expect(result.structuredContent.error.error_type).toBe('validation_error');
+      expect(result.content[0].text).toContain('preview_fingerprint');
+      // The SDK may strip structuredContent; REST must still classify this as
+      // request validation rather than an internal server failure.
+      expect(classifyToolError({ content: result.content })).toBe('validation_error');
+      expect(mockCallEdge).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each([
+    { id: 'changed-recipe' },
+    { version: '1.0.1' },
+    { project_id: PROJECT_ID },
+    { approval_policy: { expiryHours: 2 } },
+    { graduation_config: { enabled: true, minSamples: 10, minScore: 8 } },
+    { max_retries: 9 },
+    { pillar_slug: ['product-demo'] },
+    {
+      steps: [
+        {
+          id: 'changed',
+          name: 'Changed',
+          type: 'generate_video',
+          config: { model: 'changed-model' },
+        },
+      ],
+    },
+    { default_inputs: { platform: 'youtube' } },
+    { estimated_credits: 19 },
+    { estimated_duration_seconds: 121 },
+    { requires_approval: false },
+    { inputs_schema: [] },
+  ])('rejects definition changes after a real preview: %j', async patch => {
+    const result = await preview();
+    mockCallEdge.mockResolvedValueOnce({
+      data: { recipe: { ...NON_DISTRIBUTING_DETAILS.data.recipe, ...patch } },
+      error: null,
+    });
+    const execution = await server.getHandler('execute_recipe')!({
+      ...CONFIRMED_EXECUTION,
+      slug: 'weekly-ig',
+      inputs: {},
+      preview_fingerprint: result.preview_fingerprint,
+    });
+    expect(execution.structuredContent.error.error_type).toBe('validation_error');
+    expect(execution.content[0].text).toContain('changed since the preview');
+    expect(mockCallEdge.mock.calls.every(([, body]) => body.action === 'get-recipe-details')).toBe(
+      true
+    );
+  });
+
+  it.each([
+    { project_id: '22222222-2222-4222-8222-222222222222', inputs: { topic: 'One' } },
+    { project_id: PROJECT_ID, inputs: { topic: 'Two' } },
+  ])('rejects a changed project or inputs: %j', async changed => {
+    const result = await preview(NON_DISTRIBUTING_DETAILS.data.recipe, { topic: 'One' });
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    const execution = await server.getHandler('execute_recipe')!({
+      ...CONFIRMED_EXECUTION,
+      ...changed,
+      slug: 'weekly-ig',
+      preview_fingerprint: result.preview_fingerprint,
+    });
+    expect(execution.structuredContent.error.error_type).toBe('validation_error');
+    expect(mockCallEdge).toHaveBeenLastCalledWith('mcp-data', {
+      action: 'get-recipe-details',
+      slug: 'weekly-ig',
+      project_id: changed.project_id,
+    });
+    expect(mockCallEdge).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-reads project-aware details and forwards only the authorized execution after a matching preview', async () => {
+    const inputs = { topic: 'Review', options: { first: 1, second: 2 } };
+    const result = await preview(NON_DISTRIBUTING_DETAILS.data.recipe, inputs);
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    mockCallEdge.mockResolvedValueOnce({
+      data: { run_id: 'matching-run', status: 'pending' },
+      error: null,
+    });
+    const execution = await server.getHandler('execute_recipe')!({
+      ...CONFIRMED_EXECUTION,
+      slug: 'weekly-ig',
+      inputs: { options: { second: 2, first: 1 }, topic: 'Review' },
+      preview_fingerprint: result.preview_fingerprint,
+      response_format: 'json',
+    });
+    expect(execution.isError).toBeFalsy();
+    expect(JSON.parse(execution.content[0].text).data.run_id).toBe('matching-run');
+    expect(mockCallEdge.mock.calls.map(([, body]) => body.action)).toEqual([
+      'get-recipe-details',
+      'get-recipe-details',
+      'execute-recipe',
+    ]);
+    expect(mockCallEdge.mock.calls[2][1]).toEqual({
+      action: 'execute-recipe',
+      slug: 'weekly-ig',
+      inputs,
+      ...CONFIRMED_EXECUTION,
+    });
+  });
+
+  it('returns structured validation_error for non-JSON input without executing', async () => {
+    mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
+    const result = await server.getHandler('execute_recipe')!({
+      slug: 'weekly-ig',
+      project_id: PROJECT_ID,
+      inputs: { cost: Infinity },
+    });
+    expect(result.structuredContent.error.error_type).toBe('validation_error');
+    expect(mockCallEdge).toHaveBeenCalledTimes(1);
   });
 });
 

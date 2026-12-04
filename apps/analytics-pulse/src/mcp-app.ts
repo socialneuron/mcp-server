@@ -33,9 +33,10 @@ function payloadFromResult(result: {
       payload.summary &&
       Array.isArray(payload.posts) &&
       Array.isArray(payload.platform_totals)
-    ) return payload as AnalyticsPayload;
+    )
+      return payload as AnalyticsPayload;
   }
-  const text = result.content?.find((block) => block.type === 'text')?.text;
+  const text = result.content?.find(block => block.type === 'text')?.text;
   if (!text) return null;
   try {
     const parsed = JSON.parse(text) as Partial<AnalyticsPayload>;
@@ -52,11 +53,35 @@ const state: { payload: AnalyticsPayload | null; loading: boolean } = {
   loading: false,
 };
 
+interface HostContextLike {
+  theme?: string;
+  safeAreaInsets?: { top: number; right: number; bottom: number; left: number };
+}
+
+// Follow the host's theme and keep content clear of a phone's notch and home bar.
+function applyHostContext(context: HostContextLike | undefined) {
+  if (!context) return;
+  if (context.theme === 'dark' || context.theme === 'light') {
+    document.documentElement.style.colorScheme = context.theme;
+    document.documentElement.dataset.theme = context.theme;
+  }
+  const insets = context.safeAreaInsets;
+  if (insets) {
+    document.body.style.paddingTop = `calc(${insets.top}px + 16px)`;
+    document.body.style.paddingRight = `calc(${insets.right}px + 16px)`;
+    document.body.style.paddingBottom = `calc(${insets.bottom}px + 16px)`;
+    document.body.style.paddingLeft = `calc(${insets.left}px + 16px)`;
+  }
+}
+
 const app = new App({ name: 'Analytics Pulse', version: '1.0.0' });
 app.onteardown = () => ({});
-app.connect();
+app.onhostcontextchanged = context => applyHostContext(context as HostContextLike);
+void Promise.resolve(app.connect()).then(() =>
+  applyHostContext(app.getHostContext?.() as HostContextLike | undefined)
+);
 
-app.ontoolresult = (result) => {
+app.ontoolresult = result => {
   const payload = payloadFromResult(result);
   if (!payload) return;
   state.payload = payload;
@@ -103,8 +128,11 @@ async function reload(next?: { days?: number; platform?: string }) {
 }
 
 function setControlsDisabled(disabled: boolean) {
-  document.querySelectorAll<HTMLButtonElement | HTMLSelectElement>('button, select')
-    .forEach((control) => { control.disabled = disabled; });
+  document
+    .querySelectorAll<HTMLButtonElement | HTMLSelectElement>('button, select')
+    .forEach(control => {
+      control.disabled = disabled;
+    });
 }
 
 function render() {
@@ -128,7 +156,14 @@ function render() {
   }
 
   if (payload.posts.length === 0) {
-    root.replaceChildren(kpis, node('div', 'card empty', 'No analytics data in this period. Try a longer range or refresh platform analytics.'));
+    root.replaceChildren(
+      kpis,
+      node(
+        'div',
+        'card empty',
+        'No analytics data in this period. Try a longer range or refresh platform analytics.'
+      )
+    );
     syncControls();
     return;
   }
@@ -136,14 +171,18 @@ function render() {
   const layout = node('section', 'layout');
   const mix = node('div', 'card');
   mix.append(node('h2', undefined, 'Platform mix'));
-  const maxViews = Math.max(1, ...payload.platform_totals.map((item) => item.views));
+  const maxViews = Math.max(1, ...payload.platform_totals.map(item => item.views));
   for (const item of payload.platform_totals) {
     const row = node('div', 'bar-row');
     const track = node('div', 'bar-track');
     const bar = node('div', 'bar');
     bar.style.width = `${Math.max(2, (item.views / maxViews) * 100)}%`;
     track.append(bar);
-    row.append(node('span', undefined, item.platform), track, node('span', undefined, nf.format(item.views)));
+    row.append(
+      node('span', undefined, item.platform),
+      track,
+      node('span', undefined, nf.format(item.views))
+    );
     mix.append(row);
   }
 
@@ -160,14 +199,17 @@ function render() {
   for (const post of payload.posts.slice(0, 12)) {
     const row = document.createElement('tr');
     const titleCell = node('td', 'post-title');
-    titleCell.append(node('span', 'platform', post.platform), document.createTextNode(post.title ?? 'Untitled post'));
+    titleCell.append(
+      node('span', 'platform', post.platform),
+      document.createTextNode(post.title ?? 'Untitled post')
+    );
     row.append(
       titleCell,
       node('td', undefined, nf.format(post.views)),
       node('td', undefined, nf.format(post.likes)),
       node('td', undefined, nf.format(post.comments)),
       node('td', undefined, nf.format(post.shares)),
-      node('td', undefined, percent(post.engagement_rate)),
+      node('td', undefined, percent(post.engagement_rate))
     );
     body.append(row);
   }
@@ -181,13 +223,13 @@ function render() {
 function syncControls() {
   const payload = state.payload;
   if (!payload) return;
-  document.querySelectorAll<HTMLButtonElement>('[data-days]').forEach((button) => {
+  document.querySelectorAll<HTMLButtonElement>('[data-days]').forEach(button => {
     button.classList.toggle('active', Number(button.dataset.days) === payload.days);
   });
   const select = document.getElementById('platform') as HTMLSelectElement | null;
   if (select) {
-    const platforms = [...new Set(payload.platform_totals.map((item) => item.platform))].sort();
-    const currentOptions = [...select.options].map((option) => option.value);
+    const platforms = [...new Set(payload.platform_totals.map(item => item.platform))].sort();
+    const currentOptions = [...select.options].map(option => option.value);
     for (const platform of platforms) {
       if (currentOptions.includes(platform)) continue;
       const option = document.createElement('option');
@@ -200,10 +242,10 @@ function syncControls() {
   setControlsDisabled(state.loading);
 }
 
-document.querySelectorAll<HTMLButtonElement>('[data-days]').forEach((button) => {
+document.querySelectorAll<HTMLButtonElement>('[data-days]').forEach(button => {
   button.addEventListener('click', () => void reload({ days: Number(button.dataset.days) }));
 });
-document.getElementById('platform')?.addEventListener('change', (event) => {
+document.getElementById('platform')?.addEventListener('change', event => {
   void reload({ platform: (event.target as HTMLSelectElement).value });
 });
 document.getElementById('refresh')?.addEventListener('click', () => void reload());

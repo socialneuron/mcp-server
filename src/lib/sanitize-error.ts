@@ -5,11 +5,20 @@
 
 /** Pattern → user-facing message */
 const ERROR_PATTERNS: Array<[RegExp, string]> = [
-  // Postgres / PostgREST
-  [/PGRST301|permission denied/i, 'Access denied. Check your account permissions.'],
-  [/42P01|does not exist/i, 'Service temporarily unavailable. Please try again.'],
-  [/23505|unique.*constraint|duplicate key/i, 'A duplicate record already exists.'],
-  [/23503|foreign key/i, 'Referenced record not found.'],
+  // Postgres / PostgREST. Codes match only as whole tokens (not inside ids).
+  [
+    /(?<![\w-])PGRST301(?![\w-])|permission denied/i,
+    'Access denied. Check your account permissions.',
+  ],
+  [
+    /(?<![\w-])42P01(?![\w-])|does not exist/i,
+    'Service temporarily unavailable. Please try again.',
+  ],
+  [
+    /(?<![\w-])23505(?![\w-])|unique.*constraint|duplicate key/i,
+    'A duplicate record already exists.',
+  ],
+  [/(?<![\w-])23503(?![\w-])|foreign key/i, 'Referenced record not found.'],
 
   // Gemini / Google AI
   [/google.*api.*key|googleapis\.com.*40[13]/i, 'Content generation failed. Please try again.'],
@@ -23,8 +32,8 @@ const ERROR_PATTERNS: Array<[RegExp, string]> = [
   ],
   [/gemini.*error|generativelanguage/i, 'Content generation failed. Please try again.'],
 
-  // Media provider
-  [/k[i1]e[._-]?(?:ai|api)/i, 'Media generation failed. Please try again.'],
+  // Kie.ai
+  [/kie\.ai|kieai|kie_api/i, 'Media generation failed. Please try again.'],
 
   // Stripe
   [/stripe.*api|sk_live_|sk_test_/i, 'Payment processing error. Please try again.'],
@@ -104,24 +113,6 @@ export function scrubPII(message: string): string {
     out = out.replace(pattern, replacement);
   }
   return out;
-}
-
-const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-
-/**
- * Scrub identifiers from an already-user-safe message while keeping the
- * surrounding diagnostic text readable.
- *
- * Unlike sanitizeError / sanitizeDbError, which replace the whole message when a
- * sensitive pattern matches, this preserves it so the caller still learns why
- * something failed — it strips only emails and internal object IDs.
- *
- * UUIDs are deliberately absent from PII_SCRUB_PATTERNS because job IDs are
- * UUIDs and callers need them. They are stripped here because an upstream
- * error_message can carry internal row IDs that the caller has no claim to.
- */
-export function redactSensitiveIdentifiers(message: string): string {
-  return scrubPII(message).replace(UUID_PATTERN, '[redacted-id]');
 }
 
 export function sanitizeDbError(error: { message?: string; code?: string }): string {

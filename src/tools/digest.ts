@@ -4,6 +4,7 @@ import { callEdgeFunction } from '../lib/edge-function.js';
 import { sanitizeError } from '../lib/sanitize-error.js';
 import {
   detectAnomalies,
+  hasNoBaseline,
   type Sensitivity,
   type MetricDataPoint,
 } from '../lib/anomaly-detector.js';
@@ -84,7 +85,9 @@ export function registerDigestTools(server: McpServer): void {
           const existing = postMetrics.get(d.post_id) ?? {
             views: 0,
             engagement: 0,
-            platform: d.platform,
+            // #3307 step 2: lowercase — post_analytics.platform holds mixed
+            // casings; keep one canonical label per post.
+            platform: d.platform.toLowerCase(),
           };
           existing.views += d.views ?? 0;
           existing.engagement += d.engagement ?? 0;
@@ -128,17 +131,22 @@ export function registerDigestTools(server: McpServer): void {
         }
 
         // Platform breakdown
+        // #3307 step 2: key by lowercase — a raw key split 'Instagram' and
+        // 'instagram' into two breakdown rows and misfired the single-platform
+        // "diversify" recommendation.
         const platformMap = new Map<string, { posts: number; views: number; engagement: number }>();
         for (const d of currentData) {
-          const existing = platformMap.get(d.platform) ?? { posts: 0, views: 0, engagement: 0 };
+          const plat = d.platform.toLowerCase();
+          const existing = platformMap.get(plat) ?? { posts: 0, views: 0, engagement: 0 };
           existing.views += d.views ?? 0;
           existing.engagement += d.engagement ?? 0;
-          platformMap.set(d.platform, existing);
+          platformMap.set(plat, existing);
         }
         const platformPosts = new Map<string, Set<string>>();
         for (const d of currentData) {
-          if (!platformPosts.has(d.platform)) platformPosts.set(d.platform, new Set());
-          platformPosts.get(d.platform)!.add(d.post_id);
+          const plat = d.platform.toLowerCase();
+          if (!platformPosts.has(plat)) platformPosts.set(plat, new Set());
+          platformPosts.get(plat)!.add(d.post_id);
         }
         for (const [platform, postSet] of platformPosts) {
           const existing = platformMap.get(platform);
@@ -342,10 +350,14 @@ export function registerDigestTools(server: McpServer): void {
           const dayMap = new Map<string, MetricDataPoint>();
           for (const d of data) {
             const date = d.captured_at.split('T')[0];
-            const key = `${date}-${d.platform}`;
+            // #3307 step 2: lowercase the series key — mixed casings otherwise
+            // split one platform's timeline into two half-volume series and
+            // corrupt anomaly comparison.
+            const plat = d.platform.toLowerCase();
+            const key = `${date}-${plat}`;
             const existing = dayMap.get(key) ?? {
               date,
-              platform: d.platform,
+              platform: plat,
               views: 0,
               engagement: 0,
               posts: 0,
@@ -369,7 +381,9 @@ export function registerDigestTools(server: McpServer): void {
 
         const summary =
           anomalies.length === 0
-            ? `No significant anomalies detected in the last ${days} days.`
+            ? currentMetrics.length > 0 && hasNoBaseline(previousMetrics)
+              ? `Nothing to compare yet: there are posts in the last ${days} days but none in the ${days} days before. Changes are reported once both periods have posts.`
+              : `No significant anomalies detected in the last ${days} days.`
             : `Found ${anomalies.length} anomal${anomalies.length === 1 ? 'y' : 'ies'} in the last ${days} days.`;
 
         const resultPayload = { anomalies, summary };

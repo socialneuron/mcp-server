@@ -5,7 +5,11 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+export type RequestAuthMode = 'api-key' | 'oauth' | 'jwt';
+
 interface RequestContext {
+  /** Provenance set only after credential validation; never inferred from scopes. */
+  authMode?: RequestAuthMode;
   userId: string;
   scopes: string[];
   /** The authenticated API key / OAuth token for this request (used by callEdgeFunction). */
@@ -33,9 +37,31 @@ interface RequestContext {
    * the guess.
    */
   projectId: string | null;
+  /**
+   * The brands this credential may act on, from server-side validation. Absent
+   * or null means no set: fall back to `projectId`. With several brands, a
+   * write must name one; nothing here may pick it.
+   */
+  projectIds?: string[] | null;
 }
 
 export const requestContext = new AsyncLocalStorage<RequestContext>();
+
+/**
+ * Reads the `projectIds` field of a validation response. A present but malformed
+ * value throws: reading it as "no set" would treat a scoped credential as unscoped.
+ */
+export function parseCredentialProjectIds(value: unknown): string[] | null {
+  if (value === undefined || value === null) return null;
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    !value.every(id => typeof id === 'string' && id.length > 0)
+  ) {
+    throw new Error('Credential validation returned a malformed project scope');
+  }
+  return Array.from(new Set(value as string[]));
+}
 
 export function getRequestUserId(): string | null {
   return requestContext.getStore()?.userId ?? null;
@@ -57,6 +83,10 @@ export function getRequestProjectId(): string | null {
   return requestContext.getStore()?.projectId ?? null;
 }
 
+export function getRequestProjectIds(): string[] | null {
+  return requestContext.getStore()?.projectIds ?? null;
+}
+
 /**
  * Best-effort surface attribution for telemetry. Prefers the per-request value
  * (set by the HTTP /mcp route → mcp-http, the /v1 REST route → rest, and the
@@ -70,4 +100,10 @@ export function resolveSurface(): string {
   if (transport === 'stdio') return 'mcp-stdio';
   if (transport === 'http') return 'mcp-http';
   return 'cli';
+}
+
+/** Null means no HTTP context; unknown means a context without validated provenance. */
+export function getRequestAuthMode(): RequestAuthMode | 'unknown' | null {
+  const context = requestContext.getStore();
+  return context ? (context.authMode ?? 'unknown') : null;
 }

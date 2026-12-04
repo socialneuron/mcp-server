@@ -37,7 +37,15 @@ export function registerUsageTools(server: McpServer): void {
         success: boolean;
         totalCalls: number;
         totalCredits: number;
-        tools: Array<{ tool_name: string; call_count: number; credits_total: number }>;
+        totalRefunded?: number;
+        totalNet?: number;
+        tools: Array<{
+          tool_name: string;
+          call_count: number;
+          credits_total: number;
+          refunded_total?: number;
+          net_total?: number;
+        }>;
       }>('mcp-data', { action: 'mcp-usage' });
 
       if (efError) {
@@ -56,7 +64,19 @@ export function registerUsageTools(server: McpServer): void {
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify(asEnvelope({ tools: rows, totalCalls, totalCredits }), null, 2),
+              text: JSON.stringify(
+                asEnvelope({
+                  tools: rows,
+                  totalCalls,
+                  totalCredits,
+                  ...(result?.totalRefunded !== undefined
+                    ? { totalRefunded: result.totalRefunded }
+                    : {}),
+                  ...(result?.totalNet !== undefined ? { totalNet: result.totalNet } : {}),
+                }),
+                null,
+                2
+              ),
             },
           ],
         };
@@ -75,11 +95,17 @@ export function registerUsageTools(server: McpServer): void {
 
       let text = `MCP Usage This Month\n${'='.repeat(40)}\n\n`;
       text += `Total Calls: ${totalCalls}\n`;
-      text += `Total Credits: ${totalCredits}\n\n`;
+      text += `Total Credits: ${totalCredits} (gross)\n`;
+      if (result?.totalRefunded !== undefined) text += `Total Refunded: ${result.totalRefunded}\n`;
+      if (result?.totalNet !== undefined) text += `Total Net: ${result.totalNet}\n`;
+      text += `\n`;
       text += `Per-Tool Breakdown:\n`;
 
       for (const row of rows) {
-        text += `  ${row.tool_name}: ${row.call_count} calls, ${row.credits_total} credits\n`;
+        text += `  ${row.tool_name}: ${row.call_count} calls, ${row.credits_total} credits (gross)`;
+        if (row.refunded_total !== undefined) text += `, ${row.refunded_total} refunded`;
+        if (row.net_total !== undefined) text += `, ${row.net_total} net`;
+        text += `\n`;
       }
 
       return {

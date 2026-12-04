@@ -32,16 +32,16 @@ npx clear-npx-cache 2>/dev/null || rm -rf "$(npm config get cache)/_npx"
 - For stdio, the key must be in the `SOCIALNEURON_API_KEY` environment variable (not a flag).
 - For HTTP, send it as `Authorization: Bearer snk_live_...`.
 
-### "Requires a Pro plan or above" / a tool returns a permission error
-MCP access is **tier-gated**: Free/Starter have **no** MCP access; **Pro** grants `mcp:read`, `mcp:analytics`, `mcp:write`, and `mcp:distribute`; **Team/Agency** additionally grant comments and autopilot. See [Pricing](../README.md#pricing) and [Scopes](../README.md#scopes). If a specific tool is denied, refresh or regenerate the key after a tier change, or upgrade to the tier that includes the required scope.
+### A tool returns a plan or permission error
+MCP access and each scope (`mcp:read`, `mcp:analytics`, `mcp:write`, `mcp:distribute`, `mcp:comments`, `mcp:autopilot`) depend on your plan; the [pricing page](https://socialneuron.com/pricing) lists which plan includes which. See [Scopes](../README.md#scopes). If a specific tool is denied, refresh or regenerate the key after a plan change, or move to a plan that includes the required scope.
 
 ### OAuth (Claude Custom Connector) connects but tools are limited
-The OAuth connector path derives scopes from the current subscription tier at validation time. Pro includes read, analytics, write, and distribute; Team/Agency also include comments and autopilot. Reconnect after a tier change so the host refreshes its advertised tool surface. General Social Neuron dashboard session JWTs are not accepted as MCP bearer tokens; use the connector OAuth flow or an API key.
+The OAuth connector path derives scopes from the current plan at validation time. Reconnect after a plan change so the host refreshes its advertised tool surface. General Social Neuron dashboard session JWTs are not accepted as MCP bearer tokens; use the connector OAuth flow or an API key.
 
 ## Platforms
 
 ### A platform won't connect / "reconnect required"
-1. Call `list_connected_accounts` to see status — it reflects live per-platform availability, which changes as platform reviews complete.
+1. Call `list_connected_accounts` to see status.
 2. If disconnected, call `start_platform_connection` — it returns a one-time browser link to complete the platform OAuth on socialneuron.com.
 3. Then `wait_for_connection`, and retry `schedule_post`.
 
@@ -56,12 +56,12 @@ The OAuth connector path derives scopes from the current subscription tier at va
 The API enforces per-key sliding-window limits. Back off and retry with jitter. Tool validation is cached briefly to stay under the auth limiter; bursts of distinct keys from one IP can still trip the brute-force limit.
 
 ### "Insufficient credits"
-Each generation/job reserves credits. Check with `get_credit_balance`; top up or upgrade your plan. Monthly allocations: Pro 1,500 · Team 3,500 · Agency 10,000.
+Each generation/job reserves credits. Check with `get_credit_balance`; top up or change your plan. Monthly allocations per plan are on the [pricing page](https://socialneuron.com/pricing).
 
 ## Runtime
 
 ### Node version errors
-Requires Node **20.20.x** or **22.22.x+** (Node 21 is excluded). Check with `node -v`; this repo ships a `.nvmrc` (`nvm use`).
+Requires Node **22.23.5+** (or Node **24.22.1+** / **26.12.1+**; Node 20 reached end-of-life and support was dropped in v3.0.0). Check with `node -v`; this repo ships a `.nvmrc` (`nvm use`).
 
 ### HTTP transport (`/mcp`) returns 401 or 413
 - 401: send `Authorization: Bearer snk_live_...`. The HTTP server does its own auth (deployed with `verify_jwt=false`).

@@ -2,8 +2,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockServer } from '../test-setup.js';
 import { registerAnalyticsTools } from './analytics.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
+import { checkRateLimit } from '../lib/rate-limit.js';
 import { getDefaultProjectId, getDefaultUserId } from '../lib/supabase.js';
 import { MCP_VERSION } from '../lib/version.js';
+import { z } from 'zod';
+import { OUTPUT_SCHEMAS } from '../lib/tool-output-schemas.js';
 
 const mockCallEdge = vi.mocked(callEdgeFunction);
 const mockGetUserId = vi.mocked(getDefaultUserId);
@@ -262,6 +265,128 @@ describe('analytics tools', () => {
       expect(parsed.data.totalViews).toBe(100);
     });
 
+    it.each(['text', 'json'] as const)(
+      'preserves snapshot dates and missing metrics in %s output',
+      async response_format => {
+        mockCallEdge.mockResolvedValueOnce({
+          data: {
+            success: true,
+            rows: [
+              {
+                id: 'old',
+                post_id: 'missing',
+                platform: 'instagram',
+                views: 900,
+                likes: 90,
+                comments: 9,
+                shares: 9,
+                captured_at: '2026-02-01T12:00:00Z',
+              },
+              {
+                id: 'new',
+                post_id: 'missing',
+                platform: 'instagram',
+                views: null,
+                likes: 4,
+                comments: null,
+                shares: null,
+                captured_at: '2026-02-03T12:00:00Z',
+                posts: { id: 'missing', published_at: null },
+              },
+              {
+                id: 'zero',
+                post_id: 'zero',
+                platform: 'instagram',
+                views: 0,
+                likes: 0,
+                comments: 0,
+                shares: 0,
+                captured_at: '2026-02-02T12:00:00Z',
+                posts: { id: 'zero', published_at: '2025-12-01T12:00:00Z' },
+              },
+            ],
+          },
+          error: null,
+        });
+
+        const result = await server.getHandler('fetch_analytics')!({ days: 30, response_format });
+        const data = result.structuredContent.data;
+        expect(data).toMatchObject({
+          totalViews: 0,
+          totalEngagement: 4,
+          postCount: 2,
+          measurement_basis: 'latest_cumulative_snapshots_by_capture_window',
+          metric_coverage: 'partial',
+          missing_metric_counts: { views: 1, likes: 0, comments: 1, shares: 1 },
+          total_views_partial: true,
+          total_engagement_partial: true,
+        });
+        expect(data.posts[0]).toMatchObject({
+          id: 'missing',
+          views: 0,
+          engagement: 4,
+          posted_at: '2026-02-03T12:00:00Z',
+          captured_at: '2026-02-03T12:00:00Z',
+          published_at: null,
+          missing_metrics: ['views', 'comments', 'shares'],
+        });
+        expect(data.posts[1]).toMatchObject({
+          id: 'zero',
+          views: 0,
+          engagement: 0,
+          captured_at: '2026-02-02T12:00:00Z',
+          published_at: '2025-12-01T12:00:00Z',
+          missing_metrics: [],
+        });
+        // Schema parsing must retain the new evidence fields rather than strip them.
+        const validated = z.object(OUTPUT_SCHEMAS.fetch_analytics).parse(result.structuredContent);
+        expect(validated).toEqual(result.structuredContent);
+        if (response_format === 'json') {
+          expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+        } else {
+          const text = result.content[0].text;
+          expect(text).toContain('not engagement or view growth during the window');
+          expect(text).toContain('partial; missing values are unknown');
+          expect(text).toContain('unknown views');
+          expect(text).toContain('4 engagement (partial)');
+          expect(text).toContain('captured: 2026-02-03T12:00:00Z; published: unknown');
+          expect(text).toContain('Missing metrics: views=1, likes=0, comments=1, shares=1');
+        }
+        expect(mockCallEdge).toHaveBeenCalledTimes(1);
+        expect(mockCallEdge).toHaveBeenCalledWith('mcp-data', expect.any(Object));
+      }
+    );
+
+    it.each(['text', 'json'] as const)(
+      'marks empty %s results as missing evidence rather than measured zero',
+      async response_format => {
+        mockCallEdge.mockResolvedValueOnce({
+          data: { success: true, rows: [] },
+          error: null,
+        });
+        const result = await server.getHandler('fetch_analytics')!({ response_format });
+        expect(result.structuredContent.data).toMatchObject({
+          totalViews: 0,
+          totalEngagement: 0,
+          postCount: 0,
+          measurement_basis: 'latest_cumulative_snapshots_by_capture_window',
+          metric_coverage: 'empty',
+          missing_metric_counts: { views: 0, likes: 0, comments: 0, shares: 0 },
+        });
+        const validated = z.object(OUTPUT_SCHEMAS.fetch_analytics).parse(result.structuredContent);
+        expect(validated).toEqual(result.structuredContent);
+        if (response_format === 'text') {
+          expect(result.content[0].text).toContain('No analytics data found');
+          expect(result.content[0].text).toContain('not evidence of zero performance');
+          expect(result.content[0].text).toContain(
+            'not engagement or view growth during the window'
+          );
+        } else {
+          expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+        }
+      }
+    );
+
     it('handles EF error', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: null,
@@ -390,6 +515,28 @@ describe('analytics tools', () => {
       expect(mockCallEdge).toHaveBeenCalledWith(
         'fetch-analytics',
         expect.objectContaining({ projectId: 'project-456', project_id: 'project-456' })
+      );
+    });
+
+    it('shares one user-scoped rate-limit bucket across distinct project_id values', async () => {
+      mockCallEdge.mockResolvedValue({
+        data: { success: true, postsProcessed: 0, results: [] },
+        error: null,
+      });
+
+      const handler = server.getHandler('refresh_platform_analytics')!;
+      await handler({ project_id: 'project-111' });
+      await handler({ project_id: 'project-222' });
+
+      expect(vi.mocked(checkRateLimit)).toHaveBeenNthCalledWith(
+        1,
+        'posting',
+        'refresh_platform_analytics:test-user-id'
+      );
+      expect(vi.mocked(checkRateLimit)).toHaveBeenNthCalledWith(
+        2,
+        'posting',
+        'refresh_platform_analytics:test-user-id'
       );
     });
   });

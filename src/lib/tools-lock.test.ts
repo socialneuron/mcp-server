@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 
 // This JavaScript module deliberately lives under scripts/ because it builds a
@@ -17,6 +17,28 @@ interface ToolsLockManifest {
 }
 
 describe('tool integrity lock coverage', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('seals both preview variants independently of the deployment flag', async () => {
+    vi.stubEnv('MCP_MEDIA_PREVIEW_APP_ENABLED', 'false');
+    const disabled = await enumerateLockedTools();
+    expect(process.env.MCP_MEDIA_PREVIEW_APP_ENABLED).toBe('false');
+    vi.stubEnv('MCP_MEDIA_PREVIEW_APP_ENABLED', 'true');
+    const enabled = await enumerateLockedTools();
+    expect(process.env.MCP_MEDIA_PREVIEW_APP_ENABLED).toBe('true');
+    expect(enabled).toEqual(disabled);
+    expect(disabled.get_media_url.runtime._meta).toBeNull();
+    const variant = disabled.get_media_url.runtime_variants.media_preview;
+    expect(variant._meta.ui.resourceUri).toBe('ui://media-preview/v1/mcp-app.html');
+    for (const field of ['description', 'input_schema', 'annotations', '_meta']) {
+      const mutated = structuredClone(disabled.get_media_url);
+      mutated.runtime_variants.media_preview[field] = { unexpected: 'mutation' };
+      expect(hashTool('get_media_url', mutated)).not.toBe(
+        hashTool('get_media_url', disabled.get_media_url)
+      );
+    }
+  });
+
   it('includes exposure flags and all agent-selection guidance', async () => {
     const catalog = await enumerateCatalogTools();
 

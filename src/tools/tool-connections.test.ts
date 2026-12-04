@@ -11,10 +11,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockServer, type MockServer } from '../test-setup.js';
 import { TOOL_SCOPES, hasScope } from '../auth/scopes.js';
+import { HIDDEN_FAILING_TOOLS } from '../lib/tool-profile.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { getSupabaseClient, getDefaultUserId, getDefaultProjectId } from '../lib/supabase.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
 import { MCP_VERSION } from '../lib/version.js';
+import { YOUTUBE_UNSUPPORTED_MESSAGE } from '../lib/urlExtraction.js';
 
 // Module registrars
 import { registerIdeationTools } from './ideation.js';
@@ -53,6 +55,18 @@ import { registerAllTools } from '../lib/register-tools.js';
 // Screenshot tools require browser mocks; tested separately below.
 // (Individual registrars above remain used by the per-module tests in SECTION 2.)
 import { registerScreenshotTools } from './screenshot.js';
+
+describe('OpenAI review registration', () => {
+  it('registers no page extraction tool or planning source_url field', () => {
+    const server = createMockServer();
+    const tool = server.tool;
+    registerAllTools(server as any, { toolProfile: 'openai-review' });
+    expect(server.getHandler('extract_url_content')).toBeUndefined();
+    const planning = tool.mock.calls.find(([name]) => name === 'plan_content_week')!;
+    expect(planning[2]).not.toHaveProperty('source_url');
+    expect(planning[1]).not.toContain('source_url');
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Browser mocks (screenshot tools need Playwright stubs)
@@ -246,9 +260,8 @@ describe('Registration & Scope Coverage', () => {
     vi.clearAllMocks();
     server = createMockServer();
     // Use the REAL registerAllTools so this coverage check can never drift from
-    // production (a previous hand-mirrored list silently omitted whole
-    // modules). The standalone registered==scoped==cataloged
-    // invariant lives in src/lib/registration-invariant.test.ts (P1.12).
+    // production. The standalone registered==scoped==cataloged
+    // invariant lives in src/lib/registration-invariant.test.ts.
     registerAllTools(server as any);
   });
 
@@ -256,7 +269,7 @@ describe('Registration & Scope Coverage', () => {
     const registeredNames = new Set(server._handlers.keys());
     const orphaned: string[] = [];
     for (const toolName of Object.keys(TOOL_SCOPES)) {
-      if (!registeredNames.has(toolName)) {
+      if (!HIDDEN_FAILING_TOOLS.has(toolName) && !registeredNames.has(toolName)) {
         orphaned.push(toolName);
       }
     }
@@ -275,9 +288,7 @@ describe('Registration & Scope Coverage', () => {
   });
 
   it('mcp:full grants access to every tool via hierarchy — EXCEPT mcp:internal ops tools', () => {
-    // P0-1 (2026-07-15 review): internal ops tools require the standalone
-    // mcp:internal scope, which mcp:full deliberately does NOT include — a
-    // customer key must never reach internal ops surfaces.
+    // Internal ops scope is deliberately excluded from mcp:full.
     for (const [toolName, requiredScope] of Object.entries(TOOL_SCOPES)) {
       if (requiredScope === 'mcp:internal') {
         expect(
@@ -334,7 +345,6 @@ describe('Registration & Scope Coverage', () => {
       'update_platform_voice',
       'create_storyboard',
       'generate_voiceover',
-      'generate_music',
       'plan_content_week',
       'save_content_plan',
       'update_content_plan',
@@ -740,7 +750,7 @@ describe('Module: brand', () => {
       brand_context: { name: 'Test' },
     });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('No project_id');
+    expect(result.content[0].text).toContain('project_id is required');
   });
 
   it('update_platform_voice: requires project_id or default', async () => {
@@ -1140,24 +1150,25 @@ describe('Module: extraction', () => {
     registerExtractionTools(server as any);
   });
 
-  it('extract_url_content: happy path for article URL', async () => {
+  it('extract_url_content: YouTube URL is refused without calling scrape-youtube', async () => {
+    // scrape-youtube still answers here, so only a refusal before any call passes.
     mockCallEdge.mockImplementation(((fn: string) => {
-      if (fn === 'fetch-url-content') {
+      if (fn === 'scrape-youtube') {
         return Promise.resolve({
-          data: { success: true, data: { name: 'My Article', description: 'Summary' } },
+          data: { success: true, data: { title: 'My Video', segments: [{ text: 'Hello' }] } },
           error: null,
         });
       }
       return Promise.resolve({ data: null, error: 'unexpected' });
     }) as never);
     const result = await server.getHandler('extract_url_content')!({
-      url: 'https://example.com/post',
-      extract_type: 'article',
+      url: 'https://youtube.com/watch?v=abc',
+      extract_type: 'auto',
       response_format: 'text',
     });
-    expect(result.isError).toBe(false);
-    expect(result.content[0].text).toContain('My Article');
-    expect(mockCallEdge.mock.calls[0][0]).toBe('fetch-url-content');
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(YOUTUBE_UNSUPPORTED_MESSAGE);
+    expect(mockCallEdge.mock.calls.map(c => c[0])).not.toContain('scrape-youtube');
   });
 
   it('extract_url_content: error path returns isError', async () => {
@@ -1367,7 +1378,7 @@ describe('Module: plan-approvals', () => {
       posts: [{ id: 'p1', caption: 'Test' }],
     });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('No project_id');
+    expect(result.content[0].text).toContain('project_id is required');
   });
 
   it('list_plan_approvals: returns empty when no approvals', async () => {

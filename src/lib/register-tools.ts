@@ -3,23 +3,36 @@
  * Used by both stdio (index.ts) and HTTP (http.ts) entry points.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { TOOL_SCOPES, hasScope } from '../auth/scopes.js';
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { TOOL_SCOPES, hasScope, SCOPE_EXEMPT_TOOLS } from '../auth/scopes.js';
 import { applyAnnotations } from './tool-annotations.js';
-import { logMcpToolInvocation, getVerifiedMediaCaller } from './supabase.js';
+import { applyOutputSchemas } from './tool-output-schemas.js';
+import {
+  logMcpToolInvocation,
+  getVerifiedMediaCaller,
+  refreshStdioScopesIfStale,
+} from './supabase.js';
 import { buildWwwAuthenticateHeader } from './www-authenticate.js';
 import { toolError, classifyToolError } from './tool-error.js';
-import { applyToolProfile, type ToolProfile } from './tool-profile.js';
+import {
+  applyToolProfile,
+  isToolAllowedByProfile,
+  toolDispatchError,
+  type ToolProfile,
+} from './tool-profile.js';
 // Scanner middleware (Task 1.14). Imports from the in-package mirror of the
-// repo-root TS internal source of truth (`lib/agent-harness/`). Mirror exists because mcp-server
+// repo-root TS SSOT (`lib/agent-harness/`). Mirror exists because mcp-server
 // has its own tsconfig (`rootDir: ./src`, `moduleResolution: node16`) that
 // rejects out-of-rootDir imports. See `src/lib/agent-harness/README.md`.
 import { scanStructuredText } from './agent-harness/scanner.js';
 import { CONSTANTS } from './agent-harness/constants.js';
 import { getVerifiedMediaReferences } from './verified-media-reference.js';
+import { registerMediaPreviewApp } from '../apps/media-preview.js';
 
+import { registerAccountStatusTools } from '../tools/account-status.js';
 import { registerIdeationTools } from '../tools/ideation.js';
 import { registerContentTools } from '../tools/content.js';
-import { registerGenerationOptionsTools } from '../tools/generation-options.js';
+import { registerMusicTools } from '../tools/music.js';
 import { registerDistributionTools } from '../tools/distribution.js';
 import { registerMediaTools } from '../tools/media.js';
 import { registerAnalyticsTools } from '../tools/analytics.js';
@@ -31,6 +44,7 @@ import { registerYouTubeAnalyticsTools } from '../tools/youtube-analytics.js';
 import { registerCommentsTools } from '../tools/comments.js';
 import { registerIdeationContextTools } from '../tools/ideation-context.js';
 import { registerCreditsTools } from '../tools/credits.js';
+import { registerGenerationOptionsTools } from '../tools/generation-options.js';
 import { registerLoopSummaryTools } from '../tools/loop-summary.js';
 import { registerUsageTools } from '../tools/usage.js';
 import { registerAutopilotTools } from '../tools/autopilot.js';
@@ -51,6 +65,8 @@ import { registerHyperframesTools } from '../tools/hyperframes.js';
 import { registerContentCalendarApp } from '../apps/content-calendar.js';
 import { registerAnalyticsPulseApp } from '../apps/analytics-pulse.js';
 import { registerConnectionTools } from '../tools/connections.js';
+import { registerUploadSessionTools } from '../tools/uploadSessions.js';
+import { registerUploadSessionApp } from '../apps/upload-session.js';
 import { registerSkillsTools } from '../tools/skills.js';
 import { registerLifecycleTools } from '../tools/lifecycle.js';
 
@@ -99,26 +115,6 @@ function withheldOutput(code: 'policy_block' | 'server_error', message: string) 
 }
 
 /**
- * Wrap a tool handler with the agent-harness scanner middleware (Task 1.14).
- *
- * Input pass (mode='block', source='mcp_tool_input'):
- *   - Stringify args, feed to scanner.
- *   - On block (zero-width, instruction phrase, excessive length): return
- *     an MCP-shaped `isError: true` result. The underlying handler is NOT
- *     called. Caller sees a domain error, not a thrown exception.
- *
- * Output pass (mode='sanitize', source='mcp_tool_output'):
- *   - Stringify result, feed to scanner. mcp_tool_output role preserves
- *     UUIDs (anchored PII regex) while redacting email / phone / etc.
- *   - On redaction: re-parse the sanitized JSON and return it. On parse
- *     failure, fail closed with a generic tool error so a scanner failure can
- *     never re-expose the content it just classified for redaction.
- *
- * Chains INSIDE `applyScopeEnforcement` — scope check runs first, scanner
- * second, original handler third. The scope-denial path (isError result)
- * skips the scanner because it returns before the handler executes.
- */
-/**
  * Per-tool input-length allowance.
  *
  * The scanner's `MAX_LENGTH` (10,000 chars) is a prompt-injection / regex-DoS
@@ -146,6 +142,26 @@ export function toolInputLengthLimit(toolName: string): number {
   return TOOL_INPUT_LENGTH_LIMITS[toolName] ?? CONSTANTS.MAX_LENGTH;
 }
 
+/**
+ * Wrap a tool handler with the agent-harness scanner middleware (Task 1.14).
+ *
+ * Input pass (mode='block', source='mcp_tool_input'):
+ *   - Stringify args, feed to scanner.
+ *   - On block (zero-width, instruction phrase, excessive length): return
+ *     an MCP-shaped `isError: true` result. The underlying handler is NOT
+ *     called. Caller sees a domain error, not a thrown exception.
+ *
+ * Output pass (mode='sanitize', source='mcp_tool_output'):
+ *   - Stringify result, feed to scanner. mcp_tool_output role preserves
+ *     UUIDs (anchored PII regex) while redacting email / phone / etc.
+ *   - On redaction: re-parse the sanitized JSON and return it. On parse
+ *     failure, fail closed with a generic tool error so a scanner failure can
+ *     never re-expose the content it just classified for redaction.
+ *
+ * Chains INSIDE `applyScopeEnforcement` — scope check runs first, scanner
+ * second, original handler third. The scope-denial path (isError result)
+ * skips the scanner because it returns before the handler executes.
+ */
 export function wrapToolWithScanner(toolName: string, handler: ToolHandler): ToolHandler {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return async function scannerWrappedHandler(...handlerArgs: any[]): Promise<any> {
@@ -206,17 +222,26 @@ export function wrapToolWithScanner(toolName: string, handler: ToolHandler): Too
       return result;
     }
     const currentCaller = getVerifiedMediaCaller();
-    const sameCaller = caller && currentCaller &&
-      caller.userId === currentCaller.userId && caller.projectId === currentCaller.projectId;
-    const references = sameCaller && (toolName === 'get_media_url' || toolName === 'upload_media')
-      ? getVerifiedMediaReferences(result, caller) : [];
-    const outputScan = scanStructuredText(outputText, {
-      mode: 'sanitize',
-      source: 'mcp_tool_output',
-      user_id: ctx?.userId,
-    }, references);
+    const sameCaller =
+      caller &&
+      currentCaller &&
+      caller.userId === currentCaller.userId &&
+      caller.projectId === currentCaller.projectId;
+    const references =
+      sameCaller && (toolName === 'get_media_url' || toolName === 'upload_media')
+        ? getVerifiedMediaReferences(result, caller)
+        : [];
+    const outputScan = scanStructuredText(
+      outputText,
+      {
+        mode: 'sanitize',
+        source: 'mcp_tool_output',
+        user_id: ctx?.userId,
+      },
+      references
+    );
     // Never copy signed credentials into scanner audit payloads.
-    const outputAudit = references.length ? {...outputScan, sanitized_text: undefined} : outputScan;
+    const outputAudit = references.length ? { ...outputScan, sanitized_text: undefined } : outputScan;
     if (!outputScan.passed) {
       try {
         ctx?.logScan?.(toolName, 'output', outputAudit);
@@ -285,13 +310,20 @@ export function applyScopeEnforcement(server: McpServer, scopeResolver: () => st
         if (!requiredScope) {
           return scopeDeniedResult(name, undefined, scopeResolver());
         }
+        // Stdio: re-validate the key once its scopes are older than the TTL,
+        // so a downgrade or revocation applies to a running process.
+        await refreshStdioScopesIfStale();
         const userScopes = scopeResolver();
-        if (!hasScope(userScopes, requiredScope)) {
+        // SCOPE_EXEMPT_TOOLS (readiness check) skip only the hasScope gate —
+        // a scopeless key must be able to follow the denial guidance that
+        // points it at get_account_status. Default-deny above still applies.
+        if (!SCOPE_EXEMPT_TOOLS.has(name) && !hasScope(userScopes, requiredScope)) {
           return scopeDeniedResult(name, requiredScope, userScopes);
         }
 
         // Universal tool-call telemetry. Every tool produces exactly one
-        // mcp_tool_* event in PostHog (success / error). Handlers do not
+        // mcp_tool_* event in PostHog (success / error), plus its standard
+        // $mcp_tool_call twin (see captureToolEvent). Handlers do not
         // call logMcpToolInvocation themselves — this wrapper is the only
         // emission point.
         const startedAt = Date.now();
@@ -321,14 +353,6 @@ export function applyScopeEnforcement(server: McpServer, scopeResolver: () => st
               error_type: 'server_error',
             },
           });
-          // Do NOT rethrow: the SDK would surface the raw exception message
-          // ("Cannot read properties of undefined (reading 'slice')") as the
-          // tool result, which is useless to an agent and can happen whenever
-          // the backend returns a shape this server version doesn't expect
-          // (mid-deploy drift, partial outage). Return a clean, classified
-          // error the agent can act on instead. Only the exception CLASS NAME
-          // is included — never the raw message, which could embed request or
-          // response fragments.
           return toolError(
             'server_error',
             `Tool ${name} hit an unexpected internal error while processing the response. ` +
@@ -376,6 +400,14 @@ function scopeDeniedResult(name: string, requiredScope: string | undefined, user
     : undefined;
 
   if (requiredScope) {
+    // Plan-aware but neutral: a scopeless key is almost always a plan without
+    // MCP, not a broken connection, so say so. Plugin directories (ChatGPT)
+    // forbid promoting upgrades or pricing inside tool output, so this names
+    // no plans and links no pricing page.
+    const tierAdvice =
+      userScopes.length === 0
+        ? "This connection has no MCP scopes — MCP access isn't enabled for this account. The account owner can check access on the Developers page in Social Neuron, then reconnect."
+        : `'${requiredScope}' is not enabled for this connection. The account owner can check access on the Developers page in Social Neuron, then reconnect: remove and re-add the connector and approve the access again, or, if this connection uses an API key, create a new key with that scope.`;
     return toolError('permission_denied', `Tool ${name} requires scope ${requiredScope}.`, {
       details: {
         // Preserve the pre-#188 field names for existing clients that branch on them.
@@ -386,9 +418,9 @@ function scopeDeniedResult(name: string, requiredScope: string | undefined, user
         developer_url: 'https://socialneuron.com/settings/developer',
       },
       recover_with: [
+        tierAdvice,
+        "Call get_account_status to see this connection's capabilities and granted scopes.",
         'Call search_tools with available_only=true to find tools this key can use.',
-        'Use a read-only alternative if one is available for the task.',
-        'Regenerate the API key with the required scope or upgrade the plan tier.',
       ],
       ...(challenge ? { meta: { 'mcp/www_authenticate': [challenge] } } : {}),
     });
@@ -477,11 +509,14 @@ export function registerAllTools(
     toolProfile?: ToolProfile;
   }
 ): void {
-  applyToolProfile(server, options?.toolProfile ?? 'full');
-  registerIdeationTools(server);
+  const profile = options?.toolProfile ?? 'full';
+  const isHttpMode = options?.skipScreenshots === true || process.env.MCP_TRANSPORT === 'http';
+  applyToolProfile(server, profile, isHttpMode);
+  registerIdeationTools(server, options?.toolProfile ?? 'full');
   registerContentTools(server);
+  registerMusicTools(server);
   registerDistributionTools(server);
-  registerMediaTools(server);
+  registerMediaTools(server, { appsAvailable: !options?.skipApps });
   registerAnalyticsTools(server);
   registerBrandTools(server);
   if (!options?.skipScreenshots) {
@@ -494,6 +529,7 @@ export function registerAllTools(
   registerIdeationContextTools(server);
   registerCreditsTools(server);
   registerGenerationOptionsTools(server);
+  registerAccountStatusTools(server);
   registerLoopSummaryTools(server);
   registerUsageTools(server);
   registerAutopilotTools(server);
@@ -501,9 +537,9 @@ export function registerAllTools(
   registerExtractionTools(server);
   registerQualityTools(server);
   registerVisualQualityTools(server);
-  registerPlanningTools(server);
+  registerPlanningTools(server, options?.toolProfile ?? 'full');
   registerPlanApprovalTools(server);
-  registerDiscoveryTools(server);
+  registerDiscoveryTools(server, profile, { isHttpMode, skipApps: options?.skipApps });
   registerPipelineTools(server);
   registerSuggestTools(server);
   registerDigestTools(server);
@@ -512,7 +548,8 @@ export function registerAllTools(
   registerNicheResearchTools(server);
   registerHyperframesTools(server);
   registerConnectionTools(server);
-  registerSkillsTools(server);
+  registerUploadSessionTools(server, { appsAvailable: !options?.skipApps });
+  registerSkillsTools(server, options?.toolProfile ?? 'full');
   registerLifecycleTools(server);
 
   // MCP Apps (interactive UI rendered inside the host).
@@ -522,8 +559,46 @@ export function registerAllTools(
   if (!options?.skipApps) {
     registerContentCalendarApp(server);
     registerAnalyticsPulseApp(server);
+    registerUploadSessionApp(server);
+    if (process.env.MCP_MEDIA_PREVIEW_APP_ENABLED === 'true') {
+      registerMediaPreviewApp(server);
+    }
   }
 
   // Apply safety annotations to all registered tools (required for Anthropic Connectors Directory)
-  applyAnnotations(server);
+  applyAnnotations(server, options?.toolProfile ?? 'full');
+
+  // Apply outputSchema to tools that emit structuredContent (see
+  // tool-output-schemas.ts) — without it the SDK strips structuredContent
+  // from the result entirely.
+  applyOutputSchemas(server);
+
+  // Admission must also protect calls for names omitted from the SDK registry.
+  const sdk = server.server as unknown as {
+    _requestHandlers?: Map<string, ToolHandler>;
+  };
+  const realSdkServer = typeof server.server?.setRequestHandler === 'function';
+  if (!realSdkServer) return; // test doubles without an SDK Server
+  const dispatch = sdk?._requestHandlers?.get('tools/call');
+  if (!dispatch) {
+    // Fail closed: a real SDK Server whose tools/call handler cannot be found
+    // (SDK internals changed) would otherwise serve tools without the guard.
+    throw new Error('Tool dispatch guard could not attach: SDK tools/call handler not found.');
+  }
+  server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const name = request.params.name;
+    const denied = toolDispatchError(name, profile, isHttpMode);
+    if (
+      denied &&
+      !isToolAllowedByProfile(name, profile) &&
+      denied.structuredContent.error.error_type === 'permission_denied'
+    ) {
+      // A profile-hidden tool was never registered (applyToolProfile skips it),
+      // so the SDK's own unknown-tool answer is exactly what an unregistered
+      // name gets: hidden and unknown are indistinguishable. Local-only tools
+      // keep their not_found recovery hint (they are public names).
+      return dispatch(request, extra);
+    }
+    return denied ?? dispatch(request, extra);
+  });
 }

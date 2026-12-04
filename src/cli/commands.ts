@@ -34,6 +34,18 @@ function getDefaultSupabaseUrl(): string {
 
 // ── Login ────────────────────────────────────────────────────────────
 
+/** Only non-empty string scopes; anything malformed or missing is []. */
+function cliScopes(scopes: unknown): string[] {
+  return Array.isArray(scopes)
+    ? scopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    : [];
+}
+
+/** Human-readable scope list. An empty grant reads as "(none)", never a default. */
+function formatScopes(scopes: unknown): string {
+  return cliScopes(scopes).join(', ') || '(none)';
+}
+
 export async function runLogin(method: 'browser' | 'paste' | 'device'): Promise<void> {
   if (method === 'browser') {
     await runSetup();
@@ -84,7 +96,7 @@ async function runLoginPaste(): Promise<void> {
   console.error('');
   console.error('  API key saved securely.');
   console.error(`  User: ${result.email || 'unknown'}`);
-  console.error(`  Scopes: ${result.scopes?.join(', ') || 'mcp:full'}`);
+  console.error(`  Scopes: ${formatScopes(result.scopes)}`);
   if (result.expiresAt) {
     const daysLeft = Math.ceil(
       (new Date(result.expiresAt).getTime() - Date.now()) / (1000 * 60 * 60 * 24)
@@ -265,14 +277,18 @@ export async function runLogoutCommand(options?: { json?: boolean }): Promise<vo
     console.error('');
   }
 
-  const apiKey = await loadApiKey();
+  let apiKey: string | null = null;
+  try {
+    apiKey = await loadApiKey();
+  } catch {
+    // A keyring read failure must not prevent deletion from being attempted.
+  }
 
   if (apiKey) {
     // Try to revoke the key server-side
     try {
       const validation = await validateApiKey(apiKey);
       if (validation.valid && !asJson) {
-        console.error('  Key removed from this device.');
         console.error(
           '  Note: To revoke the key server-side, visit https://www.socialneuron.com/settings/developer'
         );
@@ -284,6 +300,10 @@ export async function runLogoutCommand(options?: { json?: boolean }): Promise<vo
 
   await deleteApiKey();
 
+  if (apiKey && !asJson) {
+    console.error('  Local credential cleared.');
+  }
+
   // Clear validation cache on logout so stale auth doesn't persist
   const { clearValidationCache } = await import('../lib/validation-cache.js');
   clearValidationCache();
@@ -294,7 +314,7 @@ export async function runLogoutCommand(options?: { json?: boolean }): Promise<vo
         '\n'
     );
   } else {
-    console.error('  Credentials removed from keychain.');
+    console.error('  Credentials cleared locally.');
     console.error('');
   }
 }
@@ -354,7 +374,7 @@ export async function runWhoami(options?: { json?: boolean }): Promise<void> {
       email: result.email || null,
       userId: result.userId,
       keyPrefix: apiKey.substring(0, 12) + '...',
-      scopes: result.scopes || ['mcp:full'],
+      scopes: cliScopes(result.scopes),
       schema_version: '1',
     };
     if (result.expiresAt) payload.expiresAt = result.expiresAt;
@@ -364,7 +384,7 @@ export async function runWhoami(options?: { json?: boolean }): Promise<void> {
     console.error(`  Email:    ${result.email || '(not available)'}`);
     console.error(`  User ID:  ${result.userId}`);
     console.error(`  Key:      ${apiKey.substring(0, 12)}...`);
-    console.error(`  Scopes:   ${result.scopes?.join(', ') || 'mcp:full'}`);
+    console.error(`  Scopes:   ${formatScopes(result.scopes)}`);
 
     if (result.expiresAt) {
       const expiresMs = new Date(result.expiresAt).getTime();
@@ -420,8 +440,8 @@ export async function runHealthCheck(options?: { json?: boolean }): Promise<void
         });
         checks.push({
           name: 'Scopes',
-          ok: (result.scopes?.length ?? 0) > 0,
-          detail: result.scopes?.join(', ') || 'none',
+          ok: cliScopes(result.scopes).length > 0,
+          detail: cliScopes(result.scopes).join(', ') || 'none',
         });
 
         if (result.expiresAt) {
