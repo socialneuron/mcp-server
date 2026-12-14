@@ -74,11 +74,37 @@ describe('insights tools', () => {
       const handler = server.getHandler('get_performance_insights')!;
       await handler({ insight_type: 'optimal_timing' });
 
-      // Tool calls mcp-data, then filters client-side
+      // The server must filter before limiting the result set.
       expect(mockCallEdge).toHaveBeenCalledWith(
         'mcp-data',
-        expect.objectContaining({ action: 'performance-insights' })
+        expect.objectContaining({ action: 'performance-insights', insight_type: 'optimal_timing' })
       );
+    });
+
+    it('preserves the full requested lookback and renders the evidence summary', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          insights: [
+            {
+              id: 'sample',
+              project_id: 'test-project-id',
+              insight_type: 'post_analytics_summary',
+              insight_data: { summary: '2 post/platform pairs with recent snapshots.' },
+              confidence_score: null,
+              generated_at: '2026-02-01T00:00:00Z',
+            },
+          ],
+        },
+        error: null,
+      });
+      const result = await server.getHandler('get_performance_insights')!({ days: 90, limit: 1 });
+      expect(mockCallEdge).toHaveBeenCalledWith(
+        'mcp-data',
+        expect.objectContaining({ days: 90, limit: 1 })
+      );
+      expect(result.structuredContent.data.days).toBe(90);
+      expect(result.content[0].text).toContain('2 post/platform pairs');
     });
 
     it('uses default 30-day lookback and respects custom days param', async () => {

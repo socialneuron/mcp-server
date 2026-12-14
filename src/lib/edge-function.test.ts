@@ -413,8 +413,8 @@ describe('callEdgeFunction', () => {
   });
 
   // 15. 403 = authorization failure → scoped tool error, NO re-authenticate signal.
-  // Regression guard: a 403 that emits "re-authenticate" makes the claude.ai/Cowork
-  // connector tear down the entire OAuth connection over one denied call (the
+  // Regression guard: a 403 that emits "re-authenticate" can make a connector
+  // tear down the entire OAuth connection over one denied call (the
   // reproducible global-403 teardown). 403 must stay a per-call error.
   it('treats 403 as a scoped authorization error WITHOUT a re-authenticate signal', async () => {
     vi.stubGlobal(
@@ -437,7 +437,7 @@ describe('callEdgeFunction', () => {
     expect(result.error).toMatch(/still valid/i);
   });
 
-  // PR #2910 review (P2): identity_mismatch (routine-staleness canary v2,
+  // identity_mismatch (routine-staleness canary v2,
   // STALENESS_IDENTITY_ENFORCE=true) is a producer-registration conflict,
   // not a plan/scope denial. Before this fix it fell through to the generic
   // "still valid" sentence above and lost its message entirely, misdirecting
@@ -482,7 +482,7 @@ describe('callEdgeFunction', () => {
     expect(result.error).not.toMatch(/account, plan, or scope/i);
   });
 
-  // #3676: generation_blocked is the content safety gate's designed refusal
+  // generation_blocked is the content safety gate's designed refusal
   // (generation EF 403), not an auth/scope denial. It must surface the
   // plain-language reason + zero-charge fact + appeal route + a do-not-rephrase
   // instruction — never the generic plan/scope sentence, and never raw
@@ -899,6 +899,35 @@ describe('actionable 4xx passthrough (1e)', () => {
     const result = await callEdgeFunction('kie-image-generate', {});
     expect(result.error).toContain('not allowed');
     expect(result.error).not.toBe('Backend request failed (HTTP 400).');
+  });
+
+  it.each([
+    'provider_credits',
+    'provider_throttled',
+    'provider_error',
+    'invalid_model',
+    'missing_reference',
+    'missing_input',
+  ])('preserves the safe image failure reason %s and receipt on HTTP 400', async code => {
+    const receipt = {
+      failure_reason: code,
+      status: 'failed',
+      billing_status: 'refund_pending',
+      credits_charged: 15,
+      credits_refunded: 0,
+    };
+    const error = 'Generation failed. Contact support.';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        mockResponse(400, JSON.stringify({ ...receipt, code, error, raw: 'PRIVATE' }))
+      )
+    );
+    const result = await callEdgeFunction('kie-image-generate', {});
+    expect(result.data).toEqual(receipt);
+    expect(result.error).toBe(code + ': ' + error);
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('still collapses a non-actionable message-less error string', async () => {

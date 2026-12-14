@@ -5,8 +5,6 @@ import { resolveProjectStrict } from '../lib/supabase.js';
 import { MCP_VERSION } from '../lib/version.js';
 import type { PerformanceInsight, BestPostingTime, ResponseEnvelope } from '../types/index.js';
 
-const MAX_INSIGHT_AGE_DAYS = 30;
-
 const PLATFORM_ENUM = [
   'youtube',
   'tiktok',
@@ -67,9 +65,8 @@ export function registerInsightsTools(server: McpServer): void {
     },
     async ({ insight_type, days, limit, project_id, response_format }) => {
       const format = response_format ?? 'text';
-      const lookbackDays = Math.min(days ?? 30, MAX_INSIGHT_AGE_DAYS);
+      const lookbackDays = days ?? 30;
       const maxRows = limit ?? 10;
-      const effectiveDays = Math.min(lookbackDays, MAX_INSIGHT_AGE_DAYS);
       // 1g (2026-07-17 sweep): standardized missing-project error — list the
       // user's projects instead of silently querying without a scope.
       const projectResolution = await resolveProjectStrict(project_id);
@@ -91,22 +88,15 @@ export function registerInsightsTools(server: McpServer): void {
       // Route through mcp-data EF (works with API key via gateway)
       const { data: result, error: efError } = await callEdgeFunction<{
         success: boolean;
-        insights: Array<{
-          id: string;
-          project_id: string;
-          insight_type: string;
-          insight_data: Record<string, unknown>;
-          confidence_score: number;
-          generated_at: string;
-        }>;
+        insights: PerformanceInsight[];
         error?: string;
       }>('mcp-data', {
         action: 'performance-insights',
-        days: effectiveDays,
+        days: lookbackDays,
         limit: maxRows,
-        ...(resolvedProjectId
-          ? { projectId: resolvedProjectId, project_id: resolvedProjectId }
-          : {}),
+        ...(insight_type ? { insight_type } : {}),
+        projectId: resolvedProjectId,
+        project_id: resolvedProjectId,
       });
 
       if (efError || !result?.success) {
@@ -121,14 +111,12 @@ export function registerInsightsTools(server: McpServer): void {
         };
       }
 
-      let rows = result.insights ?? [];
+      // Older gateways can still return mixed types. Keep the caller's filter exact.
+      const insights = (result.insights ?? []).filter(
+        r => !insight_type || r.insight_type === insight_type
+      );
 
-      // Client-side insight_type filter (mcp-data returns all types)
-      if (insight_type) {
-        rows = rows.filter(r => r.insight_type === insight_type);
-      }
-
-      if (rows.length === 0) {
+      if (insights.length === 0) {
         if (format === 'json') {
           const structuredContent = asEnvelope({
             insights: [],
@@ -160,7 +148,6 @@ export function registerInsightsTools(server: McpServer): void {
         };
       }
 
-      const insights = rows as PerformanceInsight[];
       const structuredContent = asEnvelope({
         insights,
         days: lookbackDays,
