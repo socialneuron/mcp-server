@@ -1,15 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockServer } from '../test-setup.js';
+import { registerDemoRenderTool } from '../../packages/dev-render/src/index.js';
 import { registerRemotionTools } from './remotion.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { resolveProjectStrict } from '../lib/supabase.js';
 
-vi.mock('@remotion/bundler', () => ({
+vi.mock('../../packages/dev-render/src/sdk.js', () => ({
   bundle: vi.fn(async () => '/tmp/bundle'),
-}));
-
-vi.mock('@remotion/renderer', () => ({
   renderMedia: vi.fn(async () => {}),
   selectComposition: vi.fn(async () => ({
     id: 'CaptionedClip',
@@ -43,6 +41,11 @@ describe('remotion tools', () => {
   // =========================================================================
   // list_compositions
   // =========================================================================
+  it('keeps the local renderer out of the core even without profile filtering', () => {
+    expect(server.getHandler('render_demo_video')).toBeUndefined();
+    expect(server.getHandler('render_template_video')).toBeTypeOf('function');
+  });
+
   describe('list_compositions', () => {
     it('returns only the 8 cloud-allowed compositions with IDs and dimensions', async () => {
       const handler = server.getHandler('list_compositions')!;
@@ -97,6 +100,8 @@ describe('remotion tools', () => {
   // render_demo_video
   // =========================================================================
   describe('render_demo_video', () => {
+    beforeEach(() => registerDemoRenderTool(server as Parameters<typeof registerDemoRenderTool>[0]));
+
     it('returns error for unknown composition_id', async () => {
       const handler = server.getHandler('render_demo_video')!;
       const result = await handler({ composition_id: 'NonExistentComp' });
@@ -130,7 +135,7 @@ describe('remotion tools', () => {
     });
 
     it('handles render failure gracefully', async () => {
-      const { renderMedia } = await import('@remotion/renderer');
+      const { renderMedia } = await import('../../packages/dev-render/src/sdk.js');
       vi.mocked(renderMedia).mockRejectedValueOnce(new Error('FFMPEG not found'));
 
       const handler = server.getHandler('render_demo_video')!;

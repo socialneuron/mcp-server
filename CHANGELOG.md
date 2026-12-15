@@ -4,6 +4,8 @@ All notable changes to `@socialneuron/mcp-server` will be documented in this fil
 
 ## Unreleased
 
+- The local demo renderer and its dependencies live in the private developer package. Cloud rendering and template discovery remain in the server.
+
 - **Breaking for self-hosted HTTP monitoring.** Enabling it requires a separate installation of `@sentry/node@^11.12.0` when `SENTRY_DSN` is set and telemetry is enabled. The CLI and stdio installation omit the SDK.
 
 ## 3.0.0 - 2026-12-04

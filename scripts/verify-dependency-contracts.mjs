@@ -116,8 +116,21 @@ if (pkg.dependencies?.['@supabase/supabase-js']) {
 }
 
 const remotionNames = ['@remotion/bundler', '@remotion/renderer'];
-const remotionPackageVersions = remotionNames.map(name => [name, pkg.devDependencies?.[name]]);
-const remotionLockVersions = remotionNames.map(name => [name, lockPackage(name)?.version]);
+const renderRoot = resolve(root, 'packages/dev-render');
+const renderPkg = JSON.parse(readFileSync(resolve(renderRoot, 'package.json'), 'utf8'));
+const renderLock = JSON.parse(readFileSync(resolve(renderRoot, 'package-lock.json'), 'utf8'));
+if (renderPkg.private !== true) failures.push('packages/dev-render must remain private');
+for (const name of remotionNames) {
+  if (['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].some(
+    field => pkg[field]?.[name] !== undefined
+  ) || lockPackage(name)) {
+    failures.push(name + ' belongs in packages/dev-render');
+  }
+}
+const remotionPackageVersions = remotionNames.map(name => [name, renderPkg.devDependencies?.[name]]);
+const remotionLockVersions = remotionNames.map(name => [
+  name, renderLock.packages?.['node_modules/' + name]?.version,
+]);
 
 if (remotionPackageVersions.some(([, version]) => !version)) {
   failures.push('@remotion/bundler and @remotion/renderer must both be declared in devDependencies');
@@ -140,6 +153,9 @@ if (remotionLockVersions.some(([, version]) => !version)) {
 }
 
 for (const [name, version] of remotionLockVersions) {
+  if (renderPkg.devDependencies?.[name] !== version) {
+    failures.push(name + ' must match the pinned demo package version');
+  }
   const versionMajor = major(version);
   if (versionMajor !== null && versionMajor !== 4) {
     failures.push(`${name}@${version} is a Remotion major migration; move bundler, renderer, and smoke coverage in one migration branch.`);

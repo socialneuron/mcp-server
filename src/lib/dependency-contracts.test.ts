@@ -14,6 +14,7 @@ function check(project: unknown = projectRange, dependency: unknown = '>=20.0.0'
   sdkVersion?: unknown;
   missingSdkLock?: boolean;
   missingSdkRoot?: boolean;
+  rootRenderer?: boolean;
   remotionDeclaration?: string;
   remotionLocked?: string;
 } = {}) {
@@ -31,6 +32,12 @@ function check(project: unknown = projectRange, dependency: unknown = '>=20.0.0'
     writeFileSync(join(fixture, 'package.json'), JSON.stringify({
       engines: { node: project },
       dependencies: { '@supabase/supabase-js': '2.109.0', '@modelcontextprotocol/sdk': sdkRange },
+      ...(options.rootRenderer && { devDependencies: { '@remotion/renderer': '4.0.526' } }),
+    }));
+    const devRender = join(fixture, 'packages', 'dev-render');
+    mkdirSync(devRender, { recursive: true });
+    writeFileSync(join(devRender, 'package.json'), JSON.stringify({
+      private: true,
       devDependencies: { '@remotion/bundler': '4.0.526',
         '@remotion/renderer': options.remotionDeclaration ?? '4.0.526' },
     }));
@@ -41,6 +48,10 @@ function check(project: unknown = projectRange, dependency: unknown = '>=20.0.0'
         ...(!options.missingLock && { 'node_modules/@supabase/supabase-js': {
           version: '2.109.0', engines: { node: dependency },
         } }),
+      },
+    }));
+    writeFileSync(join(devRender, 'package-lock.json'), JSON.stringify({
+      packages: {
         'node_modules/@remotion/bundler': { version: '4.0.526' },
         'node_modules/@remotion/renderer': { version: options.remotionLocked ?? '4.0.526' },
       },
@@ -56,6 +67,12 @@ function check(project: unknown = projectRange, dependency: unknown = '>=20.0.0'
 }
 
 describe('dependency runtime floor contracts (real CLI)', () => {
+  it('rejects local render dependencies in the root package', () => {
+    const result = check(projectRange, '>=20.0.0', { rootRenderer: true });
+    expect(result.status).toBe(1);
+    expect(result.output).toContain('belongs in packages/dev-render');
+  });
+
   it.each([
     ['nonzero Node20 floor', projectRange, '>=22.0.0'],
     ['raised Node20 minor floor', projectRange, '>=20.21.0'],
