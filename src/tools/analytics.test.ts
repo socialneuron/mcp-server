@@ -25,6 +25,102 @@ describe('analytics tools', () => {
   // fetch_analytics
   // =========================================================================
   describe('fetch_analytics', () => {
+    describe('First-Look sample', () => {
+      const project_id = '7272cb8c-97c5-495b-80e3-2a585e6abcd2';
+      const sample = { project_id, days: 30, response_format: 'sample' };
+      const row = (i: number, title = 'Synthetic post') => ({
+        id: 'capture-' + i,
+        post_id: 'post-' + i,
+        platform: 'youtube',
+        views: i === 0 ? null : i - 1,
+        likes: null,
+        shares: null,
+        comments: 0,
+        captured_at: new Date(Date.UTC(2026, 9, 30 - i)).toISOString(),
+        posts: { title, published_at: '2026-09-05T14:14:00.000Z' },
+      });
+
+      it('requires an explicit project before reading, even with a default', async () => {
+        const result = await server.getHandler('fetch_analytics')!({ response_format: 'sample' });
+        expect(result.isError).toBe(true);
+        expect(mockCallEdge).not.toHaveBeenCalled();
+      });
+
+      it.each([undefined, 3, 100, 1])(
+        'limits a sample with caller limit %s in both result formats',
+        async limit => {
+          mockCallEdge.mockResolvedValueOnce({
+            data: { success: true, rows: [row(0, 'private'.repeat(5000)), row(1), row(2), row(3)] },
+            error: null,
+          });
+          const result = await server.getHandler('fetch_analytics')!({ ...sample, limit });
+          expect(mockCallEdge).toHaveBeenCalledOnce();
+          expect(mockCallEdge).toHaveBeenCalledWith(
+            'mcp-data',
+            expect.objectContaining({
+              project_id,
+              projectId: project_id,
+              action: 'analytics',
+              latestOnly: true,
+              days: 30,
+              limit: limit === 1 ? 1 : 3,
+            })
+          );
+          const encoded = JSON.stringify(result);
+          expect(Buffer.byteLength(encoded)).toBeLessThanOrEqual(4096);
+          expect(encoded).not.toContain('private');
+          const data = result.structuredContent.data;
+          expect(data.postCount).toBe(limit === 1 ? 1 : 3);
+          expect(data.posts).toHaveLength(data.postCount);
+          expect(data.posts[0].missing_metrics).toContain('views');
+          expect(data.posts[0].title).toBeNull();
+          expect(result.content[0].text).toContain('unknown views');
+          expect(result.content[0].text).toMatch(/sample/i);
+          if (limit !== 1) {
+            expect(data.posts[1].missing_metrics).not.toContain('views');
+            expect(result.content[0].text).toContain(' - 0 views');
+          }
+          expect(z.object(OUTPUT_SCHEMAS.fetch_analytics).parse(result.structuredContent)).toEqual(
+            result.structuredContent
+          );
+        }
+      );
+
+      it('returns a small refusal for oversized metadata without echoing data', async () => {
+        mockCallEdge.mockResolvedValueOnce({
+          data: { success: true, rows: [{ ...row(0), post_id: 'private'.repeat(7000) }] },
+          error: null,
+        });
+        const result = await server.getHandler('fetch_analytics')!(sample);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toBeUndefined();
+        expect(JSON.stringify(result)).not.toContain('private');
+        expect(result.content[0].text).toMatch(/skip/i);
+      });
+
+      it('does not send upstream diagnostics or switch to another read after an error', async () => {
+        mockCallEdge.mockResolvedValueOnce({ data: null, error: 'sensitive'.repeat(700) });
+        const result = await server.getHandler('fetch_analytics')!(sample);
+        expect(result.isError).toBe(true);
+        expect(mockCallEdge).toHaveBeenCalledOnce();
+        expect(JSON.stringify(result)).not.toContain('sensitive');
+      });
+
+      it('preserves normal JSON output and the exact title outside sample mode', async () => {
+        const title = '原'.repeat(3000);
+        mockCallEdge.mockResolvedValueOnce({
+          data: { success: true, rows: [row(0, title)] },
+          error: null,
+        });
+        const result = await server.getHandler('fetch_analytics')!({
+          ...sample,
+          limit: 1,
+          response_format: 'json',
+        });
+        expect(JSON.parse(result.content[0].text).data.posts[0].title).toBe(title);
+      });
+    });
+
     it('returns aggregated analytics from mcp-data response', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {

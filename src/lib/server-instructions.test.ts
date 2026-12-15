@@ -2,6 +2,18 @@ import { describe, it, expect } from 'vitest';
 import { buildServerInstructions } from './server-instructions.js';
 
 describe('buildServerInstructions', () => {
+  it('puts the chat-only boundary before discovery and offers a limited sample on both transports', () => {
+    for (const appsAvailable of [false, true]) {
+      const instructions = buildServerInstructions({ appsAvailable });
+      const guard = instructions.indexOf('Chat-only');
+      expect(guard).toBeGreaterThanOrEqual(0);
+      expect(guard).toBeLessThan(instructions.indexOf('get_account_status'));
+      expect(instructions).toContain('no tools');
+      expect(instructions).toContain('response_format="sample"');
+      expect(instructions).toContain('limit=3');
+    }
+  });
+
   it('always names the readiness entry point and core workflow tools', () => {
     for (const appsAvailable of [true, false]) {
       const text = buildServerInstructions({ appsAvailable });

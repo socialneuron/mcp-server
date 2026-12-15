@@ -13,6 +13,20 @@ import type {
 
 const ANALYTICS_METRICS = ['views', 'likes', 'comments', 'shares'] as const;
 
+// Sample mode is opt-in. Cap the complete tool result, including the duplicate
+// structured payload. Host storage policies are independent of this size limit.
+const SAMPLE_BYTES = 4096;
+const SAMPLE_ROWS = 3;
+const sampleUnavailable = () => ({
+  isError: true as const,
+  content: [
+    {
+      type: 'text' as const,
+      text: 'Skip analytics. A small sample for this project is unavailable.',
+    },
+  ],
+});
+
 function asEnvelope<T>(data: T): ResponseEnvelope<T> {
   return {
     _meta: {
@@ -71,15 +85,22 @@ export function registerAnalyticsTools(server: McpServer): void {
         .optional()
         .describe('Maximum number of posts to return. Defaults to 20.'),
       response_format: z
-        .enum(['text', 'json'])
+        .enum(['text', 'json', 'sample'])
         .optional()
-        .describe('Optional response format. Defaults to text.'),
+        .describe(
+          'Defaults to text. For First-Look, sample requires an explicit project_id and returns at most 3 stored posts in 4096 bytes. Long titles are omitted.'
+        ),
     },
     async ({ platform, days, content_id, project_id, limit, response_format }) => {
       const format = response_format ?? 'text';
       const lookbackDays = days ?? 30;
-      const maxPosts = limit ?? 20;
+      const sample = format === 'sample';
+      if (sample && !project_id) return sampleUnavailable();
+      const maxPosts = sample
+        ? Math.min(Math.floor(limit ?? SAMPLE_ROWS), SAMPLE_ROWS)
+        : (limit ?? 20);
       const projectResolution = await resolveProjectStrict(project_id);
+      if (sample && projectResolution.projectId !== project_id) return sampleUnavailable();
       if (!projectResolution.projectId) {
         return {
           content: [
@@ -124,13 +145,15 @@ export function registerAnalyticsTools(server: McpServer): void {
         // Fetch extra snapshots, then deduplicate to the requested post count.
         // The backend understands latestOnly after the paired application
         // deployment; older deployments safely ignore the hint.
-        limit: Math.min(maxPosts * 5, 100),
+        limit: sample ? maxPosts : Math.min(maxPosts * 5, 100),
         latestOnly: true,
         contentId: content_id,
         projectId: resolvedProjectId,
         project_id: resolvedProjectId,
       });
 
+      if (sample && (efError || !result?.success || !Array.isArray(result.rows)))
+        return sampleUnavailable();
       if (efError) {
         return {
           content: [{ type: 'text' as const, text: `Failed to fetch analytics: ${efError}` }],
@@ -175,7 +198,10 @@ export function registerAnalyticsTools(server: McpServer): void {
         posts.push({
           id: row.post_id,
           platform: row.platform || post?.platform || 'unknown',
-          title: post?.title || null,
+          title:
+            sample && post?.title && Buffer.byteLength(post.title) > 96
+              ? null
+              : post?.title || null,
           views,
           engagement,
           // Preserve the historical fallback for existing consumers. New consumers
@@ -209,7 +235,15 @@ export function registerAnalyticsTools(server: McpServer): void {
         ),
       };
 
-      return formatAnalytics(summary, lookbackDays, format, projectAutoResolvedNote);
+      if (!sample) return formatAnalytics(summary, lookbackDays, format, projectAutoResolvedNote);
+
+      const response = formatAnalytics(summary, lookbackDays, 'text');
+      response.content[0].text =
+        'Stored sample only. Long titles omitted. Do not infer account-wide results.\n' +
+        response.content[0].text;
+      return Buffer.byteLength(JSON.stringify(response)) <= SAMPLE_BYTES
+        ? response
+        : sampleUnavailable();
     }
   );
 
