@@ -1,0 +1,34 @@
+{
+  "name": "@socialneuron/dev-render",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local demo renderer for contributors with a Remotion project",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/index.ts --bundle --format=esm --platform=node --target=es2022 --packages=external --outfile=dist/index.js"
+  },
+  "devDependencies": {
+    "@remotion/bundler": "4.0.548",
+    "@remotion/renderer": "4.0.548"
+  },
+  "overrides": {
+    "@remotion/elevenlabs": {
+      "zod": "4.6.7"
+    },
+    "@remotion/media": {
+      "zod": "4.6.7"
+    },
+    "@remotion/openai-whisper": {
+      "zod": "4.6.7"
+    },
+    "@remotion/studio": {
+      "zod": "4.6.7"
+    },
+    "@remotion/studio-protocol": {
+      "zod": "4.6.7"
+    },
+    "@remotion/renderer": {
+      "ws": "8.23.1"
+    }
+  }
+}

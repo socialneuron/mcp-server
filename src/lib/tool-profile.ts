@@ -45,8 +45,8 @@ export const ANTHROPIC_DIRECTORY_EXCLUDED_TOOLS = new Set<string>([
 /**
  * Tools that are offered but fail for every caller today (their backing
  * features are switched off). They are hidden from every profile, `full`
- * included, until the features are enabled. Removing a name here is the only
- * step needed to offer a tool again.
+ * included, until the features are enabled. The local demo renderer also requires its private
+ * developer package and must stay outside public registration.
  */
 export const HIDDEN_FAILING_TOOLS = new Set<string>([
   'request_upload_session',

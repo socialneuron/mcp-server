@@ -128,7 +128,7 @@ These tools are available to AI agents (Claude, Cursor, etc.) via the MCP protoc
 |----------|-------|-------------|
 | Extraction | extract_url_content | Extract content from URLs, YouTube, articles |
 | Screenshots | capture_app_page, capture_screenshot | Visual documentation and monitoring |
-| Remotion | list_compositions, render_demo_video | Programmatic video rendering |
+| Video templates | list_compositions, render_template_video | List templates and queue cloud renders |
 | Usage | get_mcp_usage | API usage monitoring |
 | YouTube | fetch_youtube_analytics | YouTube-specific deep analytics |
 | Discovery | search_tools | Find tools by keyword with progressive detail levels (saves 98% tokens vs loading all tools) |

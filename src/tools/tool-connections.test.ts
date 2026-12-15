@@ -809,12 +809,14 @@ describe('Module: remotion', () => {
   });
 
   it('render_demo_video: returns rate-limited or error gracefully', async () => {
-    // render_demo_video requires filesystem access and npx; with default mocks
-    // it should return something (either error or rate limit message)
+    const { registerDemoRenderTool } = await import('../../packages/dev-render/src/index.js');
+    registerDemoRenderTool(server as Parameters<typeof registerDemoRenderTool>[0]);
+    vi.mocked(checkRateLimit).mockReturnValueOnce({ allowed: false, retryAfter: 12 });
     const result = await server.getHandler('render_demo_video')!({
       composition_id: 'CaptionedClip',
     });
-    // Result depends on environment; just verify handler doesn't throw
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('12s');
     expect(result.content).toBeDefined();
     expect(result.content[0].text.length).toBeGreaterThan(0);
   });

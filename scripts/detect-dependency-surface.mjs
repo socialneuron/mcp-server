@@ -18,6 +18,7 @@ if (!baseRef || !headRef) {
 const packageFiles = new Set([
   'package.json',
   'packages/sdk/package.json',
+  'packages/dev-render/package.json',
   'apps/content-calendar/package.json',
   'apps/analytics-pulse/package.json',
   'apps/upload-session/package.json',
@@ -27,6 +28,7 @@ const packageFiles = new Set([
 const lockfiles = new Set([
   'package-lock.json',
   'packages/sdk/package-lock.json',
+  'packages/dev-render/package-lock.json',
   'apps/content-calendar/package-lock.json',
   'apps/analytics-pulse/package-lock.json',
   'apps/upload-session/package-lock.json',
@@ -45,6 +47,7 @@ const dependencyFields = [
   'devDependencies',
   'optionalDependencies',
   'peerDependencies',
+  'peerDependenciesMeta',
   'bundleDependencies',
   'bundledDependencies',
   'overrides',

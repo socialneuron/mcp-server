@@ -39,6 +39,7 @@ const repoRoot = resolve(__dirname, '..');
 const SURFACES = [
   '.',
   'packages/sdk',
+  'packages/dev-render',
   'apps/content-calendar',
   'apps/analytics-pulse',
   'apps/upload-session',
