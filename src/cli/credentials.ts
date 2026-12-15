@@ -26,6 +26,29 @@ import {
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
 
+// Only run system-installed credential helpers. Check the complete fixed path
+// so an untrusted directory cannot substitute a different executable.
+function credentialHelper(name: 'security' | 'secret-tool'): string {
+  const executable = `/usr/bin/${name}`;
+  for (const path of ['/usr', '/usr/bin', executable]) {
+    const entry = lstatSync(path);
+    const validType = path === executable ? entry.isFile() : entry.isDirectory();
+    if (!validType || entry.uid !== 0 || (entry.mode & 0o022) !== 0) {
+      throw new Error('Unsafe system credential helper');
+    }
+  }
+  return executable;
+}
+
+function helperEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin', LANG: 'C' };
+  for (const key of ['HOME', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR']) {
+    const value = process.env[key];
+    if (value) env[key] = value;
+  }
+  return env;
+}
+
 const KEYCHAIN_ACCOUNT = 'socialneuron';
 const KEYCHAIN_SERVICE_API = 'socialneuron-api-key';
 const KEYCHAIN_SERVICE_URL = 'socialneuron-supabase-url';
@@ -222,9 +245,9 @@ async function inspectMacKeychain(service: string): Promise<MacKeychainReadResul
   }
   try {
     const result = execFileSync(
-      'security',
+      credentialHelper('security'),
       ['find-generic-password', '-a', KEYCHAIN_ACCOUNT, '-s', service, '-w'],
-      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+      { encoding: 'utf-8', env: helperEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] }
     );
     const value = result.trim();
     return value ? { status: 'found', value } : { status: 'missing' };
@@ -260,8 +283,8 @@ async function macKeychainDelete(service: string): Promise<MacKeychainDeleteResu
     }
   }
   try {
-    execFileSync('security', ['delete-generic-password', '-a', KEYCHAIN_ACCOUNT, '-s', service], {
-      stdio: ['pipe', 'pipe', 'pipe'],
+    execFileSync(credentialHelper('security'), ['delete-generic-password', '-a', KEYCHAIN_ACCOUNT, '-s', service], {
+      env: helperEnvironment(), stdio: ['pipe', 'pipe', 'pipe'],
     });
     return 'deleted';
   } catch (error) {
@@ -316,9 +339,9 @@ async function verifyMacFileFallback(service: string): Promise<void> {
 function linuxSecretRead(key: string): string | null {
   try {
     const result = execFileSync(
-      'secret-tool',
+      credentialHelper('secret-tool'),
       ['lookup', 'service', KEYCHAIN_ACCOUNT, 'key', key],
-      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+      { encoding: 'utf-8', env: helperEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] }
     );
     return result.trim() || null;
   } catch {
@@ -329,9 +352,9 @@ function linuxSecretRead(key: string): string | null {
 function linuxSecretWrite(key: string, value: string): boolean {
   try {
     execFileSync(
-      'secret-tool',
+      credentialHelper('secret-tool'),
       ['store', '--label', `Social Neuron ${key}`, 'service', KEYCHAIN_ACCOUNT, 'key', key],
-      { input: value, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+      { input: value, encoding: 'utf-8', env: helperEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] }
     );
     return true;
   } catch {
@@ -341,8 +364,8 @@ function linuxSecretWrite(key: string, value: string): boolean {
 
 function linuxSecretDelete(key: string): boolean {
   try {
-    execFileSync('secret-tool', ['clear', 'service', KEYCHAIN_ACCOUNT, 'key', key], {
-      stdio: ['pipe', 'pipe', 'pipe'],
+    execFileSync(credentialHelper('secret-tool'), ['clear', 'service', KEYCHAIN_ACCOUNT, 'key', key], {
+      env: helperEnvironment(), stdio: ['pipe', 'pipe', 'pipe'],
     });
     return true;
   } catch {
