@@ -124,6 +124,7 @@ plugins/socialneuron/.mcp.json
 plugins/socialneuron/CHANGELOG.md
 plugins/socialneuron/LICENSE
 plugins/socialneuron/README.md
+plugins/socialneuron/agents/sn-analyst.md
 plugins/socialneuron/assets/logo.png
 plugins/socialneuron/assets/logo.svg
 plugins/socialneuron/mcp.json
@@ -136,8 +137,10 @@ plugins/socialneuron/skills/sn-plan/SKILL.md
 plugins/socialneuron/skills/sn-research/SKILL.md
 plugins/socialneuron/skills/sn-review-learn/SKILL.md
 plugins/socialneuron/skills/sn-routines/SKILL.md
+plugins/socialneuron/skills/sn-setup/SKILL.md
 plugins/socialneuron/skills/sn-studio/SKILL.md
 plugins/socialneuron/skills/sn-tiktok/SKILL.md
+plugins/socialneuron/skills/sn-troubleshoot/SKILL.md
 plugins/socialneuron/skills/sn-x/SKILL.md
 plugins/socialneuron/skills/sn-youtube/SKILL.md
 plugins/socialneuron/skills/socialneuron/SKILL.md
@@ -148,6 +151,7 @@ scripts/check-dep-age.mjs
 scripts/check-public-mcp-leak.mjs
 scripts/copy-app-assets.mjs
 scripts/detect-dependency-surface.mjs
+scripts/eval-plugin-readiness.mjs
 scripts/lib/enumerate-runtime-tools.mjs
 scripts/lint-lockfile.mjs
 scripts/lint-tool-descriptions.mjs

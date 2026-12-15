@@ -5,14 +5,14 @@
     "email": "hello@socialneuron.com"
   },
   "metadata": {
-    "description": "Official Social Neuron plugins for Cursor and Grok Bot — hosted MCP connector plus skills that orchestrate TikTok, Instagram, YouTube and X.",
+    "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities. Every publish requires confirmation.",
     "version": "3.0.0"
   },
   "plugins": [
     {
       "name": "socialneuron",
       "source": "./plugins/socialneuron",
-      "description": "Plan, create, quality-check and schedule TikTok, Instagram, YouTube and X content through the Social Neuron MCP server — brand-locked, quality-gated, with confirmation before every publish.",
+      "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities. Every publish requires confirmation.",
       "version": "3.0.0"
     }
   ]

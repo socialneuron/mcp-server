@@ -1,14 +1,9 @@
 # Changelog
 
-Plugin versions align with the repository package and all client manifests.
+## [3.0.0]
 
-## 2.1.6 (unreleased plugin hygiene)
-
-- Multi-client instructions for Claude Code, Cursor, Codex and Grok; one hosted `socialneuron` connection with browser authentication and `mcp:read` default access.
-- Readiness starts with `get_account_status`; verified projects support first-brand setup even with no connected social accounts.
-- Credit checks use `get_credit_balance`. Image `max_credits` is optional; recovery preserves any user-required ceiling and server policy.
-- Approval-queue decisions require confirmation of each exact item; server approval refusals remain binding.
-- Curated `anthropic-directory` connections use exposed tools and bundled guides, with draft fallbacks for unavailable capabilities.
-- Platform coverage includes YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook, subject to tool, account and analytics availability. Default text quality is 26/35.
-- Thirteen bundled skills; routines save drafts. No hooks, commands, agents or executable scripts.
-- Free MIT plugin; hosted service access and generation depend on account capabilities and credits. See https://socialneuron.com/for-developers.
+- Start with a 60-second zero-credit First-Look and three editable organic posts in chat.
+- Choose an authorised brand in chat with sn-setup. Use sn-troubleshoot for access, data and media issues.
+- Bundle 15 skills, one shared rule and an optional read-only analyst for supporting hosts.
+- Require a full preview and explicit confirmation for each post. People complete required approvals in Social Neuron.
+- Clarify OAuth permissions, data processing and what happens when a credit ceiling is refused.
