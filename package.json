@@ -139,6 +139,9 @@
     },
     "@remotion/studio-protocol": {
       "zod": "4.6.7"
+    },
+    "@remotion/renderer": {
+      "ws": "8.23.1"
     }
   },
   "engines": {
