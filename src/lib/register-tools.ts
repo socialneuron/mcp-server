@@ -15,6 +15,11 @@ import {
 import { buildWwwAuthenticateHeader } from './www-authenticate.js';
 import { toolError, classifyToolError } from './tool-error.js';
 import {
+  deriveErrorClassAndOrigin,
+  getToolFailureDiagnostic,
+  runWithToolTelemetry,
+} from './telemetry-context.js';
+import {
   applyToolProfile,
   isToolAllowedByProfile,
   toolDispatchError,
@@ -321,55 +326,70 @@ export function applyScopeEnforcement(server: McpServer, scopeResolver: () => st
           return scopeDeniedResult(name, requiredScope, userScopes);
         }
 
-        // Universal tool-call telemetry. Every tool produces exactly one
-        // mcp_tool_* event in PostHog (success / error), plus its standard
-        // $mcp_tool_call twin (see captureToolEvent). Handlers do not
-        // call logMcpToolInvocation themselves — this wrapper is the only
-        // emission point.
-        const startedAt = Date.now();
-        try {
-          const result = await scannerWrappedHandler(...handlerArgs);
-          const status = result?.isError ? 'error' : 'success';
-          void logMcpToolInvocation({
-            toolName: name,
-            status,
-            durationMs: Date.now() - startedAt,
-            details: {
-              source: 'wrapper',
-              // Classify failures so the tool-error rate is diagnosable
-              // (validation vs permission vs billing vs upstream vs server).
-              ...(status === 'error' ? { error_type: classifyToolError(result) } : {}),
-            },
-          });
-          return truncateResponse(result);
-        } catch (err) {
-          void logMcpToolInvocation({
-            toolName: name,
-            status: 'error',
-            durationMs: Date.now() - startedAt,
-            details: {
-              source: 'wrapper',
-              // A thrown exception escaped the handler — an unclassified fault.
-              error_type: 'server_error',
-            },
-          });
-          return toolError(
-            'server_error',
-            `Tool ${name} hit an unexpected internal error while processing the response. ` +
-              'This is usually a transient backend issue or a server/backend version mismatch.',
-            {
-              details: {
-                tool: name,
-                exception: err instanceof Error ? err.name : typeof err,
-              },
-              recover_with: [
-                'Retry the call once.',
-                'If it persists, update to the latest @socialneuron/mcp-server release.',
-                'Still failing? Report it: https://github.com/socialneuron/mcp-server/issues',
-              ],
+        // Keep the tool name and any gateway refusal local to this invocation.
+        return runWithToolTelemetry(async () => {
+          const startedAt = Date.now();
+          try {
+            const result = truncateResponse(await scannerWrappedHandler(...handlerArgs));
+            if (!result?.isError) {
+              void logMcpToolInvocation({
+                toolName: name,
+                status: 'success',
+                durationMs: Date.now() - startedAt,
+                details: { source: 'wrapper' },
+              });
+              return result;
             }
-          );
-        }
+
+            const derived = deriveErrorClassAndOrigin({
+              errorType: classifyToolError(result),
+              diagnostic: getToolFailureDiagnostic(),
+            });
+            void logMcpToolInvocation({
+              toolName: name,
+              status: derived.errorType === 'rate_limited' ? 'rate_limited' : 'error',
+              durationMs: Date.now() - startedAt,
+              details: {
+                source: 'wrapper',
+                error_type: derived.errorType,
+                error_class: derived.errorClass,
+                error_origin: derived.errorOrigin,
+                ...(derived.errorCode ? { error_code: derived.errorCode } : {}),
+                ...(derived.httpStatus !== undefined ? { http_status: derived.httpStatus } : {}),
+              },
+            });
+            return result;
+          } catch (err) {
+            void logMcpToolInvocation({
+              toolName: name,
+              status: 'error',
+              durationMs: Date.now() - startedAt,
+              details: {
+                source: 'wrapper',
+                error_type: 'server_error',
+                error_class: 'unknown',
+                error_origin: 'mcp_server',
+                error_code: 'unhandled_exception',
+              },
+            });
+            return toolError(
+              'server_error',
+              `Tool ${name} hit an unexpected internal error while processing the response. ` +
+                'This is usually a transient backend issue or a server/backend version mismatch.',
+              {
+                details: {
+                  tool: name,
+                  exception: err instanceof Error ? err.name : typeof err,
+                },
+                recover_with: [
+                  'Retry the call once.',
+                  'If it persists, update to the latest @socialneuron/mcp-server release.',
+                  'Still failing? Report it: https://github.com/socialneuron/mcp-server/issues',
+                ],
+              }
+            );
+          }
+        }, name);
       };
     }
 
@@ -410,7 +430,7 @@ function scopeDeniedResult(name: string, requiredScope: string | undefined, user
         : `'${requiredScope}' is not enabled for this connection. The account owner can check access on the Developers page in Social Neuron, then reconnect: remove and re-add the connector and approve the access again, or, if this connection uses an API key, create a new key with that scope.`;
     return toolError('permission_denied', `Tool ${name} requires scope ${requiredScope}.`, {
       details: {
-        // Preserve the pre-#188 field names for existing clients that branch on them.
+        // Preserve the original field names for existing clients that branch on them.
         error: 'permission_denied',
         tool: name,
         required_scope: requiredScope,
@@ -565,7 +585,7 @@ export function registerAllTools(
     }
   }
 
-  // Apply safety annotations to all registered tools (required for Anthropic Connectors Directory)
+  // Apply safety annotations to all registered tools (required for connector directories)
   applyAnnotations(server, options?.toolProfile ?? 'full');
 
   // Apply outputSchema to tools that emit structuredContent (see

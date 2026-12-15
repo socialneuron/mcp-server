@@ -4,6 +4,25 @@ import { getSupabaseUrl, getDefaultUserId, getAuthenticatedApiKey } from './supa
 import { getRequestToken } from './request-context.js';
 import { getActiveProvenanceCollector } from './provenance-context.js';
 import { sanitizeUpstreamClientError, sanitizeLoneUpstreamError } from './sanitize-error.js';
+import {
+  getInvocationToolName,
+  recordToolFailureDiagnostic,
+  sanitizeErrorCode,
+  type McpErrorOrigin,
+} from './telemetry-context.js';
+
+const GATEWAY_REJECT_ERROR_CODES = new Set([
+  'tool_rate_limit',
+  'project_scope_mismatch',
+  'loop_detected',
+  'injection_detected',
+  'content_safety_blocked',
+  'daily_limit_reached',
+  'rate_limited',
+  'identity_mismatch',
+  'identity_check_unavailable',
+  'plan_upgrade_required',
+]);
 
 const PROJECT_INDEPENDENT_MCP_DATA_ACTIONS = new Set([
   'credit-balance',
@@ -53,6 +72,7 @@ const UNENFORCED_PROJECT_PARAM_EDGE_CALLS = new Set([
 ]);
 
 const SAFE_GATEWAY_ERROR_CODES = new Set([
+  'caption_too_long_for_platform',
   'daily_limit_reached',
   'insufficient_credits',
   'project_scope_mismatch',
@@ -61,6 +81,7 @@ const SAFE_GATEWAY_ERROR_CODES = new Set([
   'post_not_reschedulable',
   'post_in_progress',
   'not_cancellable',
+  'not_reschedulable',
   'publishing_in_progress',
   'plan_upgrade_required',
   'rate_limited',
@@ -272,6 +293,12 @@ function safeFailureData<T>(responseText: string): T | null {
         : undefined;
     const failureReason =
       parsed.failure_reason === 'generation_failed' ||
+      parsed.failure_reason === 'provider_credits' ||
+      parsed.failure_reason === 'provider_throttled' ||
+      parsed.failure_reason === 'provider_error' ||
+      parsed.failure_reason === 'invalid_model' ||
+      parsed.failure_reason === 'missing_reference' ||
+      parsed.failure_reason === 'missing_input' ||
       parsed.failure_reason === 'authentication_failed' ||
       parsed.failure_reason === 'cancelled_by_user'
         ? parsed.failure_reason
@@ -555,6 +582,11 @@ export async function callEdgeFunction<T = unknown>(
   if (!apiKey) {
     clearTimeout(timer);
     recordUnscopedResponseProvenance(null);
+    recordToolFailureDiagnostic({
+      errorCode: 'invalid_token',
+      errorOrigin: 'mcp_server',
+      errorClass: 'caller_auth',
+    });
     return {
       data: null,
       failure: { kind: 'auth' },
@@ -570,6 +602,7 @@ export async function callEdgeFunction<T = unknown>(
 
   requestBody = {
     functionName,
+    toolName: getInvocationToolName(),
     body: enrichedBody,
     query: options?.query,
     method: method.toUpperCase(),
@@ -607,6 +640,20 @@ export async function callEdgeFunction<T = unknown>(
       recordUnscopedResponseProvenance(null);
       const errorCode = safeGatewayError(responseText, response.status);
       const failureData = safeFailureData<T>(responseText);
+      const normalizedCode = SAFE_GATEWAY_ERROR_CODES.has(errorCode)
+        ? sanitizeErrorCode(errorCode)
+        : `http_${response.status}`;
+      const errorOrigin: McpErrorOrigin =
+        GATEWAY_REJECT_ERROR_CODES.has(errorCode) || response.status === 401
+          ? 'mcp_gateway'
+          : functionName === 'mcp-data'
+            ? 'mcp_data'
+            : 'downstream_ef';
+      recordToolFailureDiagnostic({
+        httpStatus: response.status,
+        errorCode: normalizedCode ?? `http_${response.status}`,
+        errorOrigin,
+      });
       const retryHeader = response.headers?.get('retry-after');
       const retryAfterMs = retryHeader
         ? Math.min(
@@ -626,7 +673,7 @@ export async function callEdgeFunction<T = unknown>(
         ...(retryAfterMs !== undefined && Number.isFinite(retryAfterMs) ? { retryAfterMs } : {}),
       };
       // 401 = authentication failure → tell the user to re-authenticate. Some
-      // connectors (claude.ai/Cowork) read this as "OAuth is dead" and tear down
+      // connectors read this as "OAuth is dead" and tear down
       // the whole connection — which is correct ONLY for a genuine auth failure.
       if (response.status === 401) {
         return {
@@ -730,6 +777,12 @@ export async function callEdgeFunction<T = unknown>(
       collector?.markUnknown('resource_scoped_without_project_id');
     }
     if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      const cancelled = Boolean(options?.signal?.aborted);
+      recordToolFailureDiagnostic({
+        errorCode: cancelled ? 'cancelled' : 'timeout',
+        errorOrigin: cancelled ? 'mcp_server' : 'network',
+        errorClass: cancelled ? 'caller_validation' : 'upstream_timeout',
+      });
       return {
         data: null,
         error: options?.signal?.aborted
@@ -738,6 +791,11 @@ export async function callEdgeFunction<T = unknown>(
         failure: { kind: options?.signal?.aborted ? 'cancelled' : 'timeout' },
       };
     }
+    recordToolFailureDiagnostic({
+      errorCode: 'network_error',
+      errorOrigin: 'network',
+      errorClass: 'network',
+    });
     return {
       data: null,
       error: 'Network request failed. Please retry.',

@@ -296,6 +296,7 @@ src/lib/register-tools.handler-exception.test.ts
 src/lib/register-tools.inputLength.test.ts
 src/lib/register-tools.scannerBase64.test.ts
 src/lib/register-tools.scope-enforcement.test.ts
+src/lib/register-tools.telemetry.test.ts
 src/lib/register-tools.ts
 src/lib/registration-invariant.test.ts
 src/lib/request-context.test.ts
@@ -331,6 +332,7 @@ src/lib/ssrf.ts
 src/lib/startup-log.ts
 src/lib/supabase.test.ts
 src/lib/supabase.ts
+src/lib/telemetry-context.ts
 src/lib/token-verifier.test.ts
 src/lib/token-verifier.ts
 src/lib/tool-annotations.test.ts
@@ -405,6 +407,7 @@ src/tools/extraction.ts
 src/tools/generation-idempotency.test.ts
 src/tools/generation-options.test.ts
 src/tools/generation-options.ts
+src/tools/hosted-telemetry.test.ts
 src/tools/hyperframes.test.ts
 src/tools/hyperframes.ts
 src/tools/ideation-context.test.ts
