@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const sentryMock = {
+  SDK_VERSION: '11.12.0',
   init: vi.fn(),
   withScope: vi.fn((cb: (scope: unknown) => void) => {
     cb({ setExtras: vi.fn(), setTag: vi.fn() });
@@ -65,7 +66,7 @@ afterEach(() => {
 describe('initSentry — guard behavior', () => {
   it('does not call Sentry.init and does not throw when SENTRY_DSN is unset', async () => {
     const { initSentry, isSentryInitialized } = await import('./sentry.js');
-    expect(() => initSentry()).not.toThrow();
+    await expect(initSentry()).resolves.toBeUndefined();
     expect(sentryMock.init).not.toHaveBeenCalled();
     expect(isSentryInitialized()).toBe(false);
   });
@@ -74,7 +75,7 @@ describe('initSentry — guard behavior', () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     process.env.DO_NOT_TRACK = '1';
     const { initSentry, isSentryInitialized } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
     expect(sentryMock.init).not.toHaveBeenCalled();
     expect(isSentryInitialized()).toBe(false);
   });
@@ -82,8 +83,8 @@ describe('initSentry — guard behavior', () => {
   it('calls Sentry.init exactly once when SENTRY_DSN is set', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry, isSentryInitialized } = await import('./sentry.js');
-    initSentry();
-    initSentry(); // idempotent — second call must be a no-op
+    await Promise.all([initSentry(), initSentry()]);
+    await initSentry();
     expect(sentryMock.init).toHaveBeenCalledTimes(1);
     expect(isSentryInitialized()).toBe(true);
   });
@@ -91,7 +92,7 @@ describe('initSentry — guard behavior', () => {
   it('preserves the v10 data collection baseline when initializing Sentry', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     expect(sentryMock.init).toHaveBeenCalledTimes(1);
     expect(sentryMock.init.mock.calls[0][0].dataCollection).toEqual({
@@ -114,7 +115,7 @@ describe('initSentry — guard behavior', () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     process.env.RAILWAY_GIT_COMMIT_SHA = 'abcdef0123456789';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
     const call = sentryMock.init.mock.calls[0][0];
     expect(call.release).toBe('socialneuron-mcp@abcdef012345');
   });
@@ -122,7 +123,7 @@ describe('initSentry — guard behavior', () => {
   it('falls back to "unknown" release when no commit sha is available', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
     const call = sentryMock.init.mock.calls[0][0];
     expect(call.release).toBe('socialneuron-mcp@unknown');
   });
@@ -132,7 +133,7 @@ describe('initSentry — guard behavior', () => {
     process.env.RAILWAY_ENVIRONMENT_NAME = 'production';
     process.env.NODE_ENV = 'development';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
     const call = sentryMock.init.mock.calls[0][0];
     expect(call.environment).toBe('production');
   });
@@ -149,7 +150,7 @@ describe('captureException — error boundary', () => {
   it('forwards to Sentry.captureException within a scope once initialized', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry, captureException } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     const err = new Error('boundary failure');
     captureException(err, { tags: { boundary: 'express_error_handler' } });
@@ -161,7 +162,7 @@ describe('captureException — error boundary', () => {
   it('wraps non-Error values in an Error before capturing', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry, captureException } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     captureException('a raw string failure');
 
@@ -231,7 +232,7 @@ describe('PII scrubbing', () => {
   it('keeps 200,000 trace IDs and 200,000 each of span and parent span IDs intact', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     const { beforeSend } = sentryMock.init.mock.calls[0][0];
     const count = 200_000;
@@ -288,7 +289,7 @@ describe('PII scrubbing', () => {
   it('beforeSend strips request body and auth/cookie headers outright (not just scrubbed)', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     const beforeSend = sentryMock.init.mock.calls[0][0].beforeSend as (
       event: Record<string, any>
@@ -330,7 +331,7 @@ describe('PII scrubbing', () => {
   it('beforeSend strips URL queries and scrubs message, tags, breadcrumbs, and extra', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     const snkVal = ['snk_', 'secret_val'].join('');
     const snoVal = ['sno_', 'abc123456'].join('');
@@ -359,7 +360,7 @@ describe('PII scrubbing', () => {
   it('preserves typed trace identifiers while scrubbing untrusted context values', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
     const traceId = 'a1234567890bcdef0123456789abcdef';
     const spanId = 'b123456789012cde';
 
@@ -390,7 +391,7 @@ describe('PII scrubbing', () => {
   it('strips breadcrumb URL queries, http.query, Referer, and forwarded IP headers', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     const opts = sentryMock.init.mock.calls[0][0];
     const event = opts.beforeSend({
@@ -436,7 +437,7 @@ describe('PII scrubbing', () => {
   it('keeps 200,000 streamed-span trace, segment, span, parent, profiler, and replay IDs intact while scrubbing non-hex PII', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     const { beforeSendSpan } = sentryMock.init.mock.calls[0][0];
     const count = 200_000;
@@ -504,7 +505,7 @@ describe('PII scrubbing', () => {
   it('fails closed in beforeSendSpan without leaking raw span data when reading attributes throws', async () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry } = await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     const { beforeSendSpan } = sentryMock.init.mock.calls[0][0];
     const throwingSpan = {
@@ -542,7 +543,7 @@ describe('flushSentry / shutdownSentry', () => {
     process.env.SENTRY_DSN = 'https://examplePublicKey@o0.ingest.sentry.io/0';
     const { initSentry, flushSentry, shutdownSentry, isSentryInitialized } =
       await import('./sentry.js');
-    initSentry();
+    await initSentry();
 
     await flushSentry(500);
     expect(sentryMock.flush).toHaveBeenCalledWith(500);
@@ -550,5 +551,39 @@ describe('flushSentry / shutdownSentry', () => {
     await shutdownSentry();
     expect(sentryMock.close).toHaveBeenCalledTimes(1);
     expect(isSentryInitialized()).toBe(false);
+  });
+});
+
+describe('optional HTTP monitoring SDK', () => {
+  afterEach(() => vi.doMock('@sentry/node', () => sentryMock));
+
+  it.each(['no configuration', 'telemetry disabled'])('never loads the SDK with %s', async mode => {
+    const load = vi.fn(() => { throw new Error('unexpected SDK load'); });
+    vi.doMock('@sentry/node', load);
+    if (mode === 'telemetry disabled') {
+      process.env.SENTRY_DSN = 'https://example.invalid/1';
+      process.env.DO_NOT_TRACK = '1';
+    }
+    const api = await import('./sentry.js');
+    await api.initSentry();
+    api.captureException(new Error('untracked'));
+    await api.flushSentry();
+    await api.shutdownSentry();
+    expect(api.isSentryInitialized()).toBe(false);
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it.each(['absent', '10.0.0', '11.11.9', '11.12.0-beta.1', '12.0.0'])('refuses a configured but %s SDK before capture', async mode => {
+    process.env.SENTRY_DSN = 'https://example.invalid/1';
+    vi.doMock('@sentry/node', () => {
+      if (mode === 'absent') throw new Error('private loader detail');
+      return { ...sentryMock, SDK_VERSION: mode };
+    });
+    const api = await import('./sentry.js');
+    await expect(api.initSentry()).rejects.toThrow(
+      /^Install @sentry\/node@\^11\.12\.0 to use SENTRY_DSN\.$/
+    );
+    expect(api.isSentryInitialized()).toBe(false);
+    expect(sentryMock.init).not.toHaveBeenCalled();
   });
 });

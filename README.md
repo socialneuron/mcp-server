@@ -188,6 +188,13 @@ MCP/API access requires a Pro plan or higher:
 
 Sign up at [socialneuron.com/pricing](https://socialneuron.com/pricing).
 
+## Optional HTTP monitoring
+
+The CLI and stdio server require no monitoring SDK. For a self-hosted HTTP server with
+`SENTRY_DSN` configured, install `@sentry/node@^11.12.0` alongside this package. Startup
+stops if monitoring is requested and the compatible SDK is unavailable. With no DSN
+or with telemetry disabled, the HTTP server skips loading the SDK.
+
 ## Scopes
 
 Each API key inherits scopes from your plan. Tools require specific scopes to execute.
