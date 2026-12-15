@@ -35,6 +35,24 @@ function keychainItemNotFound(): Error & { status: number } {
   });
 }
 
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...fs,
+    lstatSync: vi.fn((path: string) => {
+      if (path === '/usr' || path === '/usr/bin' || path === '/usr/bin/security') {
+        return {
+          uid: 0,
+          mode: 0o755,
+          isDirectory: () => path !== '/usr/bin/security',
+          isFile: () => path === '/usr/bin/security',
+        };
+      }
+      return fs.lstatSync(path);
+    }),
+  };
+});
+
 vi.mock('node:os', () => ({
   homedir: () => TEST_HOME,
   platform: () => 'darwin',
@@ -107,7 +125,7 @@ describe('macOS Keychain credential security', () => {
     await expect(loadApiKey()).resolves.toBe('snk_test_legacy_read');
 
     expect(execFileSync).toHaveBeenCalledWith(
-      'security',
+      '/usr/bin/security',
       [
         'find-generic-password',
         '-a',
@@ -116,7 +134,7 @@ describe('macOS Keychain credential security', () => {
         'socialneuron-api-key',
         '-w',
       ],
-      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+      { encoding: 'utf-8', env: expect.objectContaining({ PATH: '/usr/bin:/bin' }), stdio: ['pipe', 'pipe', 'pipe'] }
     );
   });
 
@@ -149,9 +167,9 @@ describe('macOS Keychain credential security', () => {
 
       expect(keyringGetPassword).toHaveBeenCalledOnce();
       expect(execFileSync).toHaveBeenCalledWith(
-        'security',
+        '/usr/bin/security',
         ['find-generic-password', '-a', 'socialneuron', '-s', service, '-w'],
-        { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+        { encoding: 'utf-8', env: expect.objectContaining({ PATH: '/usr/bin:/bin' }), stdio: ['pipe', 'pipe', 'pipe'] }
       );
       expect(keyringSetPassword).not.toHaveBeenCalled();
       expect(keyringDeletePassword).not.toHaveBeenCalled();
@@ -245,7 +263,7 @@ describe('macOS Keychain credential security', () => {
     expect(keyringConstructor).toHaveBeenCalledWith('socialneuron-api-key', 'socialneuron');
     expect(keyringDeletePassword).toHaveBeenCalledOnce();
     expect(execFileSync).toHaveBeenCalledWith(
-      'security',
+      '/usr/bin/security',
       [
         'delete-generic-password',
         '-a',
@@ -253,7 +271,7 @@ describe('macOS Keychain credential security', () => {
         '-s',
         'socialneuron-api-key',
       ],
-      { stdio: ['pipe', 'pipe', 'pipe'] }
+      { env: expect.objectContaining({ PATH: '/usr/bin:/bin' }), stdio: ['pipe', 'pipe', 'pipe'] }
     );
   });
 
@@ -268,7 +286,7 @@ describe('macOS Keychain credential security', () => {
     await deleteApiKey();
 
     expect(execFileSync).toHaveBeenCalledWith(
-      'security',
+      '/usr/bin/security',
       [
         'delete-generic-password',
         '-a',
@@ -276,7 +294,7 @@ describe('macOS Keychain credential security', () => {
         '-s',
         'socialneuron-api-key',
       ],
-      { stdio: ['pipe', 'pipe', 'pipe'] }
+      { env: expect.objectContaining({ PATH: '/usr/bin:/bin' }), stdio: ['pipe', 'pipe', 'pipe'] }
     );
   });
 
@@ -295,7 +313,7 @@ describe('macOS Keychain credential security', () => {
     );
     expect(keyringDeletePassword).not.toHaveBeenCalled();
     expect(execFileSync).not.toHaveBeenCalledWith(
-      'security',
+      '/usr/bin/security',
       expect.arrayContaining(['delete-generic-password']),
       expect.anything()
     );
