@@ -29,7 +29,7 @@ it('scrubs queries and sensitive attributes from real streamed SDK envelopes', a
     vi.stubEnv('SENTRY_ENVIRONMENT', 'test');
     vi.stubEnv('DO_NOT_TRACK', undefined);
     vi.stubEnv('SOCIALNEURON_NO_TELEMETRY', undefined);
-    initSentry();
+    await initSentry();
 
     const oauthPath = '/oauth-probe?code=probe_secret_value&state=x';
     const mcpPath = '/mcp?scope=mcp:full';

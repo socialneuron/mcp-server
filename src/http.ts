@@ -254,7 +254,7 @@ if (SUPABASE_SERVICE_ROLE_KEY && !hasServiceKeyShape(SUPABASE_SERVICE_ROLE_KEY))
 
 // ── Crash handlers ───────────────────────────────────────────────────
 
-initSentry();
+const sentryReady = initSentry();
 
 process.on('uncaughtException', err => {
   logOperationalError('Uncaught exception', err);
@@ -1672,11 +1672,24 @@ app.use((err: Error, _req: express.Request, res: express.Response, _next: expres
 
 // ── Start server ─────────────────────────────────────────────────────
 
-const httpServer = app.listen(PORT, '0.0.0.0', () => {
-  console.info(`[MCP HTTP] Social Neuron MCP Server listening on 0.0.0.0:${PORT}`);
-  console.info(`[MCP HTTP] Health: http://localhost:${PORT}/health`);
-  console.info(`[MCP HTTP] MCP endpoint: ${safeEndpointForLog(MCP_SERVER_URL)}`);
-  console.info(`[MCP HTTP] Tool profile: ${TOOL_PROFILE}`);
+let httpServer: ReturnType<typeof app.listen>;
+function startHttp(): void {
+  httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.info(`[MCP HTTP] Social Neuron MCP Server listening on 0.0.0.0:${PORT}`);
+    console.info(`[MCP HTTP] Health: http://localhost:${PORT}/health`);
+    console.info(`[MCP HTTP] MCP endpoint: ${safeEndpointForLog(MCP_SERVER_URL)}`);
+    console.info(`[MCP HTTP] Tool profile: ${TOOL_PROFILE}`);
+  });
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+// Never accept requests with configured monitoring silently unavailable.
+void sentryReady.then(startHttp, () => {
+  console.error(
+    '[MCP HTTP] Sentry initialization failed. Check SENTRY_DSN and install @sentry/node@^11.12.0.'
+  );
+  process.exit(1);
 });
 
 // ── Graceful shutdown ────────────────────────────────────────────────
@@ -1707,6 +1720,3 @@ async function shutdown(signal: string) {
   // Force exit after 10s
   setTimeout(() => process.exit(1), 10_000);
 }
-
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));

@@ -12,7 +12,7 @@
  * token, or internal URL here — SENTRY_DSN is read from the environment only.
  */
 
-import * as Sentry from '@sentry/node';
+import type * as Sentry from '@sentry/node';
 import { isTelemetryDisabled } from './supabase.js';
 
 // ── PII scrubbing (same patterns as worker/sentry.js + lib/sanitize-error.ts) ──
@@ -175,7 +175,7 @@ function scrubSentryEvent(event: Sentry.Event): void {
 
 // ── Init ─────────────────────────────────────────────────────────────
 
-let isInitialized = false;
+let sdk: typeof Sentry | undefined;
 
 function normalizeEnvironment(value: string | undefined | null): string | null {
   if (!value) return null;
@@ -213,8 +213,8 @@ function resolveRelease(): string {
  * Initialize Sentry. No-op (and safe to call repeatedly) when SENTRY_DSN is
  * unset or telemetry is disabled via DO_NOT_TRACK / SOCIALNEURON_NO_TELEMETRY.
  */
-export function initSentry(): void {
-  if (isInitialized) return;
+export async function initSentry(): Promise<void> {
+  if (sdk) return;
 
   const dsn = process.env.SENTRY_DSN;
   if (!dsn) {
@@ -226,10 +226,19 @@ export function initSentry(): void {
     return;
   }
 
+  // Optional peer for self-hosted HTTP. Never load instrumentation on opt-out.
+  const sentry = await import('@sentry/node').catch(() => undefined);
+  // Enforce the optional peer range even when the installer ignored peer constraints.
+  const version = /^11\.(\d+)\.\d+$/.exec(sentry?.SDK_VERSION ?? '');
+  if (!sentry || !version || Number(version[1]) < 12) {
+    throw new Error('Install @sentry/node@^11.12.0 to use SENTRY_DSN.');
+  }
+  if (sdk) return; // Another initializer may have finished during import.
+
   const environment = resolveEnvironment();
   const release = resolveRelease();
 
-  const client = Sentry.init({
+  const client = sentry.init({
     dsn,
     environment,
     release,
@@ -302,12 +311,12 @@ export function initSentry(): void {
     }
   });
 
-  isInitialized = true;
+  sdk = sentry;
   console.log('[Sentry] Initialized', { environment, release });
 }
 
 export function isSentryInitialized(): boolean {
-  return isInitialized;
+  return sdk !== undefined;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -371,12 +380,13 @@ function failClosedStreamedSpan<
  * return sanitized, expected `isError: true` tool results, not server faults.
  */
 export function captureException(error: unknown, context?: Record<string, unknown>): void {
-  if (!isInitialized) return;
+  if (!sdk) return;
 
   const err = error instanceof Error ? error : new Error(String(error));
   const scrubbedContext = context ? (scrubObject(context) as Record<string, unknown>) : undefined;
 
-  Sentry.withScope(scope => {
+  const sentry = sdk;
+  sentry.withScope(scope => {
     if (isPlainObject(scrubbedContext)) {
       // `tags` must land as real Sentry tags (searchable/routable) — setExtras
       // alone buried boundary/handler labels in unindexed extra data.
@@ -394,15 +404,15 @@ export function captureException(error: unknown, context?: Record<string, unknow
       const extras = { ...(isPlainObject(extra) ? extra : {}), ...rest };
       if (Object.keys(extras).length) scope.setExtras(extras);
     }
-    Sentry.captureException(err);
+    sentry.captureException(err);
   });
 }
 
 /** Flush queued events before process exit (crash handlers only have a brief window). */
 export async function flushSentry(timeoutMs = 2000): Promise<void> {
-  if (!isInitialized) return;
+  if (!sdk) return;
   try {
-    await Sentry.flush(timeoutMs);
+    await sdk.flush(timeoutMs);
   } catch {
     // Best effort — never block process exit on a flush failure.
   }
@@ -410,11 +420,11 @@ export async function flushSentry(timeoutMs = 2000): Promise<void> {
 
 /** Graceful shutdown — call alongside shutdownPostHog(). */
 export async function shutdownSentry(): Promise<void> {
-  if (!isInitialized) return;
+  if (!sdk) return;
   try {
-    await Sentry.close(2000);
+    await sdk.close(2000);
   } catch {
     // Best effort.
   }
-  isInitialized = false;
+  sdk = undefined;
 }
