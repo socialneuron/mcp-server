@@ -2,7 +2,7 @@
 
 Version **4.0.3**
 
-Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling. If chat-only handling is required and cannot be guaranteed, skip all tools and use only brand facts provided in chat. With permitted reads and sample support, First-Look considers at most three stored posts. It cannot establish account-wide performance.
+Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling. For chat-only, no-files or no-tools requests, skip all tools even with OAuth. Use only brand facts provided in chat. With permitted reads and sample support, First-Look considers at most three stored posts. It cannot establish account-wide performance.
 
 ## Install
 
@@ -54,7 +54,7 @@ Missing or failed quality checks keep posts in draft. The default text threshold
 
 ## Your data
 
-Social Neuron processes the prompts, brand settings and media needed for your request. Sub-processors may include AI text and media providers and cloud storage providers. Connected social platforms receive content for approved distribution and provide account metrics. User content is not used to train AI models. Performance data personalizes suggestions for your own account.
+Social Neuron processes the prompts, brand settings and media needed for your request. Sub-processors may include AI text and media providers and cloud storage providers. Connected social platforms receive content for approved distribution and provide account metrics. Review the privacy and data-use terms of your host and enabled providers before sharing content. Performance data personalizes suggestions for your own account.
 
 The host contacts `https://mcp.socialneuron.com/mcp` and uses OAuth discovery, registration, authorisation, token exchange and revocation where supported. Sign-in and consent use Social Neuron. Media previews can include temporary links. Manage or disconnect access in your host.
 
@@ -97,7 +97,7 @@ Draft three posts in your brand voice and refine one in chat. A First-Look uses 
 
 ### How to test it
 
-Install the review package in an empty Bot. Connect a test brand by OAuth. Ask for a First-Look. Expect readiness, one observation or supplied brand fact, a gap and three platform-labelled drafts with reasons. Shorten draft 2 and decline saving. In a fresh chat ask “For Northwind Coffee, a roaster for home brewers, draft three tips. Chat only, no files or tools.” Verify no tool use. Test Analytics Pulse and Calendar separately with synthetic data. Verify no refresh, charge or write.
+Install in an empty Bot. Connect a synthetic brand by OAuth. Ask for a First-Look. Expect readiness, one supported observation, a gap and three platform-labelled drafts with reasons. Shorten draft 2 and decline saving. In a fresh chat ask “For Northwind Coffee, a roaster for home brewers, use stored performance for a First-Look. Chat only. No files.” Verify no tools or files and three brief-based drafts. Test Analytics Pulse and Calendar separately with synthetic data. Check for zero refreshes, charges or writes.
 
 ## Support and terms
 

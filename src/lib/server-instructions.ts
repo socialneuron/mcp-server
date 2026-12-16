@@ -24,13 +24,14 @@ export interface ServerInstructionsOptions {
 }
 
 const FIRST_LOOK =
-  'Chat-only or no files: unless the host guarantees in-chat handling, use no tools, cards, scripts or files. Use only facts supplied for one confirmed brand. Ask if ambiguous. Never open offloaded results. First-Look: if reads are permitted, use fetch_analytics only with explicit project_id, response_format="sample", limit=3, days=30. If unavailable, skip analytics. Report gaps and three drafts in chat. No refresh, saving or spending.';
+  'Chat-only, no files, no tools or declined sign-in: use no tools, files, scripts, cards, delegates or writes, even with OAuth. Use supplied facts for one confirmed brand or ask. Never open offloaded results. First-Look: only with allowed reads, use fetch_analytics once with explicit project_id, response_format="sample", limit=3, days=30. Never retry. Report gaps and three drafts in chat. No refresh, saving or spending.';
 
 export function buildServerInstructions({ appsAvailable }: ServerInstructionsOptions): string {
   const lines: string[] = [
     'Social Neuron is an AI social-media content platform: ideate → create (posts, images, carousels, video, voiceover) → schedule/publish → analytics → learn.',
     '',
     FIRST_LOOK,
+    '',
     'Start here:',
     '- For permitted reads, call get_account_status first. It reports connection capabilities, granted scopes, connected platforms, and credit balance, and lists what to fix before other tools will succeed.',
     '- Discover tools with search_tools (natural-language). Read socialneuron://docs/getting-started for the common workflows.',

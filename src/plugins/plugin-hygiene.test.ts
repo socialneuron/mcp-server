@@ -145,6 +145,7 @@ describe('First-Look package contract', () => {
       const first = body.trim().split('\n\n')[1];
       expect(first, file).toMatch(/Chat-only or no files overrides all steps/);
       expect(first, file).toContain('use no tools');
+      expect(first, file).toContain('even with OAuth');
       expect(first, file).toContain('Never open offloaded results');
     }
     expect(skills.reduce((total, path) => total + Buffer.byteLength(read(path)), 0)).toBeLessThan(
@@ -152,7 +153,43 @@ describe('First-Look package contract', () => {
     );
   });
 
-  it.each(['sn-setup', 'socialneuron'])(
+  it.each(['sn-setup', 'socialneuron'])('%s keeps the brief useful after a refusal', name => {
+    const skill = read('skills/' + name + '/SKILL.md');
+    expect(skill).toContain('declined sign-in');
+    expect(skill).toContain('brief-only drafts');
+    expect(skill).toContain('even without analytics');
+    expect(skill).toContain('Preserve measured zeros even if reach is missing');
+    expect(skill).toContain('Never retry through another tool, skill or card');
+  });
+
+  it('rejects chat-only delegation and credential echoes in the analyst', () => {
+    const analyst = read('agents/sn-analyst.md');
+    expect(analyst).toContain('tools: []');
+    expect(analyst).toContain('Decline delegation for chat-only or no-files requests');
+    expect(analyst).toContain('Never use files, scripts or offloaded results');
+    expect(analyst).toContain('Never repeat credentials');
+  });
+
+  it('stops troubleshooting after a sample failure or missing project', async () => {
+    const step = read('skills/sn-troubleshoot/SKILL.md')
+      .split('**Missing analytics.**')[1]
+      .split('\n')[0];
+    expect(step).toContain('Never retry');
+    expect(step).toContain('offloaded');
+    const args = JSON.parse(
+      step.match(/\x60fetch_analytics\x60 with \x60(\{[^\n]+?\})\x60/)?.[1] ?? '{}'
+    );
+    delete args.project_id;
+    const server = createMockServer();
+    registerAnalyticsTools(server as any);
+    const edge = vi.mocked(callEdgeFunction);
+    edge.mockClear();
+    const result = await server.getHandler('fetch_analytics')!(args);
+    expect(result.content[0].text).toContain('Skip analytics');
+    expect(edge).not.toHaveBeenCalled();
+  });
+
+  it.each(['sn-setup', 'socialneuron', 'sn-troubleshoot'])(
     '%s requests only a safe sample for the verified brand',
     async name => {
       const skill = read('skills/' + name + '/SKILL.md');

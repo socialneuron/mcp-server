@@ -9,6 +9,10 @@ describe('buildServerInstructions', () => {
       expect(guard).toBeGreaterThanOrEqual(0);
       expect(guard).toBeLessThan(instructions.indexOf('get_account_status'));
       expect(instructions).toContain('no tools');
+      expect(instructions.slice(guard, instructions.indexOf('get_account_status'))).toContain(
+        'even with OAuth'
+      );
+      expect(instructions).toContain('Never retry');
       expect(instructions).toContain('response_format="sample"');
       expect(instructions).toContain('limit=3');
     }
