@@ -102,7 +102,7 @@
     "express-rate-limit": "8.7.5",
     "jose": "6.2.18",
     "open": "11.0.4",
-    "posthog-node": "6.0.5",
+    "posthog-node": "6.3.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
