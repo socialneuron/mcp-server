@@ -2,11 +2,28 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
-## Unreleased
+## 4.0.0 - 2026-12-22
 
-- The local demo renderer and its dependencies live in the private developer package. Cloud rendering and template discovery remain in the server.
+### Breaking Changes
 
-- **Breaking for self-hosted HTTP monitoring.** Enabling it requires a separate installation of `@sentry/node@^11.12.0` when `SENTRY_DSN` is set and telemetry is enabled. The CLI and stdio installation omit the SDK.
+- Self-hosted HTTP monitoring now needs a separate install of `@sentry/node@^11.12.0` when `SENTRY_DSN` is set and telemetry is enabled. The CLI and stdio installation no longer include the SDK.
+- `POST /mcp` accepts one JSON-RPC message per request. A batch array returns HTTP 400 with code `-32600`.
+- `setup` no longer edits client configuration on Windows, or a `.mcp.json` in the current directory. On macOS and Linux it updates only known client files in your home directory. Add the server to other clients by hand.
+- `setup` stops without saving credentials if sign-in verification fails.
+
+### Changed
+
+- Credential storage uses only the system copies of `security` (macOS) and `secret-tool` (Linux) in `/usr/bin`. Linux systems that install `secret-tool` elsewhere use the file fallback, so log in again after upgrading.
+- `login` no longer shows a pasted API key in the terminal.
+- The local demo renderer and its dependencies moved to a private developer package. Cloud rendering and template discovery remain in the server.
+
+### Fixed
+
+- Project insights keep the requested 1 to 90 day window, and failed media jobs return a clear receipt.
+
+### Maintenance
+
+- Updated runtime, development and MCP App dependencies.
 
 ## 3.0.0 - 2026-12-04
 
