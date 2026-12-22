@@ -14,6 +14,24 @@ const { TEST_HOME } = vi.hoisted(() => ({
   TEST_HOME: `${process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? '/tmp'}/social-neuron-credentials-security-test-${process.pid}`,
 }));
 
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...fs,
+    lstatSync: vi.fn((path: string) => {
+      if (path === '/usr' || path === '/usr/bin' || path === '/usr/bin/secret-tool') {
+        return {
+          uid: 0,
+          mode: 0o755,
+          isDirectory: () => path !== '/usr/bin/secret-tool',
+          isFile: () => path === '/usr/bin/secret-tool',
+        };
+      }
+      return fs.lstatSync(path);
+    }),
+  };
+});
+
 vi.mock('node:os', () => ({
   homedir: () => TEST_HOME,
   platform: () => 'linux',
@@ -25,7 +43,8 @@ vi.mock('node:child_process', () => ({
   }),
 }));
 
-import { loadApiKey, saveApiKey } from './credentials.js';
+import { execFileSync } from 'node:child_process';
+import { deleteApiKey, loadApiKey, saveApiKey } from './credentials.js';
 
 describe('credential file fallback security', () => {
   beforeEach(() => {
@@ -34,6 +53,43 @@ describe('credential file fallback security', () => {
   });
 
   afterAll(() => rmSync(TEST_HOME, { recursive: true, force: true }));
+
+  it('uses only the trusted helper and a restricted environment for store, lookup and clear', async () => {
+    const calls = vi.mocked(execFileSync);
+    calls.mockClear();
+    const key = 'snk_test_credential_contract_1234567890';
+    await saveApiKey(key);
+    await loadApiKey();
+    await deleteApiKey();
+    expect(calls).toHaveBeenCalledTimes(3);
+    for (const [index, operation] of ['store', 'lookup', 'clear'].entries()) {
+      expect(calls).toHaveBeenNthCalledWith(
+        index + 1,
+        '/usr/bin/secret-tool',
+        expect.arrayContaining([operation]),
+        expect.objectContaining({ env: expect.objectContaining({ PATH: '/usr/bin:/bin' }) })
+      );
+    }
+  });
+
+  it.each([
+    { uid: 0, mode: 0o777, regular: true },
+    { uid: 1000, mode: 0o755, regular: true },
+    { uid: 0, mode: 0o755, regular: false },
+  ])('rejects an unsafe helper before passing credentials to a process (%j)', async entry => {
+    vi.mocked(execFileSync).mockClear();
+    const directory = { uid: 0, mode: 0o755, isDirectory: () => true };
+    vi.mocked(lstatSync)
+      .mockReturnValueOnce(directory as ReturnType<typeof lstatSync>)
+      .mockReturnValueOnce(directory as ReturnType<typeof lstatSync>)
+      .mockReturnValueOnce({
+        uid: entry.uid,
+        mode: entry.mode,
+        isFile: () => entry.regular,
+      } as ReturnType<typeof lstatSync>);
+    await saveApiKey('snk_test_credential_contract_1234567890');
+    expect(execFileSync).not.toHaveBeenCalled();
+  });
 
   it('writes an owner-only directory and file when the secret service is unavailable', async () => {
     const key = 'snk_test_credential_contract_1234567890';
