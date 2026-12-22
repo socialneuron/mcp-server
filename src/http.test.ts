@@ -454,6 +454,15 @@ describe('HTTP Server Security Patterns', () => {
     // authenticated clients keep working).
     const httpSource = readFileSync(fileURLToPath(new URL('./http.ts', import.meta.url)), 'utf8');
 
+    it('rejects batch requests before classifying the call or starting a session', () => {
+      const handler = httpSource.slice(httpSource.indexOf("app.post('/mcp', async"));
+      const guard = handler.indexOf('if (Array.isArray(req.body))');
+      expect(guard).toBeGreaterThan(0);
+      const classification = handler.indexOf('rateLimitCategoryForTool(requestedTool)');
+      expect(classification).toBeGreaterThan(guard);
+      expect(handler.slice(guard, classification)).toMatch(/status\(400\)[\s\S]+return;/);
+    });
+
     it('must not bypass auth for non-JSON-RPC bodies', () => {
       expect(httpSource).not.toMatch(/jsonrpc\s*!==\s*['"]2\.0['"]\)\s*return next\(\)/);
     });

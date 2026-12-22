@@ -13,9 +13,12 @@
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync,
+  readFileSync, renameSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { homedir, platform } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { saveApiKey, saveSupabaseUrl, deleteApiKey } from './credentials.js';
 import { CLOUD_SUPABASE_URL } from '../lib/supabase.js';
@@ -92,42 +95,68 @@ function getConfigPaths(): { path: string; name: string }[] {
     paths.push({ path: claudeCodeGlobal, name: 'Claude Code (global)' });
   }
 
-  // Project-level (current working directory)
-  const projectConfig = join(process.cwd(), '.mcp.json');
-  if (existsSync(projectConfig)) {
-    paths.push({ path: projectConfig, name: 'Claude Code (project)' });
-  }
-
+  // Never modify configuration in the directory from which setup was invoked.
   return paths;
 }
 
-function configureMcpClient(configPath: string): boolean {
+export function configureMcpClient(configPath: string): boolean {
+  // Auto-configuration is limited to known per-user files on POSIX.
+  if (platform() === 'win32' || !constants.O_NOFOLLOW) return false;
+  if (!getConfigPaths().some(entry => entry.path === configPath)) return false;
+  const uid = process.getuid?.();
+  if (uid === undefined) return false;
+  let temporary: string | undefined;
   try {
+    const home = homedir();
+    const dir = dirname(configPath);
+    let current = home;
+    for (const segment of ['', ...relative(home, dir).split(sep)]) {
+      if (segment === '..') return false;
+      current = join(current, segment);
+      if (!existsSync(current)) mkdirSync(current, { mode: 0o700 });
+      const entry = lstatSync(current);
+      if (!entry.isDirectory() || entry.uid !== uid || (entry.mode & 0o022)) return false;
+    }
+
+    const original = existsSync(configPath) ? lstatSync(configPath) : undefined;
     let config: McpConfig = {};
-    if (existsSync(configPath)) {
-      const raw = readFileSync(configPath, 'utf-8');
-      config = JSON.parse(raw) as McpConfig;
-    } else {
-      // Create parent directory if needed
-      const dir = join(configPath, '..');
-      if (!existsSync(dir)) {
-        mkdirSync(dir, { recursive: true });
+    if (original) {
+      if (!original.isFile() || original.uid !== uid || original.nlink !== 1) return false;
+      const fd = openSync(configPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const opened = fstatSync(fd);
+        if (!opened.isFile() || opened.uid !== uid || opened.nlink !== 1 ||
+            opened.dev !== original.dev || opened.ino !== original.ino) return false;
+        config = JSON.parse(readFileSync(fd, 'utf-8')) as McpConfig;
+      } finally {
+        closeSync(fd);
       }
     }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return false;
+    config.mcpServers ??= {};
+    if (typeof config.mcpServers !== 'object' || Array.isArray(config.mcpServers)) return false;
+    config.mcpServers['socialneuron'] = { command: 'npx', args: ['-y', '@socialneuron/mcp-server'] };
 
-    if (!config.mcpServers) {
-      config.mcpServers = {};
+    const candidate = join(dir, `.socialneuron-${randomUUID()}.tmp`);
+    const fd = openSync(candidate, 'wx', 0o600);
+    temporary = candidate;
+    try {
+      writeFileSync(fd, JSON.stringify(config, null, 2) + '\n');
+    } finally {
+      closeSync(fd);
     }
-
-    config.mcpServers['socialneuron'] = {
-      command: 'npx',
-      args: ['-y', '@socialneuron/mcp-server'],
-    };
-
-    writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+    const latest = lstatSync(configPath, { throwIfNoEntry: false });
+    if (original ? !latest || latest.dev !== original.dev || latest.ino !== original.ino ||
+        latest.nlink !== 1 || latest.ctimeMs !== original.ctimeMs : latest) return false;
+    renameSync(candidate, configPath);
+    temporary = undefined;
     return true;
   } catch {
     return false;
+  } finally {
+    if (temporary) {
+      try { unlinkSync(temporary); } catch { /* never remove the destination */ }
+    }
   }
 }
 
@@ -317,11 +346,9 @@ export async function runSetup(): Promise<void> {
   const exchangeSuccess = await completePkceExchange(codeVerifier, state);
 
   if (!exchangeSuccess) {
-    console.error('  Warning: PKCE exchange failed. Key may not be activated.');
-    console.error('  The key will still work if the server was in legacy mode.');
-  } else {
-    console.error('  PKCE verification complete.');
+    throw new Error('PKCE verification failed. Credentials were not saved. Run setup again.');
   }
+  console.error('  PKCE verification complete.');
 
   // Store credentials
   const apiKey = result.apiKey;

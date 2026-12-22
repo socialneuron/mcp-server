@@ -1240,6 +1240,14 @@ app.post('/mcp', (req: express.Request, res: express.Response, next: express.Nex
 
 // POST /mcp — Authenticated session handler (tools/call, notifications, etc.)
 app.post('/mcp', async (req: AuthenticatedRequest, res) => {
+  // Rate-limit accounting is per call. Accept one envelope per request.
+  if (Array.isArray(req.body)) {
+    res.status(400).json({
+      jsonrpc: '2.0', id: null,
+      error: { code: -32600, message: 'Batch requests are not supported' },
+    });
+    return;
+  }
   const auth = req.auth!;
   const existingSessionId = req.headers['mcp-session-id'] as string | undefined;
   // The SDK's own timer is disabled (keepAliveMs: 0) for every stream, so a POST
