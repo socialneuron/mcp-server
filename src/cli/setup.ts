@@ -15,7 +15,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import {
   closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync,
-  readFileSync, renameSync, unlinkSync, writeFileSync,
+  readFileSync, renameSync, unlinkSync, writeFileSync, type Stats,
 } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
@@ -118,18 +118,25 @@ export function configureMcpClient(configPath: string): boolean {
       if (!entry.isDirectory() || entry.uid !== uid || (entry.mode & 0o022)) return false;
     }
 
-    const original = existsSync(configPath) ? lstatSync(configPath) : undefined;
+    // Open first and check the open file, so the file that was checked is the file that is read.
+    let original: Stats | undefined;
     let config: McpConfig = {};
-    if (original) {
-      if (!original.isFile() || original.uid !== uid || original.nlink !== 1) return false;
-      const fd = openSync(configPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let existing: number | undefined;
+    try {
+      existing = openSync(
+        configPath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+    if (existing !== undefined) {
       try {
-        const opened = fstatSync(fd);
-        if (!opened.isFile() || opened.uid !== uid || opened.nlink !== 1 ||
-            opened.dev !== original.dev || opened.ino !== original.ino) return false;
-        config = JSON.parse(readFileSync(fd, 'utf-8')) as McpConfig;
+        original = fstatSync(existing);
+        if (!original.isFile() || original.uid !== uid || original.nlink !== 1) return false;
+        config = JSON.parse(readFileSync(existing, 'utf-8')) as McpConfig;
       } finally {
-        closeSync(fd);
+        closeSync(existing);
       }
     }
     if (!config || typeof config !== 'object' || Array.isArray(config)) return false;
