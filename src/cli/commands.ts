@@ -11,6 +11,7 @@
  */
 
 import { createInterface } from 'node:readline';
+import { Writable } from 'node:stream';
 import { saveApiKey, loadApiKey, deleteApiKey, saveSupabaseUrl } from './credentials.js';
 import { runSetup, getAppBaseUrl } from './setup.js';
 import { validateApiKey } from '../auth/api-keys.js';
@@ -19,11 +20,22 @@ import { getSupabaseUrl, CLOUD_SUPABASE_URL } from '../lib/supabase.js';
 // ── Helpers ──────────────────────────────────────────────────────────
 
 function prompt(question: string): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
-  return new Promise(resolve => {
-    rl.question(question, answer => {
-      rl.close();
+  process.stderr.write(question);
+  // Readline controls raw mode on a TTY. Discard its redraws, including paste.
+  const output = new Writable({ write(_chunk, _encoding, done) { done(); } });
+  const rl = createInterface({
+    input: process.stdin, output, terminal: Boolean(process.stdin.isTTY), historySize: 0,
+  });
+  return new Promise((resolve, reject) => {
+    rl.once('SIGINT', () => rl.close());
+    rl.once('close', () => {
+      output.end();
+      process.stderr.write('\n');
+      reject(new Error('Login cancelled.'));
+    });
+    rl.question('', answer => {
       resolve(answer.trim());
+      rl.close();
     });
   });
 }

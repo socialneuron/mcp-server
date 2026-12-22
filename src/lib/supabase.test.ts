@@ -72,6 +72,7 @@ vi.mock('./posthog.js', () => ({
 // The CLI paste login reads one line through readline; answer it from the doubles.
 vi.mock('node:readline', () => ({
   createInterface: () => ({
+    once: () => {},
     question: (_q: string, cb: (answer: string) => void) => cb(authDoubles.promptAnswer.value),
     close: () => {},
   }),
