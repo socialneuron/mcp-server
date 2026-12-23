@@ -1,6 +1,6 @@
 # Social Neuron
 
-Version **3.0.0**
+Version **4.0.0**
 
 Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling.
 

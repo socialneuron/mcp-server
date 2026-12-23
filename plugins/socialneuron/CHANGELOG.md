@@ -1,5 +1,9 @@
 # Changelog
 
+## [4.0.0]
+
+- Match the server package version. Skills, rules and permissions are unchanged.
+
 ## [3.0.0]
 
 - Start with a 60-second zero-credit First-Look and three editable organic posts in chat.
