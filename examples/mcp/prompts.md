@@ -14,7 +14,7 @@ These prompts show how to use Social Neuron's 75 MCP tools directly in Claude Co
 
 > "Create a 30-second video of a product demo for my latest launch using veo3"
 
-> "Generate a carousel post about remote work tips for LinkedIn with 5 slides"
+> "Generate a carousel post about remote work tips for Instagram with 5 slides"
 
 > "Write a YouTube script about why AI content tools are essential in 2026"
 

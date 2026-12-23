@@ -9,16 +9,16 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@modelcontextprotocol/ext-apps": "1.7.4"
+    "@modelcontextprotocol/ext-apps": "2.1.0"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
     "esbuild": "0.28.2",
     "typescript": "^7.0.2",
-    "vite": "8.4.1"
+    "vite": "8.4.2"
   },
   "overrides": {
-    "hono": "4.13.18",
+    "hono": "4.13.26",
     "esbuild": "0.28.2",
     "@hono/node-server": "2.1.6",
     "cross-spawn": "7.1.2",

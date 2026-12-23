@@ -68,6 +68,18 @@ describe('Slice 2A plugin hygiene', () => {
     expect((await validatePlugin(await fixture())).errors).toEqual([]);
   });
 
+  it.each(['.mcp.json', 'grok.mcp.json'])('rejects a missing read-only default in %s', async name => {
+    const root = await fixture();
+    const file = join(root, 'plugins/socialneuron', name);
+    const original = await readFile(file, 'utf8');
+    for (const oauth of [undefined, {}]) {
+      const data = JSON.parse(original);
+      (Object.values(data.mcpServers)[0] as { oauth?: unknown }).oauth = oauth;
+      await writeFile(file, JSON.stringify(data));
+      const { errors } = await validatePlugin(root);
+      expect(errors.some(error => error.includes('oauth.scopes'))).toBe(true);
+    }
+  });
   it('rejects a scopes list, which makes Claude Code drop the server', async () => {
     const root = await fixture();
     const file = join(root, 'plugins/socialneuron/.mcp.json');

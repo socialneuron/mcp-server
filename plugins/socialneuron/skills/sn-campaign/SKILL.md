@@ -33,7 +33,7 @@ argument-hint: "<brand url> [platform]"
 
 ## 3. Five angles
 
-1. Propose five angles. For each: the hook, the platform, the format (text, single image or carousel), the cleared facts it uses and a `hook_family` (curiosity, authority, `pain_point`, contrarian, `data_driven`).
+1. Propose five angles. For each: the hook, the platform, the format (text, single image, or a carousel on Instagram only), the cleared facts it uses and a `hook_family` (curiosity, authority, `pain_point`, contrarian, `data_driven`).
 2. Offer chat copy using verified facts for zero credits. For images, quote `get_generation_options` for the chosen model. For carousels multiply by `slide_count` and label this a partial image estimate.
 3. Agree on selected angles, assets, per-image caps and at most two retries per item. This selects work only. Obtain a separate yes before each paid call.
 
