@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "socialneuron": {
+      "type": "http",
+      "url": "https://mcp.socialneuron.com/mcp",
+      "oauth": {
+        "scopes": [
+          "mcp:read"
+        ]
+      }
+    }
+  }
+}

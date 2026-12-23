@@ -6,7 +6,7 @@ All notable changes to `@socialneuron/mcp-server` will be documented in this fil
 
 ### Fixed
 
-- The Claude Code plugin loads the Social Neuron server again.
+- The plugin loads the Social Neuron server in Claude Code and in Grok Build, each from a file in the form that host reads.
 - The plugin and example prompts no longer suggest carousels for TikTok or LinkedIn. Multi-image carousels can only be scheduled to Instagram.
 
 ### Maintenance

@@ -133,6 +133,7 @@ plugins/socialneuron/README.md
 plugins/socialneuron/agents/sn-analyst.md
 plugins/socialneuron/assets/logo.png
 plugins/socialneuron/assets/logo.svg
+plugins/socialneuron/grok.mcp.json
 plugins/socialneuron/mcp.json
 plugins/socialneuron/rules/socialneuron.mdc
 plugins/socialneuron/skills/sn-approve-publish/SKILL.md
