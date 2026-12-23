@@ -13,7 +13,7 @@ grok plugin install socialneuron/mcp-server#plugins/socialneuron --trust
 ```
 
 - **Grok Build** also supports installation via `/marketplace` once listed. Select `socialneuron` and press `i`.
-- **Claude Code** uses the repository's `.claude-plugin/marketplace.json` entry.
+- **Claude Code** 2.1.275 or later: `/plugin install socialneuron --marketplace socialneuron/mcp-server`. Then open `/mcp` to sign in.
 - **Cursor** uses `.cursor-plugin/marketplace.json`.
 - **Codex** loads `plugins/socialneuron/` through the host installer.
 
