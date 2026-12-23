@@ -27,9 +27,9 @@ Ask for `sn-setup` to check `get_account_status`. Choose one authorised brand by
 
 ## Permissions by host
 
-Claude Code and Codex reference `.mcp.json`. Claude Code requests only `mcp:read` from it. Codex does not read that setting. It requests the scopes the server asks for at sign-in, so its consent screen can show wider scopes. Grok Build uses `grok.mcp.json`, which makes the same `mcp:read` request in the list format that host reads. Check the consent screen before assuming read-only access.
+Claude Code and Codex reference `.mcp.json`. Claude Code requests only `mcp:read` from it. Codex does not read that setting. It requests the scopes the server asks for at sign-in, so its consent screen can show wider scopes. Grok Build uses `grok.mcp.json`, which names `mcp:read` in the list format that host reads. Grok Build 1.0.106 ignores that list unless a client ID is set, so its consent screen can ask for wider permissions. Check the consent screen before assuming read-only access.
 
-Cursor’s `mcp.json` supplies only the URL. When a host such as Cursor or Grok Bot sends no explicit scope, the server may present its default OAuth consent challenge. Depending on server configuration, this can include `mcp:write`, `mcp:analytics`, `mcp:distribute` or wider scopes. Review the requested permissions and keep only those needed for the task. Never request full access or autopilot.
+Cursor’s `mcp.json` supplies only the URL. When a host such as Cursor, Grok Build or Grok Bot sends no explicit scope, the server may present its default OAuth consent challenge. Depending on server configuration, this can include `mcp:write`, `mcp:analytics`, `mcp:distribute` or wider scopes. Review the requested permissions and keep only those needed for the task. Never request full access or autopilot.
 
 | Scope | Use when available |
 |---|---|
