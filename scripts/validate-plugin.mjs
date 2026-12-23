@@ -10,7 +10,7 @@
  *   and ALL `packages[]` entries
  * - Every `plugins/*` directory is listed in the marketplaces and includes `.cursor-plugin/plugin.json`,
  *   `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.grok-plugin/plugin.json`,
- *   url-only `mcp.json`, and http `.mcp.json` (with optional least-privilege `oauth.scopes`)
+ *   url-only `mcp.json`, and http `.mcp.json` (with least-privilege `oauth.scopes`, required for plugins that have a default)
  * - Strict realpath containment on plugin source and all referenced assets/components (no `..` / symlinks)
  * - No hooks directories/fields and no executable script extensions inside `plugins/<name>/`
  * - Non-empty `skills/` directory; every `SKILL.md` validates frontmatter name, string description (30-1024), <=200 body lines
@@ -453,7 +453,13 @@ function validateHttpDotMcp(data, ctx, errors, pluginName, { scopesAsList = fals
         `${ctx}: oauth_resource must be the exact protected resource ${HOSTED_MCP_URL}`,
       );
     }
-    if (server.oauth !== undefined) {
+    if (server.oauth === undefined) {
+      if (policy?.defaultScopes) {
+        errors.push(
+          `${ctx}: oauth.scopes is required (${policy.defaultScopes.join(" ")})`,
+        );
+      }
+    } else {
       if (!isPlainObject(server.oauth)) {
         errors.push(`${ctx}: oauth must be an object`);
       } else {
