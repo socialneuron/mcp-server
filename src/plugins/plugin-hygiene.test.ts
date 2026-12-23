@@ -59,9 +59,22 @@ describe('Slice 2A plugin hygiene', () => {
     const root = await fixture();
     const file = join(root, 'plugins/socialneuron/.mcp.json');
     const data = JSON.parse(await readFile(file, 'utf8'));
-    (Object.values(data.mcpServers)[0] as { oauth: { scopes: string[] } }).oauth.scopes = ['mcp:read', 'mcp:write'];
+    (Object.values(data.mcpServers)[0] as { oauth: { scopes: string } }).oauth.scopes = 'mcp:read mcp:write';
     await writeFile(file, JSON.stringify(data));
     expect((await validatePlugin(root)).errors.some(error => error.includes('default scopes must be mcp:read only'))).toBe(true);
+  });
+
+  it('ships the plugin with a clean manifest', async () => {
+    expect((await validatePlugin(await fixture())).errors).toEqual([]);
+  });
+
+  it('rejects a scopes list, which makes Claude Code drop the server', async () => {
+    const root = await fixture();
+    const file = join(root, 'plugins/socialneuron/.mcp.json');
+    const data = JSON.parse(await readFile(file, 'utf8'));
+    (Object.values(data.mcpServers)[0] as { oauth: { scopes: unknown } }).oauth.scopes = ['mcp:read'];
+    await writeFile(file, JSON.stringify(data));
+    expect((await validatePlugin(root)).errors.some(error => error.includes('must be a non-empty space-separated string'))).toBe(true);
   });
 
   it.each(['claude', 'cursor', 'codex'])('rejects Grok keywords in %s manifest', async host => {
