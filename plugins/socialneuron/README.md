@@ -1,6 +1,6 @@
 # Social Neuron
 
-Version **4.0.0**
+Version **4.0.1**
 
 Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling.
 
@@ -27,7 +27,7 @@ Ask for `sn-setup` to check `get_account_status`. Choose one authorised brand by
 
 ## Permissions by host
 
-Claude Code and Codex reference `.mcp.json`, which requests `mcp:read` by default where the host honours client scope configuration. Grok Build uses the plugin’s OAuth discovery path and receives the scopes granted during browser consent. Check the consent screen before assuming read-only access.
+Claude Code and Codex reference `.mcp.json`. Claude Code requests only `mcp:read` from it. Codex does not read that setting. It requests the scopes the server asks for at sign-in, so its consent screen can show wider scopes. Grok Build uses the plugin’s OAuth discovery path and receives the scopes granted during browser consent. Check the consent screen before assuming read-only access.
 
 Cursor’s `mcp.json` supplies only the URL. When a host such as Cursor or Grok Bot sends no explicit scope, the server may present its default OAuth consent challenge. Depending on server configuration, this can include `mcp:write`, `mcp:analytics`, `mcp:distribute` or wider scopes. Review the requested permissions and keep only those needed for the task. Never request full access or autopilot.
 
@@ -81,7 +81,7 @@ On hosts that support subagents, route read-only evidence synthesis to `sn-analy
 | `sn-studio` | Draft or adapt copy and prepare media |
 | `sn-plan` | Build a week or launch calendar |
 | `sn-approve-publish` | Review exact posts and verify scheduling |
-| `sn-tiktok` | Review slides and choose visibility or inbox |
+| `sn-tiktok` | Prepare your own video and choose visibility or inbox |
 | `sn-instagram` | Prepare images and carousels |
 | `sn-youtube` | Script Shorts and review channel comments |
 | `sn-x` | Draft short text posts |

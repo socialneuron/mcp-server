@@ -2,6 +2,18 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 4.0.1 - 2026-12-23
+
+### Fixed
+
+- The Claude Code plugin loads the Social Neuron server again.
+- The plugin and example prompts no longer suggest carousels for TikTok or LinkedIn. Multi-image carousels can only be scheduled to Instagram.
+
+### Maintenance
+
+- Updated runtime, development, MCP App and local renderer dependencies. `npm audit` reports no known vulnerabilities in any lockfile.
+- The CI, secret-scan and live-metadata workflows run with a read-only repository token.
+
 ## 4.0.0 - 2026-12-23
 
 ### Breaking Changes

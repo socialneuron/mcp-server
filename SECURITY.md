@@ -37,6 +37,7 @@ This policy covers:
 
 | Version | Supported |
 | ------- | --------- |
+| 4.0.x   | Yes       |
 | 3.0.x   | Yes       |
 | 2.1.x   | Yes       |
 | 2.0.x   | Yes       |
@@ -50,7 +51,7 @@ This npm package contains **no administrator or service credentials**.
 - Public service identifiers bundled with the client are least-privileged identifiers, not administrator credentials.
 - Customer data access requires authenticated, scoped, server-authorized requests.
 - API keys are stored in the OS keychain (macOS Keychain / Linux `secret-tool`) or a `chmod 0600` credentials file. They are never committed to source control.
-- The `npm pack` output is restricted to `dist/`, `README.md`, `CHANGELOG.md`, and `LICENSE` via both `.npmignore` and `package.json files` field.
+- The `npm pack` output is restricted to `dist/`, `tools.lock.json`, `README.md`, `CHANGELOG.md`, and `LICENSE` via both `.npmignore` and `package.json files` field.
 
 ## Security Best Practices
 

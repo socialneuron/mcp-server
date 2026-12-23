@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.0.1]
+
+- Claude Code loads the server again: the default permission is now written in the form it accepts.
+- The TikTok skill prepares a script and your own video. Multi-image carousels can only be scheduled to Instagram.
+- State that Codex does not read the read-only default, so check its consent screen.
+
 ## [4.0.0]
 
 - Match the server package version. Skills, rules and permissions are unchanged.

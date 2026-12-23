@@ -28,7 +28,7 @@ argument-hint: "<format> <topic or source text> [platform]"
 | Caption, hook, script or blog text | `generate_content` with `content_type` (`caption`, `hook`, `script` or `blog`), `platform`, the prompt and `project_id`; leave `brand_voice` blank so the saved brand profile applies | None before the call; uncapped: a yes to each call, cost unknown, measured after |
 | Rewrite existing text for another platform | `adapt_content` with the text, `source_platform`, `target_platform` and `project_id` | None before the call; uncapped, same as above |
 | Single image | `generate_image`, optionally with `max_credits` when a ceiling is agreed | `get_generation_options` with `modality` image and the model; optional ceiling through `max_credits` |
-| Carousel | `create_carousel`: writes new slide text and starts one image job per slide | `get_generation_options` for the image model, times `slide_count`; covers the slide images only, so say so; uncapped: a yes to each run |
+| Carousel (Instagram only) | `create_carousel`: writes new slide text and starts one image job per slide | `get_generation_options` for the image model, times `slide_count`; covers the slide images only, so say so; uncapped: a yes to each run |
 | The person's own file | `upload_media`, keep the returned `r2_key` | Not a generation call |
 | No-cost draft | Write it in the conversation | None needed; use verified brand facts without saving |
 
