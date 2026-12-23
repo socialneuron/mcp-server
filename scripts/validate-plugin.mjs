@@ -459,19 +459,19 @@ function validateHttpDotMcp(data, ctx, errors, pluginName) {
             errors.push(`${ctx}: oauth only allows "scopes" — remove "${k}"`);
           }
         }
-        if (
-          !Array.isArray(server.oauth.scopes) ||
-          server.oauth.scopes.length === 0
-        ) {
-          errors.push(`${ctx}: oauth.scopes must be a non-empty array`);
+        // Claude Code accepts only one space-separated string here and drops the
+        // whole server when it is an array.
+        if (!isNonEmptyString(server.oauth.scopes)) {
+          errors.push(
+            `${ctx}: oauth.scopes must be a non-empty space-separated string`,
+          );
         } else {
+          const scopes = server.oauth.scopes.trim().split(/\s+/);
           const want = PLUGIN_SERVER_POLICY[pluginName]?.defaultScopes;
-          if (want &&
-              (server.oauth.scopes.length !== want.length ||
-                want.some((scope, i) => server.oauth.scopes[i] !== scope))) {
+          if (want && server.oauth.scopes !== want.join(" ")) {
             errors.push(`${ctx}: default scopes must be ${want.join(", ")} only`);
           }
-          for (const scope of server.oauth.scopes) {
+          for (const scope of scopes) {
             if (!isNonEmptyString(scope) || !ALLOWED_PLUGIN_SCOPES.has(scope)) {
               errors.push(
                 `${ctx}: disallowed oauth scope "${String(scope)}" (allowed: ${[...ALLOWED_PLUGIN_SCOPES].join(", ")})`,
