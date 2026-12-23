@@ -8,8 +8,8 @@
     "build": "tsc --noEmit && esbuild src/index.ts --bundle --format=esm --platform=node --target=es2022 --packages=external --outfile=dist/index.js"
   },
   "devDependencies": {
-    "@remotion/bundler": "4.0.548",
-    "@remotion/renderer": "4.0.548"
+    "@remotion/bundler": "4.0.549",
+    "@remotion/renderer": "4.0.549"
   },
   "overrides": {
     "@remotion/elevenlabs": {
