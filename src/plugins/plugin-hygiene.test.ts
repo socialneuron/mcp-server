@@ -77,6 +77,33 @@ describe('Slice 2A plugin hygiene', () => {
     expect((await validatePlugin(root)).errors.some(error => error.includes('must be a non-empty space-separated string'))).toBe(true);
   });
 
+  it('rejects a scopes string for Grok, which makes Grok Build drop the server', async () => {
+    const root = await fixture();
+    const file = join(root, 'plugins/socialneuron/grok.mcp.json');
+    const data = JSON.parse(await readFile(file, 'utf8'));
+    (Object.values(data.mcpServers)[0] as { oauth: { scopes: unknown } }).oauth.scopes = 'mcp:read';
+    await writeFile(file, JSON.stringify(data));
+    expect((await validatePlugin(root)).errors.some(error => error.includes('must be a non-empty list of strings'))).toBe(true);
+  });
+
+  it('rejects upfront write scopes for Grok', async () => {
+    const root = await fixture();
+    const file = join(root, 'plugins/socialneuron/grok.mcp.json');
+    const data = JSON.parse(await readFile(file, 'utf8'));
+    (Object.values(data.mcpServers)[0] as { oauth: { scopes: string[] } }).oauth.scopes.push('mcp:write');
+    await writeFile(file, JSON.stringify(data));
+    expect((await validatePlugin(root)).errors.some(error => error.includes('default scopes must be mcp:read only'))).toBe(true);
+  });
+
+  it('requires the Grok manifest to name its own server file', async () => {
+    const root = await fixture();
+    const file = join(root, 'plugins/socialneuron/.grok-plugin/plugin.json');
+    const data = JSON.parse(await readFile(file, 'utf8'));
+    delete data.mcpServers;
+    await writeFile(file, JSON.stringify(data));
+    expect((await validatePlugin(root)).errors.some(error => error.includes('mcpServers must be "./grok.mcp.json"'))).toBe(true);
+  });
+
   it.each(['claude', 'cursor', 'codex'])('rejects Grok keywords in %s manifest', async host => {
     const root = await fixture();
     const file = join(root, `plugins/socialneuron/.${host}-plugin/plugin.json`);
