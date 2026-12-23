@@ -411,7 +411,10 @@ function validateUrlOnlyMcp(data, ctx, errors, pluginName) {
   }
 }
 
-function validateHttpDotMcp(data, ctx, errors, pluginName) {
+// Hosts disagree on the shape of oauth.scopes and drop the whole server when it
+// is wrong: Claude Code wants one space-separated string (.mcp.json), Grok Build
+// wants a list (grok.mcp.json).
+function validateHttpDotMcp(data, ctx, errors, pluginName, { scopesAsList = false } = {}) {
   if (!isPlainObject(data.mcpServers)) {
     errors.push(`${ctx}: mcpServers must be an object`);
     return;
@@ -459,16 +462,18 @@ function validateHttpDotMcp(data, ctx, errors, pluginName) {
             errors.push(`${ctx}: oauth only allows "scopes" — remove "${k}"`);
           }
         }
-        // Claude Code accepts only one space-separated string here and drops the
-        // whole server when it is an array.
-        if (!isNonEmptyString(server.oauth.scopes)) {
+        const raw = server.oauth.scopes;
+        const validShape = scopesAsList
+          ? Array.isArray(raw) && raw.length > 0 && raw.every((s) => isNonEmptyString(s))
+          : isNonEmptyString(raw);
+        if (!validShape) {
           errors.push(
-            `${ctx}: oauth.scopes must be a non-empty space-separated string`,
+            `${ctx}: oauth.scopes must be a non-empty ${scopesAsList ? "list of strings" : "space-separated string"}`,
           );
         } else {
-          const scopes = server.oauth.scopes.trim().split(/\s+/);
+          const scopes = scopesAsList ? raw : raw.trim().split(/\s+/);
           const want = PLUGIN_SERVER_POLICY[pluginName]?.defaultScopes;
-          if (want && server.oauth.scopes !== want.join(" ")) {
+          if (want && (scopesAsList ? raw.join(" ") : raw) !== want.join(" ")) {
             errors.push(`${ctx}: default scopes must be ${want.join(", ")} only`);
           }
           for (const scope of scopes) {
@@ -740,7 +745,7 @@ export async function validatePlugin(repoRoot = SCRIPT_REPO_ROOT) {
         relFile: ".grok-plugin/plugin.json",
         descMin: 20,
         descMax: 500,
-        forbidMcpServers: true,
+        requireMcpServers: "./grok.mcp.json",
         requireLogo: true,
         requireGrok: true,
       },
@@ -857,6 +862,18 @@ export async function validatePlugin(repoRoot = SCRIPT_REPO_ROOT) {
     if (dotMcpRes) {
       validateHttpDotMcp(dotMcpRes.data, `.mcp.json (${entry.name})`, errors, entry.name);
       scanJsonOrText(`${entry.name}/.mcp.json`, dotMcpRes.raw, dotMcpRes.data, errors);
+    }
+
+    const grokMcpRes = await readJsonObject(
+      path.join(pluginDir, "grok.mcp.json"),
+      `grok.mcp.json (${entry.name})`,
+      errors,
+    );
+    if (grokMcpRes) {
+      validateHttpDotMcp(grokMcpRes.data, `grok.mcp.json (${entry.name})`, errors, entry.name, {
+        scopesAsList: true,
+      });
+      scanJsonOrText(`${entry.name}/grok.mcp.json`, grokMcpRes.raw, grokMcpRes.data, errors);
     }
 
     for (const [mp, file] of [

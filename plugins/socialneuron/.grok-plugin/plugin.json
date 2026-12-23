@@ -15,5 +15,6 @@
     "socialneuron",
     "social neuron",
     "socialneuron.com"
-  ]
+  ],
+  "mcpServers": "./grok.mcp.json"
 }
