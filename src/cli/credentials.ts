@@ -492,8 +492,8 @@ export async function deleteApiKey(): Promise<void> {
  * Load the stored Supabase URL.
  */
 export async function loadSupabaseUrl(): Promise<string | null> {
-  // Env vars take priority
-  const envUrl = process.env.SOCIALNEURON_SUPABASE_URL || process.env.SUPABASE_URL;
+  // The Social Neuron setting takes priority
+  const envUrl = process.env.SOCIALNEURON_SUPABASE_URL;
   if (envUrl) return envUrl;
 
   const os = platform();

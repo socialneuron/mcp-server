@@ -15,7 +15,7 @@ import { Writable } from 'node:stream';
 import { saveApiKey, loadApiKey, deleteApiKey, saveSupabaseUrl } from './credentials.js';
 import { runSetup, getAppBaseUrl } from './setup.js';
 import { validateApiKey } from '../auth/api-keys.js';
-import { getSupabaseUrl, CLOUD_SUPABASE_URL } from '../lib/supabase.js';
+import { getSupabaseUrl } from '../lib/supabase.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -38,10 +38,6 @@ function prompt(question: string): Promise<string> {
       rl.close();
     });
   });
-}
-
-function getDefaultSupabaseUrl(): string {
-  return process.env.SOCIALNEURON_SUPABASE_URL || process.env.SUPABASE_URL || CLOUD_SUPABASE_URL;
 }
 
 // ── Login ────────────────────────────────────────────────────────────
@@ -103,7 +99,7 @@ async function runLoginPaste(): Promise<void> {
   }
 
   await saveApiKey(key);
-  await saveSupabaseUrl(getDefaultSupabaseUrl());
+  await saveSupabaseUrl(getSupabaseUrl());
 
   console.error('');
   console.error('  API key saved securely.');
@@ -124,11 +120,12 @@ async function runLoginDevice(): Promise<void> {
   console.error('  ====================================');
   console.error('');
 
-  const supabaseUrl = getDefaultSupabaseUrl();
+  const supabaseUrl = getSupabaseUrl();
 
   // Request a device code
   const response = await fetch(`${supabaseUrl}/functions/v1/mcp-auth?action=device-code`, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({}),
   });
@@ -191,6 +188,7 @@ async function runLoginDevice(): Promise<void> {
     try {
       pollResponse = await fetch(`${supabaseUrl}/functions/v1/mcp-auth?action=device-poll`, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ device_code: data.device_code }),
       });

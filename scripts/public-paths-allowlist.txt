@@ -274,6 +274,7 @@ src/lib/idempotency-redesign.test.ts
 src/lib/idempotency.test.ts
 src/lib/idempotency.ts
 src/lib/import-cycle.test.ts
+src/lib/key-redirect.test.ts
 src/lib/local-media.ts
 src/lib/long-poll.ts
 src/lib/metadata-contract.test.ts
@@ -377,6 +378,7 @@ src/plugins/plugin-hygiene.test.ts
 src/prompts.ts
 src/public-disclosure-boundary.test.ts
 src/resources.ts
+src/sn.test.ts
 src/sn.ts
 src/test-setup.ts
 src/tools-list-schema.test.ts

@@ -2,6 +2,14 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 4.0.2 - 2026-12-23
+
+### Changed
+
+- The CLI and the local (stdio) server read their connection settings from the `SOCIALNEURON_` names. `SUPABASE_URL` is no longer used there, and a notice says so if it is set. If you set it on purpose, set `SOCIALNEURON_SUPABASE_URL` instead. Other `SUPABASE_` names count only when `SOCIALNEURON_SUPABASE_URL` points to your own server. The self-hosted HTTP server reads the same names as before.
+- `SOCIALNEURON_SUPABASE_URL` must be an `https://` address. `http://` is accepted for localhost, although `health` still reports it as a problem.
+- In the CLI and the local server, sign-in and calls to the tool gateway no longer follow redirects.
+
 ## 4.0.1 - 2026-12-23
 
 ### Fixed

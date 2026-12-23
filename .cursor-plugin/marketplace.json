@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities. Every publish requires confirmation.",
-    "version": "4.0.1"
+    "version": "4.0.2"
   },
   "plugins": [
     {
       "name": "socialneuron",
       "source": "./plugins/socialneuron",
       "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities. Every publish requires confirmation.",
-      "version": "4.0.1"
+      "version": "4.0.2"
     }
   ]
 }

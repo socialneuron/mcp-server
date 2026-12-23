@@ -124,6 +124,7 @@ async function postValidationUncached(
   try {
     const response = await fetch(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         apikey: anonKey,
         'Content-Type': 'application/json',
@@ -427,6 +428,7 @@ async function verifySupabaseJwt(
       `${supabaseUrl}/functions/v1/mcp-auth?action=validate-user-token`,
       {
         method: 'POST',
+        redirect: 'error',
         headers: {
           apikey: supabaseAnonKey,
           'Content-Type': 'application/json',
@@ -472,6 +474,7 @@ async function verifyApiKey(
       `${supabaseUrl}/functions/v1/mcp-auth?action=validate-key-public`,
       {
         method: 'POST',
+        redirect: 'error',
         headers: {
           apikey: supabaseAnonKey,
           'Content-Type': 'application/json',
@@ -554,6 +557,7 @@ async function verifyConnectorToken(
       `${supabaseUrl}/functions/v1/mcp-auth?action=validate-connector-token`,
       {
         method: 'POST',
+        redirect: 'error',
         headers: {
           apikey: supabaseAnonKey,
           'Content-Type': 'application/json',

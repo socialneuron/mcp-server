@@ -168,6 +168,7 @@ describe('validateApiKey', () => {
     expect(url).toBe('https://test.supabase.co/functions/v1/mcp-auth?action=validate-key-public');
     expect(options).toEqual({
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         apikey: 'eyJ_test_default_anon',
@@ -206,7 +207,7 @@ describe('validateApiKey', () => {
     mockFetchResponse(200, { valid: true });
     const result = await validateApiKey('sn_test_key');
     expect(result.valid).toBe(false);
-    expect(result.error).toContain('SUPABASE_PUBLISHABLE_KEY');
+    expect(result.error).toContain('SOCIALNEURON_PUBLISHABLE_KEY');
     expect(result.configurationError).toBe(true);
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
