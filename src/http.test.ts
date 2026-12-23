@@ -1101,6 +1101,61 @@ describe('hosted profile HTTP contracts', () => {
     return JSON.parse(text);
   }
 
+  it('accepts only a body it parsed as a single JSON object', async () => {
+    const { origin, child, executions } = await launch();
+    const call = (id: number) => ({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name: 'search_tools', arguments: { query: 'content' } },
+    });
+    const post = (body: unknown, extra: Record<string, string> = {}) =>
+      fetch(`${origin}/mcp`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer contract-test-token',
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          ...extra,
+        },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      });
+    const started = await post({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'body-contract', version: '1.0.0' },
+      },
+    });
+    expect(started.status).toBe(200);
+    await rpcBody(started);
+    const session = { 'mcp-session-id': started.headers.get('mcp-session-id')! };
+
+    const refused: Array<[unknown, Record<string, string>, string]> = [
+      [[call(2), call(3)], session, 'Batch requests are not supported'],
+      [
+        [call(2), call(3)],
+        { ...session, 'content-type': 'text/plain' },
+        'Request body must be a single JSON object',
+      ],
+    ];
+    for (const [body, headers, message] of refused) {
+      const response = await post(body, headers);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ id: null, error: { code: -32600, message } });
+    }
+    expect(executions()).toBe(0);
+
+    const accepted = await post(call(4), session);
+    expect(accepted.status).toBe(200);
+    expect(await rpcBody(accepted)).toMatchObject({ id: 4 });
+    expect(executions()).toBe(1);
+    child.kill('SIGKILL');
+  }, 30_000);
+
   it('rejects unknown and expired sessions with 404 before tool execution, preserving a valid session', async () => {
     const { origin, child, executions } = await launch();
     const headers = {

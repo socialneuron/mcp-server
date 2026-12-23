@@ -2,12 +2,12 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
-## 4.0.0 - 2026-12-22
+## 4.0.0 - 2026-12-23
 
 ### Breaking Changes
 
 - Self-hosted HTTP monitoring now needs a separate install of `@sentry/node@^11.12.0` when `SENTRY_DSN` is set and telemetry is enabled. The CLI and stdio installation no longer include the SDK.
-- `POST /mcp` accepts one JSON-RPC message per request. A batch array returns HTTP 400 with code `-32600`.
+- `POST /mcp` accepts one JSON-RPC message per request, sent as `application/json`. A batch array, or a body that was not parsed as a single JSON object, returns HTTP 400 with code `-32600`.
 - `setup` no longer edits client configuration on Windows, or a `.mcp.json` in the current directory. On macOS and Linux it updates only known client files in your home directory. Add the server to other clients by hand.
 - `setup` stops without saving credentials if sign-in verification fails.
 

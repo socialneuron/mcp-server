@@ -1248,6 +1248,14 @@ app.post('/mcp', async (req: AuthenticatedRequest, res) => {
     });
     return;
   }
+  // Everything below, the transport included, works on the object parsed here.
+  if (!req.body || typeof req.body !== 'object') {
+    res.status(400).json({
+      jsonrpc: '2.0', id: null,
+      error: { code: -32600, message: 'Request body must be a single JSON object' },
+    });
+    return;
+  }
   const auth = req.auth!;
   const existingSessionId = req.headers['mcp-session-id'] as string | undefined;
   // The SDK's own timer is disabled (keepAliveMs: 0) for every stream, so a POST
