@@ -97,14 +97,7 @@ vi.mock('@supabase/supabase-js', () => ({
   })),
 }));
 
-/**
- * The supabase module captures env vars at module scope:
- *   const SUPABASE_URL = process.env.SOCIALNEURON_SUPABASE_URL || process.env.SUPABASE_URL || '';
- *
- * This means we can only truly test env-var-dependent behavior by resetting
- * the module registry. For simplicity, we test what we can with a single import
- * and note the limitations.
- */
+/** The module keeps its client and auth state, so each case resets the module registry. */
 describe('supabase module', () => {
   const ORIGINAL_ENV = { ...process.env };
 
@@ -545,7 +538,7 @@ describe('public key is bound to the resolved project', () => {
     'SOCIALNEURON_CLOUD_SUPABASE_URL',
   ];
   beforeEach(() => {
-    for (const name of [...keyAliases, ...urlAliases]) vi.stubEnv(name, '');
+    for (const name of [...keyAliases, ...urlAliases, 'MCP_TRANSPORT']) vi.stubEnv(name, '');
     vi.resetModules();
   });
   afterEach(() => {
@@ -558,13 +551,14 @@ describe('public key is bound to the resolved project', () => {
     expect(m.getSupabasePublicKey()).toBe(m.CLOUD_SUPABASE_PUBLISHABLE_KEY);
   });
   it.each(urlAliases)('does not inherit cloud key for custom %s', async name => {
+    if (name === 'SUPABASE_URL') vi.stubEnv('MCP_TRANSPORT', 'http');
     vi.stubEnv(name, 'https://custom-project.supabase.co');
     const m = await vi.importActual<typeof import('./supabase.js')>('./supabase.js');
     expect(m.getSupabaseUrl()).toBe('https://custom-project.supabase.co');
     expect(m.getSupabasePublicKey()).toBe('');
   });
   it.each(keyAliases)('keeps explicit custom-project key from %s', async name => {
-    vi.stubEnv('SUPABASE_URL', 'https://custom-project.supabase.co');
+    vi.stubEnv('SOCIALNEURON_SUPABASE_URL', 'https://custom-project.supabase.co');
     vi.stubEnv(
       name,
       name.includes('PUBLISHABLE') ? 'sb_publishable_custom_fixture' : 'legacy-custom-fixture'
@@ -572,6 +566,54 @@ describe('public key is bound to the resolved project', () => {
     const m = await vi.importActual<typeof import('./supabase.js')>('./supabase.js');
     expect(m.getSupabasePublicKey()).toBe(process.env[name]);
   });
+
+  const load = () => vi.importActual<typeof import('./supabase.js')>('./supabase.js');
+
+  it.each(['', 'stdio'])('ignores the shared names in the installed package (%j)', async mode => {
+    vi.stubEnv('MCP_TRANSPORT', mode);
+    vi.stubEnv('SUPABASE_URL', 'https://another-project.supabase.co');
+    vi.stubEnv('SUPABASE_ANON_KEY', 'another-project-key');
+    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'another-project-service-key');
+    vi.stubEnv('SOCIALNEURON_SERVICE_KEY', '');
+    const told = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const m = await load();
+    expect(m.getSupabaseUrl()).toBe(m.CLOUD_SUPABASE_URL);
+    expect(m.getSupabasePublicKey()).toBe(m.CLOUD_SUPABASE_PUBLISHABLE_KEY);
+    expect(() => m.getServiceKey()).toThrow('Missing service key');
+    expect(told).toHaveBeenCalledTimes(1);
+    expect(told.mock.calls[0][0]).toContain('set SOCIALNEURON_SUPABASE_URL');
+    expect(told.mock.calls[0][0]).not.toContain('another-project');
+    told.mockRestore();
+  });
+
+  it('keeps every shared name for the HTTP server', async () => {
+    vi.stubEnv('MCP_TRANSPORT', 'http');
+    vi.stubEnv('SUPABASE_URL', 'http://supabase.internal:8000');
+    vi.stubEnv('SUPABASE_ANON_KEY', 'server-key');
+    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'server-service-key');
+    vi.stubEnv('SOCIALNEURON_SERVICE_KEY', '');
+    const m = await load();
+    expect(m.getSupabaseUrl()).toBe('http://supabase.internal:8000');
+    expect(m.getSupabasePublicKey()).toBe('server-key');
+    expect(m.getServiceKey()).toBe('server-service-key');
+  });
+
+  it.each(['http://example.com', 'http://localhost.example.com', 'ftp://localhost', 'nonsense'])(
+    'refuses %s as the address, without repeating it',
+    async value => {
+      vi.stubEnv('SOCIALNEURON_SUPABASE_URL', value);
+      const m = await load();
+      expect(() => m.getSupabaseUrl()).toThrow(/^SOCIALNEURON_SUPABASE_URL must be an https:/);
+    }
+  );
+
+  it.each(['http://localhost:54321', 'http://127.0.0.1:54321', 'http://[::1]:54321'])(
+    'allows %s for local development',
+    async value => {
+      vi.stubEnv('SOCIALNEURON_SUPABASE_URL', value);
+      expect((await load()).getSupabaseUrl()).toBe(value);
+    }
+  );
 });
 
 // ---------------------------------------------------------------------------

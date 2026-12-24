@@ -9,11 +9,6 @@ import {
 import { getActiveProvenanceCollector } from './provenance-context.js';
 import type { ValidateApiKeyResult } from '../auth/api-keys.js';
 
-const SUPABASE_URL = process.env.SOCIALNEURON_SUPABASE_URL || process.env.SUPABASE_URL || '';
-
-const SUPABASE_SERVICE_KEY =
-  process.env.SOCIALNEURON_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-
 let client: SupabaseClient | null = null;
 let _suppressUntrackedDbGuard = false;
 
@@ -49,21 +44,16 @@ const MCP_RUN_ID = randomUUID();
  * Reuses a singleton instance across the server lifetime.
  *
  * Required env vars (checked at call time, not module load):
- *   SOCIALNEURON_SUPABASE_URL  or  SUPABASE_URL
- *   SOCIALNEURON_SERVICE_KEY   or  SUPABASE_SERVICE_ROLE_KEY
+ *   SOCIALNEURON_SUPABASE_URL
+ *   SOCIALNEURON_SERVICE_KEY
+ * The HTTP server also reads SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.
  */
 export function getSupabaseClient(): SupabaseClient {
   if (!_suppressUntrackedDbGuard) {
     getActiveProvenanceCollector()?.markUnknown('untracked_direct_db');
   }
   if (!client) {
-    const url = SUPABASE_URL || getSupabaseUrl(); // fallback to cloud URL resolution
-    if (!SUPABASE_SERVICE_KEY) {
-      throw new Error(
-        'Missing Supabase service key. Set SOCIALNEURON_SERVICE_KEY or SUPABASE_SERVICE_ROLE_KEY.'
-      );
-    }
-    client = createClient(url, SUPABASE_SERVICE_KEY);
+    client = createClient(getSupabaseUrl(), getServiceKey());
   }
   return client;
 }
@@ -88,45 +78,81 @@ export const CLOUD_SUPABASE_URL = 'https://rhukkjscgzauutioyeei.supabase.co';
  */
 export const CLOUD_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_jTqjn723YeBZspIumKom4Q_4LwdrHnM';
 
+/** The HTTP server is configured by its operator. The CLI and stdio run in a user's shell. */
+const isHttpServer = () => process.env.MCP_TRANSPORT === 'http';
+const isDefaultUrl = (url: string) => url.replace(/\/+$/, '') === CLOUD_SUPABASE_URL;
+
+/**
+ * SUPABASE_* names often belong to another project in the same shell. They count for the HTTP
+ * server, or beside an address that was set for Social Neuron, never for the default service.
+ */
+const usesSharedNames = (url: string) => isHttpServer() || !isDefaultUrl(url);
+
 export function getSupabasePublicKey(supabaseUrl = getSupabaseUrl()): string {
+  const shared = usesSharedNames(supabaseUrl);
   return (
-    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    (shared && process.env.SUPABASE_PUBLISHABLE_KEY) ||
     process.env.SOCIALNEURON_PUBLISHABLE_KEY ||
-    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
+    (shared && process.env.VITE_SUPABASE_PUBLISHABLE_KEY) ||
+    (shared && process.env.SUPABASE_ANON_KEY) ||
     process.env.SOCIALNEURON_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    (supabaseUrl.replace(/\/+$/, '') === CLOUD_SUPABASE_URL ? CLOUD_SUPABASE_PUBLISHABLE_KEY : '')
+    (shared && process.env.VITE_SUPABASE_ANON_KEY) ||
+    (isDefaultUrl(supabaseUrl) ? CLOUD_SUPABASE_PUBLISHABLE_KEY : '')
   );
 }
 
+let toldAboutSharedUrl = false;
+
 export function getSupabaseUrl(): string {
-  if (SUPABASE_URL) return SUPABASE_URL;
-
-  // Cloud mode: fall back to embedded cloud URL (env override still honored)
-  const cloudOverride = process.env.SOCIALNEURON_CLOUD_SUPABASE_URL;
-  if (cloudOverride) return cloudOverride;
-
+  const own = process.env.SOCIALNEURON_SUPABASE_URL || process.env.SOCIALNEURON_CLOUD_SUPABASE_URL;
+  const shared = process.env.SUPABASE_URL;
+  if (isHttpServer()) {
+    return process.env.SOCIALNEURON_SUPABASE_URL || shared || own || CLOUD_SUPABASE_URL;
+  }
+  if (own) return requireSecureUrl(own);
+  if (shared && !isDefaultUrl(shared) && !toldAboutSharedUrl) {
+    toldAboutSharedUrl = true;
+    // stderr, so it never mixes with protocol messages or --json output.
+    console.error(
+      '[MCP] SUPABASE_URL is set but not used. Connecting to Social Neuron. ' +
+        'To use another server, set SOCIALNEURON_SUPABASE_URL.'
+    );
+  }
   return CLOUD_SUPABASE_URL;
+}
+
+function requireSecureUrl(value: string): string {
+  let url: URL | undefined;
+  try {
+    url = new URL(value);
+  } catch {
+    // Reported below without repeating the value.
+  }
+  const local = !!url && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url?.protocol === 'https:' || (local && url?.protocol === 'http:')) return value;
+  throw new Error(
+    'SOCIALNEURON_SUPABASE_URL must be an https:// address. http:// works only for localhost.'
+  );
 }
 
 /**
  * Returns the service role key (needed for Authorization header on Edge Functions).
  */
 export function getServiceKey(): string {
-  if (!SUPABASE_SERVICE_KEY) {
-    throw new Error(
-      'Missing service key. Set SOCIALNEURON_SERVICE_KEY or SUPABASE_SERVICE_ROLE_KEY.'
-    );
-  }
-  return SUPABASE_SERVICE_KEY;
+  const key = getServiceKeyOrNull();
+  if (!key) throw new Error('Missing service key. Set SOCIALNEURON_SERVICE_KEY.');
+  return key;
 }
 
 /**
  * Returns the service role key or null (non-throwing variant).
  */
 function getServiceKeyOrNull(): string | null {
-  return SUPABASE_SERVICE_KEY || null;
+  return (
+    process.env.SOCIALNEURON_SERVICE_KEY ||
+    (usesSharedNames(getSupabaseUrl()) && process.env.SUPABASE_SERVICE_ROLE_KEY) ||
+    null
+  );
 }
 
 /**

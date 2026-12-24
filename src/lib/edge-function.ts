@@ -621,7 +621,8 @@ export async function callEdgeFunction<T = unknown>(
       headers,
       body: method === 'GET' ? undefined : JSON.stringify(requestBody),
       signal,
-      ...(options?.redirect ? { redirect: options.redirect } : {}),
+      // The gateway never redirects. Following one could carry the key elsewhere.
+      redirect: 'error',
     });
 
     // The status line can arrive while the body does not (a dropped connection). A 4xx is the

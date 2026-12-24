@@ -1,5 +1,9 @@
 # Changelog
 
+## [4.0.2]
+
+- Match the server package version. Skills, rules, permissions and the server address are unchanged.
+
 ## [4.0.1]
 
 - Claude Code loads the server again: the default permission is now written in the form it accepts.

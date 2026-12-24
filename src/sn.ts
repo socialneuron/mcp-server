@@ -21,6 +21,10 @@ import { runSnCli, printSnUsage } from './cli/sn.js';
 // Read at runtime by lib/supabase.ts to silence the [MCP] auth lines.
 process.env.SN_CLI_QUIET = '1';
 
+// This binary is never the HTTP server. A leftover value from the shell must not make it read
+// that server's settings. index.ts and http.ts set their own value the same way.
+delete process.env.MCP_TRANSPORT;
+
 async function main(): Promise<void> {
   const command = process.argv[2];
   const wantsJson = process.argv.includes('--json');

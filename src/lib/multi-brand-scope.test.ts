@@ -51,6 +51,8 @@ vi.mock('@supabase/supabase-js', () => ({
 
 async function loadModules() {
   vi.resetModules();
+  // These names count only for the HTTP server.
+  process.env.MCP_TRANSPORT = 'http';
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role';
   process.env.SUPABASE_URL = 'https://example.supabase.co';
   const supabase = await import('./supabase.js');

@@ -1,7 +1,7 @@
 {
   "name": "@socialneuron/mcp-server",
   "mcpName": "com.socialneuron/mcp-server",
-  "version": "4.0.1",
+  "version": "4.0.2",
   "description": "Official MCP server, REST API & CLI for Social Neuron — create, schedule, and optimize social content across video, image, text, and avatar AI model families on YouTube, TikTok, Instagram, X, and LinkedIn.",
   "type": "module",
   "main": "dist/index.js",

@@ -54,8 +54,7 @@ export async function validateApiKey(apiKey: string, _attempt = 0): Promise<Vali
         valid: false,
         retryable: false,
         configurationError: true,
-        error:
-          'Missing public project key. Set SUPABASE_PUBLISHABLE_KEY (or SUPABASE_ANON_KEY during migration).',
+        error: 'Missing public project key. Set SOCIALNEURON_PUBLISHABLE_KEY.',
       };
     }
 
@@ -66,6 +65,7 @@ export async function validateApiKey(apiKey: string, _attempt = 0): Promise<Vali
       `${supabaseUrl}/functions/v1/mcp-auth?action=validate-key-public`,
       {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           apikey: anonKey,

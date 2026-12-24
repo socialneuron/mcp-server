@@ -106,7 +106,7 @@ export function classifySupabaseCliError(operation: string, error: unknown): Cli
       'SUPABASE_SERVICE_ROLE_KEY (and frontend anon/publishable keys) from Supabase API settings.';
   } else if (lower.includes('fetch failed') || lower.includes('network')) {
     hint =
-      'Unable to reach Supabase from this runtime. Check outbound network access, DNS, firewall, and SUPABASE_URL.';
+      'Unable to reach Supabase from this runtime. Check outbound network access, DNS, firewall, and SOCIALNEURON_SUPABASE_URL.';
   } else if (
     lower.includes('invalid api key') ||
     lower.includes('jwt') ||
@@ -114,7 +114,7 @@ export function classifySupabaseCliError(operation: string, error: unknown): Cli
     lower.includes('unauthorized')
   ) {
     hint =
-      'Supabase credentials appear invalid for this project. Verify SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY match.';
+      'Supabase credentials appear invalid for this project. Verify SOCIALNEURON_SUPABASE_URL and SOCIALNEURON_SERVICE_KEY match.';
   }
 
   return {

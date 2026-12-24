@@ -21,7 +21,7 @@ import { homedir, platform } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { saveApiKey, saveSupabaseUrl, deleteApiKey } from './credentials.js';
-import { CLOUD_SUPABASE_URL } from '../lib/supabase.js';
+import { getSupabaseUrl } from '../lib/supabase.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -48,10 +48,6 @@ export function isValidSetupApiKey(value: unknown): value is string {
 
 export function getAppBaseUrl(): string {
   return process.env.SOCIALNEURON_APP_URL || 'https://www.socialneuron.com';
-}
-
-function getDefaultSupabaseUrl(): string {
-  return process.env.SOCIALNEURON_SUPABASE_URL || process.env.SUPABASE_URL || CLOUD_SUPABASE_URL;
 }
 
 // ── MCP Client Config ────────────────────────────────────────────────
@@ -194,11 +190,12 @@ function readBody(req: IncomingMessage, maxBytes = 16 * 1024): Promise<string> {
 // ── PKCE Exchange ────────────────────────────────────────────────────
 
 async function completePkceExchange(codeVerifier: string, state: string): Promise<boolean> {
-  const supabaseUrl = getDefaultSupabaseUrl();
+  const supabaseUrl = getSupabaseUrl();
 
   try {
     const response = await fetch(`${supabaseUrl}/functions/v1/mcp-auth?action=exchange-key`, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code_verifier: codeVerifier, state }),
     });
@@ -361,7 +358,7 @@ export async function runSetup(): Promise<void> {
   const apiKey = result.apiKey;
   await saveApiKey(apiKey);
 
-  const supabaseUrl = getDefaultSupabaseUrl();
+  const supabaseUrl = getSupabaseUrl();
   await saveSupabaseUrl(supabaseUrl);
 
   console.error('');

@@ -3,7 +3,7 @@
   "name": "com.socialneuron/mcp-server",
   "title": "Social Neuron",
   "description": "Create, schedule and measure social content on TikTok, Instagram, YouTube and X.",
-  "version": "4.0.1",
+  "version": "4.0.2",
   "websiteUrl": "https://socialneuron.com/for-developers",
   "repository": {
     "url": "https://github.com/socialneuron/mcp-server",
@@ -45,7 +45,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@socialneuron/mcp-server",
-      "version": "4.0.1",
+      "version": "4.0.2",
       "transport": {
         "type": "stdio"
       },
