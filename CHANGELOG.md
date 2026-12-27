@@ -2,6 +2,12 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- Content Calendar app: an open draft or a pending move stays with the project it was started in. If the project, week or access changes, the calendar closes the draft instead of sending it to the newly opened project. A second click no longer sends the same request twice.
+
 ## 4.0.2 - 2026-12-23
 
 ### Changed

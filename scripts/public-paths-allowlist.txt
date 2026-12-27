@@ -168,8 +168,10 @@ server.json
 src/__tests__/scannerWrap.test.ts
 src/apps/analytics-pulse.test.ts
 src/apps/analytics-pulse.ts
+src/apps/content-calendar-view.test.ts
 src/apps/content-calendar.test.ts
 src/apps/content-calendar.ts
+src/apps/ext-apps-stub.ts
 src/apps/media-preview.test.ts
 src/apps/media-preview.ts
 src/apps/ui-domain.test.ts
