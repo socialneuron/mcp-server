@@ -12,7 +12,7 @@ Shell scripts using `curl` and `jq`. Set `SOCIALNEURON_API_KEY` before running.
 | [02-generate-video.sh](rest/02-generate-video.sh) | Async video generation with job polling |
 | [03-schedule-post.sh](rest/03-schedule-post.sh) | Schedule posts to multiple platforms |
 | [04-analytics.sh](rest/04-analytics.sh) | Fetch analytics, insights, posting times |
-| [05-content-plan.sh](rest/05-content-plan.sh) | Create and review a plan, send it for approval, preview the schedule |
+| [05-content-plan.sh](rest/05-content-plan.sh) | Create and review a plan, preview the schedule, send it for approval |
 | [06-brand-extract.sh](rest/06-brand-extract.sh) | Extract brand identity from a URL, read the saved profile |
 | [07-comments.sh](rest/07-comments.sh) | List, reply, and moderate comments |
 | [08-tool-proxy.sh](rest/08-tool-proxy.sh) | Universal tool proxy for any MCP tool |

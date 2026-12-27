@@ -1,5 +1,5 @@
 /**
- * Full content planning workflow: create plan → review → send for approval → preview schedule.
+ * Full content planning workflow: create plan → review → preview schedule → send for approval.
  *
  * Run: npx tsx examples/sdk/02-content-plan-workflow.ts
  */
@@ -31,10 +31,12 @@ for (const post of posts) {
   console.log(`  Day ${post.day} | ${post.platform} | ${post.title}`);
 }
 
-// 3. Send every post for approval, then approve them in the app
-await sn.plans.submitForApproval(planId);
-console.log('Plan sent for approval');
-
-// 4. Preview the schedule. Remove dry_run, after approval, to schedule the posts.
+// 3. Preview the schedule. Do this before step 4: once a plan is waiting for approval,
+//    scheduling returns an error until at least one post is approved.
 const preview = await sn.plans.schedule(planId, { auto_slot: true, dry_run: true });
 console.log('Schedule preview:', preview.data);
+
+// 4. Send every post for approval. Approve them in the app, then call
+//    sn.plans.schedule again without dry_run to schedule the approved posts.
+await sn.plans.submitForApproval(planId);
+console.log('Plan sent for approval');

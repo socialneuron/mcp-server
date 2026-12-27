@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Create a content plan, review it, send it for approval, and preview the schedule.
+# Create a content plan, review it, preview the schedule, and send it for approval.
 # Requires: curl, jq
 # Scope: mcp:write, mcp:distribute
 
@@ -41,13 +41,15 @@ echo ""
 echo "=== Plan details ==="
 call_tool get_content_plan "$PLAN_ARGS" | jq '.content[0].text | fromjson | .data'
 
-# 3. Send every post for approval. Answer each one with respond_plan_approval or in the app.
-echo ""
-echo "=== Sending for approval ==="
-call_tool submit_content_plan_for_approval "$PLAN_ARGS" | jq '.content[0].text | fromjson | .data'
-
-# 4. Preview the schedule. Remove dry_run, after approval, to schedule the posts.
+# 3. Preview the schedule. Do this before step 4: once a plan is waiting for approval,
+#    schedule_content_plan returns an error until at least one post is approved.
 echo ""
 echo "=== Schedule preview ==="
 call_tool schedule_content_plan "$(echo "$PLAN_ARGS" | jq '. + {auto_slot: true, dry_run: true}')" |
   jq '.content[0].text | fromjson | .data'
+
+# 4. Send every post for approval. Answer each one with respond_plan_approval or in the app,
+#    then call schedule_content_plan again without dry_run to schedule the approved posts.
+echo ""
+echo "=== Sending for approval ==="
+call_tool submit_content_plan_for_approval "$PLAN_ARGS" | jq '.content[0].text | fromjson | .data'

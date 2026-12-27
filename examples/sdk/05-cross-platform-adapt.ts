@@ -18,13 +18,14 @@ const original = await sn.content.generate({
   content_type: 'script',
 });
 
-console.log('Original script:', original.data);
+const { text: script } = original.data as { text: string };
+console.log('Original script:', script);
 
 // 2. Adapt for other platforms
 console.log('\nAdapting for TikTok, LinkedIn, and Twitter...');
 for (const target_platform of ['tiktok', 'linkedin', 'twitter'] as const) {
   const adapted = await sn.content.adapt({
-    content: String(original.data),
+    content: script,
     source_platform: 'youtube',
     target_platform,
   });
