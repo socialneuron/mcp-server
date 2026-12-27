@@ -12,14 +12,14 @@ Shell scripts using `curl` and `jq`. Set `SOCIALNEURON_API_KEY` before running.
 | [02-generate-video.sh](rest/02-generate-video.sh) | Async video generation with job polling |
 | [03-schedule-post.sh](rest/03-schedule-post.sh) | Schedule posts to multiple platforms |
 | [04-analytics.sh](rest/04-analytics.sh) | Fetch analytics, insights, posting times |
-| [05-content-plan.sh](rest/05-content-plan.sh) | Create, review, approve, and schedule a plan |
-| [06-brand-extract.sh](rest/06-brand-extract.sh) | Extract brand identity from URL |
+| [05-content-plan.sh](rest/05-content-plan.sh) | Create and review a plan, preview the schedule, send it for approval |
+| [06-brand-extract.sh](rest/06-brand-extract.sh) | Extract brand identity from a URL, read the saved profile |
 | [07-comments.sh](rest/07-comments.sh) | List, reply, and moderate comments |
 | [08-tool-proxy.sh](rest/08-tool-proxy.sh) | Universal tool proxy for any MCP tool |
 
 ## TypeScript SDK (`sdk/`)
 
-Run with `npx tsx examples/sdk/<file>.ts`. Install `@socialneuron/sdk` first.
+`@socialneuron/sdk` is a preview and is not on npm yet, so these files show the API but cannot be installed and run. Use the REST API in production.
 
 | File | What it does |
 |------|-------------|
@@ -52,10 +52,6 @@ Shell scripts using the `socialneuron-mcp` / `sn` CLI commands.
 # REST API
 export SOCIALNEURON_API_KEY="snk_live_..."
 bash examples/rest/01-generate-content.sh
-
-# TypeScript SDK
-npm install @socialneuron/sdk
-npx tsx examples/sdk/01-generate-and-schedule.ts
 
 # CLI
 npx @socialneuron/mcp-server login --device

@@ -228,8 +228,8 @@ socialneuron-mcp sn posts --days 7 --platform youtube
 socialneuron-mcp sn refresh-analytics
 socialneuron-mcp sn preflight --check-urls
 socialneuron-mcp sn oauth-health --json
-socialneuron-mcp sn oauth-refresh --platform instagram
-socialneuron-mcp sn quality-check --content "your text here"
+socialneuron-mcp sn oauth-refresh --platforms instagram
+socialneuron-mcp sn quality-check --caption "your text here"
 socialneuron-mcp sn autopilot
 socialneuron-mcp sn usage
 socialneuron-mcp sn loop

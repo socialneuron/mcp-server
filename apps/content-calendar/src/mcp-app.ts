@@ -96,71 +96,63 @@ function calendarPayloadFromResult(result: {
   structuredContent?: unknown;
   content?: Array<{ type: string; text?: string }>;
 }): CalendarPayload | null {
-  const candidate = result.structuredContent;
-  if (candidate && typeof candidate === 'object') {
-    const payload = candidate as Partial<CalendarPayload>;
-    if (
-      typeof payload.start_date === 'string' &&
-      typeof payload.project_id === 'string' &&
-      Array.isArray(payload.posts) &&
-      Array.isArray(payload.scopes)
-    ) {
-      return payload as CalendarPayload;
+  let candidate = result.structuredContent;
+  // Older hosts may only forward the text payload. A missing scope list
+  // must never inherit write access from a previous calendar.
+  if (candidate == null) {
+    const text = result.content?.find(c => c.type === 'text')?.text;
+    if (!text) return null;
+    try {
+      candidate = JSON.parse(text);
+    } catch {
+      return null;
     }
   }
-
-  // Compatibility fallback for older hosts that do not forward
-  // structuredContent. New servers never rely on narration text.
-  const text = result.content?.find(c => c.type === 'text')?.text;
-  if (!text) return null;
-  try {
-    const payload = JSON.parse(text) as Partial<CalendarPayload>;
-    return typeof payload.project_id === 'string' && Array.isArray(payload.posts)
-      ? (payload as CalendarPayload)
-      : null;
-  } catch {
-    return null;
+  if (!candidate || typeof candidate !== 'object') return null;
+  const { start_date, project_id, posts, scopes } = candidate as Partial<CalendarPayload>;
+  if (typeof start_date !== 'string' || !Array.isArray(posts)) return null;
+  // A calendar with no project must replace any previous writable editor,
+  // but cannot grant a default project access or display unscoped posts.
+  if (typeof project_id !== 'string' || !project_id.trim()) {
+    return { start_date, project_id: '', posts: [], scopes: [] };
   }
+  return {
+    start_date,
+    project_id,
+    posts,
+    scopes: Array.isArray(scopes) && scopes.every(scope => typeof scope === 'string') ? scopes : [],
+  };
 }
+
+const emptyModal = () => ({
+  open: false,
+  date: '',
+  platform: 'instagram',
+  caption: '',
+  time: '12:00',
+  idempotencyKey: '',
+  submitting: false,
+  error: null as string | null,
+});
 
 const state: {
   posts: ScheduledPost[];
-  scopes: string[];
   startDate: string;
   projectId: string;
   canSchedule: boolean;
   platformFilter: string | null;
   selectedPostId: string | null;
   suggestedSlot: { date: string; platform: string } | null;
-  modal: {
-    open: boolean;
-    date: string;
-    platform: string;
-    caption: string;
-    time: string;
-    idempotencyKey: string;
-    submitting: boolean;
-    error: string | null;
-  };
+  modal: ReturnType<typeof emptyModal>;
 } = {
   posts: [],
-  scopes: [],
   startDate: '',
   projectId: '',
   canSchedule: false,
   platformFilter: null,
   selectedPostId: null,
   suggestedSlot: null,
-  modal: {
-    open: false,
-    date: '',
-    platform: 'instagram',
-    caption: '',
-    time: '12:00',
-    idempotencyKey: '',
-    submitting: false,
-    error: null,
-  },
+  modal: emptyModal(),
 };
 
 interface HostContextLike {
@@ -191,15 +183,31 @@ function applyHostContext(context: HostContextLike | undefined) {
 }
 
 const app = new App({ name: 'Content Calendar', version: '0.5.0' });
-app.onteardown = () => ({});
+let disposed = false;
+// A new result supersedes a pending calendar read, even when a user switches
+// away and back. Drafts, moves and slot lookups outlive a refresh of the same
+// week, so the user still sees how they ended. clearInteractions retires them.
+let revision = 0;
+let draggingPostId: string | null = null;
+let movesPending = new Set<string>();
+app.onteardown = () => {
+  disposed = true;
+  revision++;
+  state.canSchedule = false;
+  state.posts = [];
+  clearInteractions();
+  renderModal();
+  renderDrilldown();
+  for (const id of ['root', 'subtitle', 'toolbar', 'permission-banner-slot']) {
+    document.getElementById(id)?.replaceChildren();
+  }
+  return {};
+};
 app.onhostcontextchanged = context => applyHostContext(context as HostContextLike);
-void Promise.resolve(app.connect()).then(() =>
-  applyHostContext(app.getHostContext?.() as HostContextLike | undefined)
-);
 
 // Global Escape key — close whichever overlay is open (modal first, then drilldown).
 document.addEventListener('keydown', ev => {
-  if (ev.key !== 'Escape') return;
+  if (disposed || ev.key !== 'Escape') return;
   if (state.modal.open && !state.modal.submitting) {
     closeQuickCreate();
     return;
@@ -211,17 +219,41 @@ document.addEventListener('keydown', ev => {
 });
 
 app.ontoolresult = result => {
+  if (disposed || result.isError) return;
   const payload = calendarPayloadFromResult(result);
   // Ignore callback results from reschedule/schedule/find_next_slots. Only the
   // open_content_calendar payload owns the calendar state.
-  if (!payload) return;
+  if (payload) applyCalendar(payload);
+};
+
+function clearInteractions() {
+  state.modal = emptyModal();
+  state.selectedPostId = null;
+  state.platformFilter = null;
+  state.suggestedSlot = null;
+  draggingPostId = null;
+  movesPending = new Set<string>();
+  const toast = document.getElementById('toast');
+  toast?.classList.remove('show');
+  toast?.replaceChildren();
+}
+
+function applyCalendar(payload: CalendarPayload) {
+  revision++;
+  const canSchedule = hasScope(payload.scopes, 'mcp:distribute');
+  if (
+    payload.project_id !== state.projectId ||
+    payload.start_date !== state.startDate ||
+    (state.canSchedule && !canSchedule)
+  ) {
+    clearInteractions();
+  }
   state.posts = payload.posts;
-  state.scopes = payload.scopes;
   state.startDate = payload.start_date;
   state.projectId = payload.project_id;
-  state.canSchedule = hasScope(state.scopes, 'mcp:distribute');
+  state.canSchedule = canSchedule;
   renderAll();
-};
+}
 
 function getWeekDates(): string[] {
   const start = new Date(`${state.startDate}T00:00:00.000Z`);
@@ -301,7 +333,7 @@ function renderToolbar() {
       : 'No platforms with posts to suggest for';
   }
   suggest.addEventListener('click', () => {
-    if (candidatePlatforms.length === 0) return;
+    if (!suggest.isConnected || candidatePlatforms.length === 0) return;
     void suggestNextSlot(candidatePlatforms);
   });
 
@@ -338,6 +370,7 @@ function renderPostCard(post: ScheduledPost): HTMLElement {
     card.addEventListener('dragend', onCardDragEnd);
   }
   card.addEventListener('click', () => {
+    if (!card.isConnected) return;
     state.selectedPostId = post.id;
     renderDrilldown();
   });
@@ -367,7 +400,7 @@ function renderSlot(date: string, posts: ScheduledPost[]): HTMLElement {
     addBtn.textContent = '+ Post';
     addBtn.addEventListener('click', ev => {
       ev.stopPropagation();
-      openQuickCreate(date);
+      if (addBtn.isConnected) openQuickCreate(date);
     });
     slot.append(addBtn);
   }
@@ -521,6 +554,7 @@ function renderRescheduleControl(post: ScheduledPost): HTMLElement | null {
   save.className = 'primary';
   save.textContent = 'Save new time';
   save.addEventListener('click', () => {
+    if (!save.isConnected) return;
     const next = new Date(`${date.value}T${time.value}:00.000Z`);
     if (!date.value || !time.value || !Number.isFinite(next.getTime())) {
       showError('Choose a date and time.');
@@ -537,6 +571,8 @@ function renderRescheduleControl(post: ScheduledPost): HTMLElement | null {
 // ─── Suggest next slot ────────────────────────────────────────────────
 
 async function suggestNextSlot(platforms: string[]) {
+  if (!state.canSchedule) return;
+  const view = movesPending;
   try {
     const result = await app.callServerTool({
       name: 'find_next_slots',
@@ -548,6 +584,7 @@ async function suggestNextSlot(platforms: string[]) {
       },
     });
 
+    if (view !== movesPending) return;
     if (isScopeDenied(result)) {
       showError(
         'Finding slots requires the mcp:read scope. Check access at socialneuron.com/developers.'
@@ -592,7 +629,7 @@ async function suggestNextSlot(platforms: string[]) {
     renderCalendar();
     showToast(`Suggested ${slot.platform} slot: ${utcLabel(instant)}`);
   } catch {
-    showError('Failed to find a slot. Please retry.');
+    if (view === movesPending) showError('Failed to find a slot. Please retry.');
   }
 }
 
@@ -600,12 +637,10 @@ async function suggestNextSlot(platforms: string[]) {
 
 const RESCHEDULABLE_STATUSES = ['pending', 'scheduled', 'draft'];
 
-let draggingPostId: string | null = null;
-
 function onCardDragStart(ev: DragEvent) {
   const card = ev.currentTarget as HTMLElement;
   const postId = card.dataset.postId;
-  if (!postId || !ev.dataTransfer) return;
+  if (!card.isConnected || !state.canSchedule || !postId || !ev.dataTransfer) return;
   draggingPostId = postId;
   ev.dataTransfer.effectAllowed = 'move';
   ev.dataTransfer.setData('text/plain', postId);
@@ -634,7 +669,8 @@ async function onSlotDrop(ev: DragEvent) {
   slot.classList.remove('drop-target');
   const newDate = slot.dataset.date;
   const postId = ev.dataTransfer?.getData('text/plain') ?? draggingPostId;
-  if (!postId || !newDate) return;
+  if (!slot.isConnected || !postId || postId !== draggingPostId || !newDate) return;
+  draggingPostId = null;
 
   const post = state.posts.find(p => p.id === postId);
   if (!post) return;
@@ -658,6 +694,9 @@ async function onSlotDrop(ev: DragEvent) {
 
 async function reschedulePost(post: ScheduledPost, oldScheduledAt: string, newScheduledAt: string) {
   const postId = post.id;
+  const pending = movesPending;
+  if (!state.canSchedule || !state.posts.includes(post) || pending.has(postId)) return;
+  pending.add(postId);
   post.scheduled_at = newScheduledAt;
   renderCalendar();
   renderDrilldown();
@@ -672,8 +711,9 @@ async function reschedulePost(post: ScheduledPost, oldScheduledAt: string, newSc
         expected_scheduled_at: oldScheduledAt,
       },
     });
+    if (pending !== movesPending) return;
     if (isScopeDenied(result)) {
-      revertPost(postId, oldScheduledAt);
+      revertPost(post, oldScheduledAt);
       showError(
         'Rescheduling requires the mcp:distribute scope. Check access at socialneuron.com/developers.'
       );
@@ -681,20 +721,30 @@ async function reschedulePost(post: ScheduledPost, oldScheduledAt: string, newSc
     }
     if ((result as { isError?: boolean }).isError) {
       const text = result.content?.find(c => c.type === 'text')?.text ?? 'Reschedule failed.';
-      revertPost(postId, oldScheduledAt);
+      revertPost(post, oldScheduledAt);
       showError(text);
       return;
     }
+    // A refresh that was read before the move landed still has the old time.
+    const current = state.posts.find(p => p.id === postId);
+    if (current && current !== post && current.scheduled_at === oldScheduledAt) {
+      current.scheduled_at = newScheduledAt;
+      renderCalendar();
+      renderDrilldown();
+    }
     showToast(`Rescheduled to ${utcLabel(newScheduledAt)}.`);
   } catch {
-    revertPost(postId, oldScheduledAt);
+    if (pending !== movesPending) return;
+    revertPost(post, oldScheduledAt);
     showError('Reschedule failed. Please refresh and retry.');
+  } finally {
+    pending.delete(postId);
   }
 }
 
-function revertPost(postId: string, oldScheduledAt: string | null) {
-  const post = state.posts.find(p => p.id === postId);
-  if (!post) return;
+function revertPost(post: ScheduledPost, oldScheduledAt: string | null) {
+  // After a refresh the calendar already shows the server's time for this post.
+  if (!state.posts.includes(post)) return;
   post.scheduled_at = oldScheduledAt;
   renderCalendar();
   renderDrilldown();
@@ -726,6 +776,7 @@ function showError(msg: string) {
 // ─── Quick-create modal ───────────────────────────────────────────────
 
 function openQuickCreate(date: string) {
+  if (!state.canSchedule || state.modal.open) return;
   const requestedPlatform = state.platformFilter;
   const defaultPlatform = QUICK_CREATE_PLATFORMS.includes(
     requestedPlatform as (typeof QUICK_CREATE_PLATFORMS)[number]
@@ -748,7 +799,7 @@ function openQuickCreate(date: string) {
 }
 
 function closeQuickCreate() {
-  state.modal = { ...state.modal, open: false, error: null };
+  state.modal = emptyModal();
   renderModal();
 }
 
@@ -768,6 +819,7 @@ function ensureBackdropHandler() {
 }
 
 function renderModal() {
+  const draft = state.modal;
   const backdrop = document.getElementById('modal-backdrop');
   const modal = document.getElementById('modal');
   if (!backdrop || !modal) return;
@@ -797,8 +849,10 @@ function renderModal() {
     if (p === state.modal.platform) option.selected = true;
     platformSelect.append(option);
   }
+  platformSelect.disabled = draft.submitting;
   platformSelect.addEventListener('change', () => {
-    state.modal.platform = platformSelect.value;
+    if (draft !== state.modal || draft.submitting) return;
+    draft.platform = platformSelect.value;
     renderModal();
   });
   platformRow.append(platformSelect);
@@ -809,8 +863,10 @@ function renderModal() {
   const captionArea = document.createElement('textarea');
   captionArea.value = state.modal.caption;
   captionArea.placeholder = 'What do you want to post?';
+  captionArea.disabled = draft.submitting;
   captionArea.addEventListener('input', () => {
-    state.modal.caption = captionArea.value;
+    if (draft !== state.modal || draft.submitting) return;
+    draft.caption = captionArea.value;
     updateCharCount();
   });
   captionRow.append(captionArea);
@@ -827,8 +883,10 @@ function renderModal() {
   const timeInput = document.createElement('input');
   timeInput.type = 'time';
   timeInput.value = state.modal.time;
+  timeInput.disabled = draft.submitting;
   timeInput.addEventListener('input', () => {
-    state.modal.time = timeInput.value;
+    if (draft !== state.modal || draft.submitting) return;
+    draft.time = timeInput.value;
   });
   timeRow.append(timeInput);
 
@@ -843,7 +901,9 @@ function renderModal() {
   const cancelBtn = document.createElement('button');
   cancelBtn.textContent = 'Cancel';
   cancelBtn.disabled = state.modal.submitting;
-  cancelBtn.addEventListener('click', closeQuickCreate);
+  cancelBtn.addEventListener('click', () => {
+    if (draft === state.modal && !draft.submitting) closeQuickCreate();
+  });
 
   const saveBtn = document.createElement('button');
   saveBtn.className = 'primary';
@@ -853,7 +913,7 @@ function renderModal() {
     state.modal.caption.trim().length === 0 ||
     state.modal.caption.length > limit;
   saveBtn.addEventListener('click', () => {
-    void submitQuickCreate();
+    void submitQuickCreate(draft);
   });
   actions.append(cancelBtn, saveBtn);
 
@@ -880,29 +940,30 @@ function updateCharCount() {
   }
 }
 
-async function submitQuickCreate() {
-  const limit = PLATFORM_CHAR_LIMITS[state.modal.platform] ?? 5000;
-  if (state.modal.caption.trim().length === 0) {
-    state.modal.error = 'Caption cannot be empty.';
+async function submitQuickCreate(draft: typeof state.modal) {
+  if (draft !== state.modal || !draft.open || draft.submitting || !state.canSchedule) return;
+  const limit = PLATFORM_CHAR_LIMITS[draft.platform] ?? 5000;
+  if (draft.caption.trim().length === 0) {
+    draft.error = 'Caption cannot be empty.';
     renderModal();
     return;
   }
-  if (state.modal.caption.length > limit) {
-    state.modal.error = `Caption exceeds ${state.modal.platform} limit (${limit} chars).`;
+  if (draft.caption.length > limit) {
+    draft.error = `Caption exceeds ${draft.platform} limit (${limit} chars).`;
     renderModal();
     return;
   }
 
-  const picked = new Date(`${state.modal.date}T${state.modal.time}:00.000Z`);
+  const picked = new Date(`${draft.date}T${draft.time}:00.000Z`);
   if (Number.isNaN(picked.getTime()) || picked.getTime() < Date.now()) {
-    state.modal.error = 'Schedule time must be in the future.';
+    draft.error = 'Schedule time must be in the future.';
     renderModal();
     return;
   }
   const scheduleAt = picked.toISOString();
 
-  state.modal.submitting = true;
-  state.modal.error = null;
+  draft.submitting = true;
+  draft.error = null;
   renderModal();
 
   try {
@@ -910,24 +971,25 @@ async function submitQuickCreate() {
       name: 'schedule_post',
       arguments: {
         project_id: state.projectId,
-        caption: state.modal.caption,
-        platforms: [state.modal.platform],
+        caption: draft.caption,
+        platforms: [draft.platform],
         schedule_at: scheduleAt,
-        idempotency_key: state.modal.idempotencyKey,
+        idempotency_key: draft.idempotencyKey,
       },
     });
+    if (draft !== state.modal) return;
 
     if (isScopeDenied(result)) {
-      state.modal.submitting = false;
-      state.modal.error =
+      draft.submitting = false;
+      draft.error =
         'Scheduling requires the mcp:distribute scope. Check access at socialneuron.com/developers.';
       renderModal();
       return;
     }
     if ((result as { isError?: boolean }).isError) {
       const text = result.content?.find(c => c.type === 'text')?.text ?? 'Failed to schedule post.';
-      state.modal.submitting = false;
-      state.modal.error = text;
+      draft.submitting = false;
+      draft.error = text;
       renderModal();
       return;
     }
@@ -936,13 +998,15 @@ async function submitQuickCreate() {
     showToast(`Scheduled for ${utcLabel(scheduleAt)}.`);
     void refreshCalendar();
   } catch {
-    state.modal.submitting = false;
-    state.modal.error = 'Scheduling failed. Please retry.';
+    if (draft !== state.modal) return;
+    draft.submitting = false;
+    draft.error = 'Scheduling failed. Please retry.';
     renderModal();
   }
 }
 
 async function refreshCalendar() {
+  const started = revision;
   try {
     const result = await app.callServerTool({
       name: 'open_content_calendar',
@@ -951,22 +1015,29 @@ async function refreshCalendar() {
         start_date: state.startDate,
       },
     });
+    if (started !== revision) return;
     const payload = calendarPayloadFromResult(result);
-    if (!payload) throw new Error('Calendar refresh returned no structured payload.');
-    state.posts = payload.posts;
-    state.scopes = payload.scopes;
-    state.startDate = payload.start_date;
-    state.projectId = payload.project_id;
-    state.canSchedule = hasScope(state.scopes, 'mcp:distribute');
-    renderAll();
+    if (
+      !payload ||
+      result.isError ||
+      payload.project_id !== state.projectId ||
+      payload.start_date !== state.startDate
+    )
+      throw new Error('Unexpected calendar refresh.');
+    applyCalendar(payload);
   } catch {
-    showError('Failed to refresh the calendar. Please retry.');
+    if (started === revision) showError('Failed to refresh the calendar. Please retry.');
   }
 }
 
 function renderAll() {
+  if (disposed) return;
   renderToolbar();
   renderCalendar();
   renderDrilldown();
   renderModal();
 }
+
+void Promise.resolve(app.connect()).then(() =>
+  applyHostContext(app.getHostContext?.() as HostContextLike | undefined)
+);

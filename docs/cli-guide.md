@@ -50,7 +50,7 @@ sn content e2e --media-url <url> --caption <text> --platforms instagram,tiktok -
 sn publish --media-url <url> --caption <text> --platforms <list> --confirm
 
 # Quality check before publishing
-sn content quality-check --content <text> --platform instagram
+sn content quality-check --caption <text> --platforms instagram
 ```
 
 ### Analytics
@@ -115,7 +115,7 @@ sn account preflight
 sn account oauth-health
 
 # Refresh OAuth tokens
-sn account oauth-refresh
+sn account oauth-refresh --platforms instagram
 ```
 
 ## JSON Output

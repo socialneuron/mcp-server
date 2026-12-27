@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-API_KEY="${SOCIALNEURON_API_KEY:?Set SOCIALNEURON_API_KEY}"
+: "${SOCIALNEURON_API_KEY:?Set SOCIALNEURON_API_KEY}"
 
 # Pre-flight check
 echo "Running pre-flight checks..."
@@ -20,7 +20,7 @@ socialneuron-mcp sn oauth-refresh --platforms instagram
 
 # Check credits before proceeding
 CREDITS=$(socialneuron-mcp sn credits --json)
-REMAINING=$(echo "$CREDITS" | jq '.remaining // .credits_remaining')
+REMAINING=$(echo "$CREDITS" | jq -er '.balance')
 echo "Credits remaining: $REMAINING"
 
 if [ "$REMAINING" -lt 10 ]; then

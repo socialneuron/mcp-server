@@ -48,6 +48,16 @@ describe('SDK canonical REST tool contract', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('sends the project with an approval request when one is given', async () => {
+    const sn = new SocialNeuron({ apiKey: API_KEY });
+    await sn.plans.submitForApproval('plan-1', { project_id: 'project-1' });
+    expect(calls[0].url).toMatch(/\/v1\/tools\/submit_content_plan_for_approval$/);
+    expect(JSON.parse(String(calls[0].init?.body))).toMatchObject({
+      plan_id: 'plan-1',
+      project_id: 'project-1',
+    });
+  });
+
   it('allows HTTPS, loopback HTTP, and documented test keys', () => {
     expect(
       () =>

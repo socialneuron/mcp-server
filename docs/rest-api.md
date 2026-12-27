@@ -44,7 +44,7 @@ curl -H "Authorization: Bearer $SN_API_KEY" \
 curl -X POST \
   -H "Authorization: Bearer $SN_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"topic": "sustainable fashion trends", "platforms": ["instagram", "tiktok"]}' \
+  -d '{"prompt": "Sustainable fashion trends", "content_type": "caption", "platform": "instagram"}' \
   https://mcp.socialneuron.com/v1/tools/generate_content
 ```
 
@@ -74,7 +74,7 @@ curl -X POST \
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/v1/tools` | List all tools (filter: `?module=`, `?scope=`, `?q=`) |
+| GET | `/v1/tools` | List all tools, each with its `module` and `scope`. Filter the list yourself: the server has no search parameters |
 | POST | `/v1/tools/{name}` | Execute any tool by name |
 
 The tool proxy gives REST access to every MCP tool. Pass tool arguments as JSON body.
@@ -108,7 +108,7 @@ string); `structuredContent` is present when the tool declares structured output
 
 ```json
 {
-  "content": [{ "type": "text", "text": "{\"balance\":1850,\"monthlyUsed\":150,\"monthlyLimit\":1500,\"plan\":\"pro\"}" }]
+  "content": [{ "type": "text", "text": "{\"_meta\":{...},\"data\":{\"balance\":1850,\"monthlyUsed\":150,\"monthlyLimit\":1500}}" }]
 }
 ```
 

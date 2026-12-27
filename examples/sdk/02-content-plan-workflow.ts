@@ -1,5 +1,5 @@
 /**
- * Full content planning workflow: create plan → review → approve → schedule.
+ * Full content planning workflow: create plan → review → preview schedule → send for approval.
  *
  * Run: npx tsx examples/sdk/02-content-plan-workflow.ts
  */
@@ -10,27 +10,36 @@ const sn = new SocialNeuron({
   apiKey: process.env.SOCIALNEURON_API_KEY!,
 });
 
+// The plan is saved to this project, and approval needs it too.
+const project_id = process.env.SOCIALNEURON_PROJECT_ID!;
+
 // 1. Create a weekly content plan
 console.log('Creating content plan...');
 const plan = await sn.plans.create({
   topic: 'AI tools for small businesses',
   platforms: ['youtube', 'tiktok', 'linkedin'],
   days: 7,
+  project_id,
 });
 
-const planId = plan.data.id ?? plan.data.planId;
+type Plan = {
+  plan_id: string;
+  posts: Array<{ id: string; day?: number; platform: string; title?: string }>;
+};
+const { plan_id: planId, posts } = plan.data as Plan;
 console.log(`Plan created: ${planId}`);
 
 // 2. Review the plan
-const details = await sn.plans.get(planId);
-for (const post of details.data.posts ?? []) {
+for (const post of posts) {
   console.log(`  Day ${post.day} | ${post.platform} | ${post.title}`);
 }
 
-// 3. Approve the plan
-await sn.plans.approve(planId, { action: 'approve' });
-console.log('Plan approved');
+// 3. Preview the schedule. Do this before step 4: once a plan is waiting for approval,
+//    scheduling returns an error until at least one post is approved.
+const preview = await sn.plans.schedule(planId, { auto_slot: true, dry_run: true });
+console.log('Schedule preview:', preview.data);
 
-// 4. Schedule all posts (auto-selects optimal time slots)
-const scheduled = await sn.plans.schedule(planId, { auto_slot: true });
-console.log('All posts scheduled:', scheduled.data);
+// 4. Send every post for approval. Approve them in the app, then call
+//    sn.plans.schedule again without dry_run to schedule the approved posts.
+await sn.plans.submitForApproval(planId, { project_id });
+console.log('Plan sent for approval');

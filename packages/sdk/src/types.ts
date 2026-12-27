@@ -396,6 +396,11 @@ export interface SchedulePlanParams {
   response_format?: 'text' | 'json';
 }
 
+export interface SubmitPlanParams {
+  /** The plan's project. Required when the account has more than one project. */
+  project_id?: string;
+}
+
 export interface ListCommentsParams {
   video_id?: string;
   max_results?: number;
