@@ -48,14 +48,21 @@ describe('SDK canonical REST tool contract', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('sends the project with an approval request when one is given', async () => {
+  it('sends the project with every plan request when one is given', async () => {
     const sn = new SocialNeuron({ apiKey: API_KEY });
-    await sn.plans.submitForApproval('plan-1', { project_id: 'project-1' });
-    expect(calls[0].url).toMatch(/\/v1\/tools\/submit_content_plan_for_approval$/);
-    expect(JSON.parse(String(calls[0].init?.body))).toMatchObject({
-      plan_id: 'plan-1',
-      project_id: 'project-1',
-    });
+    const project = { project_id: 'project-1' };
+    await sn.plans.get('plan-1', project);
+    await sn.plans.update('plan-1', { ...project, post_updates: [{ post_id: 'post-1' }] });
+    await sn.plans.schedule('plan-1', { ...project, dry_run: true });
+    await sn.plans.submitForApproval('plan-1', project);
+    expect(calls.map(call => call.url.split('/').pop())).toEqual([
+      'get_content_plan',
+      'update_content_plan',
+      'schedule_content_plan',
+      'submit_content_plan_for_approval',
+    ]);
+    for (const { init } of calls)
+      expect(JSON.parse(String(init?.body))).toMatchObject({ plan_id: 'plan-1', ...project });
   });
 
   it('allows HTTPS, loopback HTTP, and documented test keys', () => {

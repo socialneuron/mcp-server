@@ -27,11 +27,10 @@ const video = await sn.content.generateVideo({
   project_id: 'project_uuid',
 });
 
-const jobId = video.data.job_id ?? video.data.taskId;
-if (!jobId) throw new Error('Generation did not return a job ID');
+const { jobId } = video.data as { jobId: string };
 
 const completed = await sn.jobs.waitForCompletion(jobId);
-console.log(completed.data.result_url ?? completed.data.resultUrl);
+console.log(completed.data.result_url);
 ```
 
 Every convenience method executes the canonical production route:

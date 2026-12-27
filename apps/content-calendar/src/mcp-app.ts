@@ -162,7 +162,7 @@ interface HostContextLike {
 
 // Follow the host's theme and keep content clear of a phone's notch and home bar.
 function applyHostContext(context: HostContextLike | undefined) {
-  if (!context) return;
+  if (!context || disposed) return;
   if (context.theme === 'dark' || context.theme === 'light') {
     document.documentElement.style.colorScheme = context.theme;
     document.documentElement.dataset.theme = context.theme;
@@ -727,7 +727,12 @@ async function reschedulePost(post: ScheduledPost, oldScheduledAt: string, newSc
     }
     // A refresh that was read before the move landed still has the old time.
     const current = state.posts.find(p => p.id === postId);
-    if (current && current !== post && current.scheduled_at === oldScheduledAt) {
+    if (
+      current &&
+      current !== post &&
+      utcIso(current.scheduled_at ?? current.published_at ?? current.created_at) ===
+        utcIso(oldScheduledAt)
+    ) {
       current.scheduled_at = newScheduledAt;
       renderCalendar();
       renderDrilldown();

@@ -25,6 +25,7 @@ import type {
   ListToolsResponse,
   ModerateCommentParams,
   PostCommentParams,
+  PlanProjectParams,
   PostingTimesParams,
   ReplyCommentParams,
   ReschedulePostParams,
@@ -33,7 +34,6 @@ import type {
   SchedulePlanParams,
   SchedulePostParams,
   SchedulePostResult,
-  SubmitPlanParams,
   ToolContentBlock,
   ToolResponse,
   UpdatePlanParams,
@@ -368,8 +368,8 @@ class PlansResource {
       json(params as unknown as Record<string, unknown>)
     );
   }
-  get(planId: string) {
-    return this.http.callTool('get_content_plan', json({ plan_id: planId }));
+  get(planId: string, params: PlanProjectParams = {}) {
+    return this.http.callTool('get_content_plan', json({ plan_id: planId, ...params }));
   }
   update(planId: string, params: UpdatePlanParams) {
     return this.http.callTool(
@@ -383,10 +383,10 @@ class PlansResource {
       json({ plan_id: planId, ...(params as unknown as Record<string, unknown>) })
     );
   }
-  submitForApproval(planId: string, params: SubmitPlanParams = {}) {
+  submitForApproval(planId: string, params: PlanProjectParams = {}) {
     return this.http.callTool(
       'submit_content_plan_for_approval',
-      json({ plan_id: planId, ...(params as unknown as Record<string, unknown>) })
+      json({ plan_id: planId, ...params })
     );
   }
   approvals(planId: string, status?: 'pending' | 'approved' | 'rejected' | 'edited') {

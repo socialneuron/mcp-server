@@ -252,6 +252,50 @@ describe('content calendar project isolation', () => {
   });
 
   it.each([
+    ['is formatted differently', '2099-01-06T10:30:00+00:00', '2099-01-06T10:30:00.000Z'],
+    ['is undated', null, null],
+  ])('shows the new time when the refreshed post %s', async (_label, refreshed, original) => {
+    const dated = (scheduled_at: string | null) => {
+      const next = calendar();
+      Object.assign(next.structuredContent.posts[0], {
+        scheduled_at,
+        created_at: '2099-01-06T10:30:00.000Z',
+      });
+      return next;
+    };
+    const app = await openCalendar(dated(original));
+    const pending = deferredResult();
+    app.callServerTool.mockReturnValueOnce(pending.promise);
+    timeInput()!.value = '09:00';
+    saveButton()!.click();
+    app.ontoolresult(dated(refreshed));
+    pending.resolve({ content: [] });
+    await settle();
+    expect(toast()).toContain('Rescheduled');
+    expect(timeInput()?.value).toBe('09:00');
+  });
+
+  it('ignores a slot that is found after switching brands', async () => {
+    const app = await openCalendar(calendar());
+    const pending = deferredResult();
+    app.callServerTool.mockReturnValueOnce(pending.promise);
+    document.querySelector<HTMLButtonElement>('.suggest-btn')!.click();
+    app.ontoolresult(calendar('project-2'));
+    const slots = [{ platform: 'youtube', datetime: '2099-01-07T10:00:00.000Z' }];
+    pending.resolve({ structuredContent: { data: { slots } } });
+    await settle();
+    expect(toast()).toBe('');
+  });
+
+  it('ignores a theme change after teardown', async () => {
+    const app = await openCalendar(calendar());
+    app.onhostcontextchanged({ theme: 'light' });
+    app.onteardown();
+    app.onhostcontextchanged({ theme: 'dark' });
+    expect(document.documentElement.dataset.theme).toBe('light');
+  });
+
+  it.each([
     ['another brand', 'project-2', ''],
     ['the same brand', 'project-1', 'Failed to find a slot'],
   ])('handles a slot lookup that fails after %s loads', async (_label, project, message) => {

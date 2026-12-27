@@ -1,5 +1,9 @@
 # Changelog
 
+## [4.0.3]
+
+- Match the server package version. Skills, rules, permissions and the server address are unchanged.
+
 ## [4.0.2]
 
 - Match the server package version. Skills, rules, permissions and the server address are unchanged.

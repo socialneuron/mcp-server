@@ -2,9 +2,10 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { TOOL_SCOPES } from './auth/scopes.js';
+import { printSnUsage } from './cli/sn.js';
 import { buildDiscoveryCatalog } from './lib/discovery-catalog.js';
 
 /**
@@ -159,5 +160,36 @@ describe('published REST examples', () => {
   it('the SDK plan example keeps the plan on its project when it asks for approval', () => {
     const text = readFileSync('examples/sdk/02-content-plan-workflow.ts', 'utf8');
     expect(text).toContain('submitForApproval(planId, { project_id })');
+  });
+});
+
+describe('published CLI examples', () => {
+  const files = [
+    'README.md',
+    'docs/cli-guide.md',
+    'docs/integration-methods.md',
+    ...readdirSync('examples/cli').map(name => `examples/cli/${name}`),
+  ];
+
+  it.each(files)('%s uses sn commands and flags that the help lists', file => {
+    const print = vi.spyOn(console, 'error').mockImplementation(() => {});
+    printSnUsage();
+    const help = print.mock.calls.map(([line]) => String(line));
+    print.mockRestore();
+    const flags = (text: string) => [...text.matchAll(/--[a-z][a-z-]*/g)].map(match => match[0]);
+    const known = new Map(
+      help.filter(line => /^ {2}[a-z]/.test(line)).map(line => [line.split(' ')[2], flags(line)])
+    );
+    const text = readFileSync(file, 'utf8').replace(/\\\n\s*/g, ' ');
+    const commands = [...text.matchAll(/^(?!#).*?\bsn (?!<)([a-z].*)$/gm)].map(match => match[1]);
+    for (const command of commands) {
+      const words = command.split(/[\s)]+/);
+      const grouped = ['content', 'account', 'analytics', 'system', 'discovery'];
+      const name = grouped.includes(words[0]) ? words[1] : words[0];
+      expect([...known.keys()], command).toContain(name);
+      for (const flag of flags(command.split(/ [|#>]/)[0]))
+        expect(known.get(name), command).toContain(flag);
+      expect(command, 'the CLI cannot set the privacy status TikTok needs').not.toContain('tiktok');
+    }
   });
 });
