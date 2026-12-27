@@ -44,7 +44,7 @@ All subcommands use the `sn` prefix:
 
 ```bash
 # End-to-end content workflow
-sn content e2e --media-url <url> --caption <text> --platforms instagram,tiktok --confirm
+sn content e2e --media-url <url> --caption <text> --platforms instagram,youtube --confirm
 
 # Publish content
 sn publish --media-url <url> --caption <text> --platforms <list> --confirm
@@ -57,10 +57,10 @@ sn content quality-check --caption <text> --platforms instagram
 
 ```bash
 # List posts with analytics
-sn analytics posts [--limit 10] [--json]
+sn analytics posts [--days 30] [--json]
 
 # Refresh platform analytics
-sn analytics refresh
+sn analytics refresh-analytics
 
 # Growth loop summary
 sn analytics loop [--json]
@@ -69,8 +69,8 @@ sn analytics loop [--json]
 ### System
 
 ```bash
-# Check async job statuses
-sn system status [--json]
+# Check an async job
+sn system status --job-id <id> [--json]
 
 # View credit balance
 sn system credits [--json]
@@ -94,15 +94,17 @@ sn discovery tools --module analytics
 # Filter by scope
 sn discovery tools --scope mcp:write
 
-# Get tool details
-sn discovery info <tool_name>
+# Version, sign-in, credits and tool count
+sn discovery info
 ```
 
 ### Planning
 
 ```bash
-# Content plan management
-sn planning
+# List, view and approve content plans
+sn content plan list
+sn content plan view --plan-id <id>
+sn content plan approve --plan-id <id>
 ```
 
 ### Account
@@ -153,14 +155,14 @@ jobs:
 sn content e2e \
   --media-url "https://r2.socialneuron.com/..." \
   --caption "New product launch!" \
-  --platforms instagram,tiktok \
+  --platforms instagram,youtube \
   --dry-run
 
 # 2. Review output, then publish
 sn content e2e \
   --media-url "https://r2.socialneuron.com/..." \
   --caption "New product launch!" \
-  --platforms instagram,tiktok \
+  --platforms instagram,youtube \
   --confirm
 ```
 
@@ -171,7 +173,7 @@ sn content e2e \
 sn system credits --json
 
 # Get analytics
-sn analytics posts --limit 5 --json
+sn analytics posts --days 30 --json
 
 # Get optimization recommendations
 sn analytics loop --json

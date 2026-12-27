@@ -9,7 +9,7 @@
 socialneuron-mcp sn publish \
   --media-url "https://example.com/my-video.mp4" \
   --caption "New video! Check out these productivity tips #productivity" \
-  --platforms youtube,tiktok,instagram \
+  --platforms youtube,instagram \
   --confirm
 
 # Check the status of the scheduling job

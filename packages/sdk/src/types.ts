@@ -369,7 +369,7 @@ export interface SavePlanParams {
   response_format?: 'text' | 'json';
 }
 
-export interface UpdatePlanParams {
+export interface UpdatePlanParams extends PlanProjectParams {
   post_updates: Array<{
     post_id: string;
     caption?: string;
@@ -386,7 +386,7 @@ export interface UpdatePlanParams {
   response_format?: 'text' | 'json';
 }
 
-export interface SchedulePlanParams {
+export interface SchedulePlanParams extends PlanProjectParams {
   auto_slot?: boolean;
   batch_size?: number;
   dry_run?: boolean;
@@ -396,7 +396,7 @@ export interface SchedulePlanParams {
   response_format?: 'text' | 'json';
 }
 
-export interface SubmitPlanParams {
+export interface PlanProjectParams {
   /** The plan's project. Required when the account has more than one project. */
   project_id?: string;
 }

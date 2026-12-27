@@ -32,7 +32,7 @@ fi
 socialneuron-mcp sn publish \
   --media-url "$VIDEO_URL" \
   --caption "$CAPTION" \
-  --platforms youtube,tiktok \
+  --platforms youtube,instagram \
   --confirm
 
 echo "Content published successfully."

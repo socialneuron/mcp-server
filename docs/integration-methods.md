@@ -73,7 +73,7 @@ npx @socialneuron/mcp-server sn discovery tools
 npx @socialneuron/mcp-server sn publish \
   --media-url "https://..." \
   --caption "Check this out!" \
-  --platforms instagram,tiktok \
+  --platforms instagram,youtube \
   --confirm
 ```
 
