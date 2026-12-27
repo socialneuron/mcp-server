@@ -1,7 +1,7 @@
 {
   "name": "socialneuron",
   "owner": {
-    "name": "Cosmo Codex Ltd",
+    "name": "Cosmocodex Ltd",
     "email": "hello@socialneuron.com"
   },
   "metadata": {
@@ -15,7 +15,7 @@
       "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities. Every publish requires confirmation.",
       "version": "4.0.3",
       "author": {
-        "name": "Cosmo Codex Ltd",
+        "name": "Cosmocodex Ltd",
         "email": "hello@socialneuron.com",
         "url": "https://socialneuron.com"
       },

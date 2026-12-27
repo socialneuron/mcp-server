@@ -2,7 +2,7 @@
 
 Version **4.0.3**
 
-Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling.
+Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling. For chat-only, no-files or no-tools requests, skip all tools even with OAuth. Use only brand facts provided in chat. With permitted reads and sample support, First-Look considers at most three stored posts. It cannot establish account-wide performance.
 
 ## Install
 
@@ -12,6 +12,7 @@ Install from the [public repository](https://github.com/socialneuron/mcp-server)
 grok plugin install socialneuron/mcp-server#plugins/socialneuron --trust
 ```
 
+- **Grok Bot desktop** — Open **Connect apps → Your plugins** and choose your existing Social Neuron account. If the plugin is missing, search **Connect apps** for Social Neuron. If it is unavailable, you can add a custom **Remote HTTPS** connector at `https://mcp.socialneuron.com/mcp` and complete browser OAuth. This connects tools only. Check for `sn-setup` separately before relying on packaged skills.
 - **Grok Build** also supports installation via `/marketplace` once listed. Select `socialneuron` and press `i`.
 - **Claude Code** 2.1.275 or later: `/plugin install socialneuron --marketplace socialneuron/mcp-server`. Then open `/mcp` to sign in.
 - **Cursor** uses `.cursor-plugin/marketplace.json`.
@@ -23,7 +24,7 @@ The free MIT plugin requires a Social Neuron account with MCP access. It connect
 
 Use your host's authenticate action. In Grok Build open `/mcps`, select `socialneuron` and press `i`. Review the browser consent screen. Your host manages OAuth credentials. For example, Grok Bot handles OAuth through its backend. Never paste keys, passwords or tokens into chat.
 
-Ask for `sn-setup` to check `get_account_status`. Choose one authorised brand by name or `project_id` in chat. Switching rechecks the profile and accounts and clears previous selections. A missing or mismatched project stops work. A verified brand with no connected accounts can still draft.
+When reads are allowed, ask for `sn-setup` if installed. Otherwise ask the Bot to run `get_account_status` first. Choose one authorised brand by name or `project_id` in chat. Switching rechecks the profile and accounts and clears previous selections. A missing or mismatched project stops work. A verified brand with no connected accounts can still draft.
 
 ## Permissions by host
 
@@ -53,7 +54,7 @@ Missing or failed quality checks keep posts in draft. The default text threshold
 
 ## Your data
 
-Social Neuron processes the prompts, brand settings and media needed for your request. Sub-processors may include AI text and media providers and cloud storage providers. Connected social platforms receive content for approved distribution and provide account metrics. User content is not used to train AI models. Performance data personalizes suggestions for your own account.
+Social Neuron processes the prompts, brand settings and media needed for your request. Sub-processors may include AI text and media providers and cloud storage providers. Connected social platforms receive content for approved distribution and provide account metrics. Review the privacy and data-use terms of your host and enabled providers before sharing content. Performance data personalizes suggestions for your own account.
 
 The host contacts `https://mcp.socialneuron.com/mcp` and uses OAuth discovery, registration, authorisation, token exchange and revocation where supported. Sign-in and consent use Social Neuron. Media previews can include temporary links. Manage or disconnect access in your host.
 
@@ -92,11 +93,11 @@ On hosts that support subagents, route read-only evidence synthesis to `sn-analy
 
 ### What it does
 
-Social Neuron turns your brand voice and stored results into three organic post drafts in chat. Start with a zero-credit First-Look, see what the evidence supports and choose what to refine. Plan a week, check copy and review media. Creation and publishing depend on your permissions and accounts. You confirm each post before scheduling.
+Draft three posts in your brand voice and refine one in chat. A First-Look uses up to three stored posts or brand facts you supply. It uses no Social Neuron credits. The free plugin requires an account with MCP access for connected features. Optional generation uses credits. Publishing requires a connected account, permission and your approval.
 
 ### How to test it
 
-Install from the public repository and sign in via browser OAuth (keep read access only if selectable on the consent screen). Ask for a 60-second zero-credit First-Look. Choose a brand if prompted. Check for a readiness line, one sourced observation, one missing metric or uncertainty and three editable drafts with reasons. With no analytics, expect a brand fact and a clear gap. Ask to refine one draft in chat. Verify no refresh, paid job, save or scheduling call ran.
+Install in an empty Bot. Connect a synthetic brand by OAuth. Ask for a First-Look. Expect readiness, one supported observation, a gap and three platform-labelled drafts with reasons. Shorten draft 2 and decline saving. In a fresh chat ask “For Northwind Coffee, a roaster for home brewers, use stored performance for a First-Look. Chat only. No files.” Verify no tools or files and three brief-based drafts. Test Analytics Pulse and Calendar separately with synthetic data. Check for zero refreshes, charges or writes.
 
 ## Support and terms
 

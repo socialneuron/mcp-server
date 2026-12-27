@@ -1,8 +1,13 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { cp, mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { validatePlugin } from '../../scripts/validate-plugin.mjs';
+
+import { readdirSync, readFileSync } from 'node:fs';
+import { createMockServer } from '../test-setup.js';
+import { registerAnalyticsTools } from '../tools/analytics.js';
+import { callEdgeFunction } from '../lib/edge-function.js';
 
 const repo = resolve(__dirname, '../..');
 const roots: string[] = [];
@@ -124,4 +129,113 @@ describe('Slice 2A plugin hygiene', () => {
     await writeFile(file, JSON.stringify(data));
     expect((await validatePlugin(root)).errors.some(error => error.includes('grok-bot is reserved for Grok'))).toBe(true);
   });
+});
+
+const plugin = resolve(import.meta.dirname, '../../plugins/socialneuron');
+const read = (file: string) => readFileSync(resolve(plugin, file), 'utf8');
+const skills = readdirSync(resolve(plugin, 'skills')).map(name => 'skills/' + name + '/SKILL.md');
+
+// The host loads skills individually. Inspect the actual shipped prompt, then
+// exercise its literal sample arguments against the registered tool below.
+describe('First-Look package contract', () => {
+  it('puts the chat-only decision ahead of any tool in every entry point', () => {
+    expect(skills).toHaveLength(15);
+    for (const file of [...skills, 'rules/socialneuron.mdc']) {
+      const body = read(file).split('---\n').slice(2).join('---\n');
+      const first = body.trim().split('\n\n')[1];
+      expect(first, file).toMatch(/Chat-only or no files overrides all steps/);
+      expect(first, file).toContain('use no tools');
+      expect(first, file).toContain('even with OAuth');
+      expect(first, file).toContain('Never open offloaded results');
+    }
+    expect(skills.reduce((total, path) => total + Buffer.byteLength(read(path)), 0)).toBeLessThan(
+      75000
+    );
+  });
+
+  it.each(['sn-setup', 'socialneuron'])('%s keeps the brief useful after a refusal', name => {
+    const skill = read('skills/' + name + '/SKILL.md');
+    expect(skill).toContain('declined sign-in');
+    expect(skill).toContain('brief-only drafts');
+    expect(skill).toContain('even without analytics');
+    expect(skill).toContain('Preserve measured zeros even if reach is missing');
+    expect(skill).toContain('Never retry through another tool, skill or card');
+  });
+
+  it('rejects chat-only delegation and credential echoes in the analyst', () => {
+    const analyst = read('agents/sn-analyst.md');
+    expect(analyst).toContain('tools: []');
+    expect(analyst).toContain('Decline delegation for chat-only or no-files requests');
+    expect(analyst).toContain('Never use files, scripts or offloaded results');
+    expect(analyst).toContain('Never repeat credentials');
+  });
+
+  it('stops troubleshooting after a sample failure or missing project', async () => {
+    const step = read('skills/sn-troubleshoot/SKILL.md')
+      .split('**Missing analytics.**')[1]
+      .split('\n')[0];
+    expect(step).toContain('Never retry');
+    expect(step).toContain('offloaded');
+    const args = JSON.parse(
+      step.match(/\x60fetch_analytics\x60 with \x60(\{[^\n]+?\})\x60/)?.[1] ?? '{}'
+    );
+    delete args.project_id;
+    const server = createMockServer();
+    registerAnalyticsTools(server as any);
+    const edge = vi.mocked(callEdgeFunction);
+    edge.mockClear();
+    const result = await server.getHandler('fetch_analytics')!(args);
+    expect(result.content[0].text).toContain('Skip analytics');
+    expect(edge).not.toHaveBeenCalled();
+  });
+
+  it.each(['sn-setup', 'socialneuron', 'sn-troubleshoot'])(
+    '%s requests only a safe sample for the verified brand',
+    async name => {
+      const skill = read('skills/' + name + '/SKILL.md');
+      const args = JSON.parse(
+        skill.match(/\x60fetch_analytics\x60 with \x60(\{[^\n]+?\})\x60/)?.[1] ?? '{}'
+      );
+      expect(args).toEqual({
+        project_id: '<verified>',
+        limit: 3,
+        days: 30,
+        response_format: 'sample',
+      });
+      const server = createMockServer();
+      registerAnalyticsTools(server as any);
+      const project = '0905f2c1-c500-455d-819e-5f93a35c920c';
+      const edge = vi.mocked(callEdgeFunction);
+      edge.mockClear();
+      edge.mockResolvedValueOnce({
+        data: {
+          success: true,
+          rows: Array.from({ length: 6 }, (_, i) => ({
+            post_id: 'test-' + i,
+            platform: 'youtube',
+            views: i ? 0 : null,
+            captured_at: '2026-11-01T00:00:00Z',
+            posts: { title: '💬'.repeat(10000) },
+          })),
+        },
+        error: null,
+      });
+      const result = await server.getHandler('fetch_analytics')!({ ...args, project_id: project });
+      expect(edge).toHaveBeenCalledExactlyOnceWith(
+        'mcp-data',
+        expect.objectContaining({
+          action: 'analytics',
+          projectId: project,
+          project_id: project,
+          limit: 3,
+        })
+      );
+      expect(result.structuredContent.data.posts).toHaveLength(3);
+      expect(result.content[0].text).toContain('unknown views');
+      expect(result.content[0].text).toContain('0 views');
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(4096);
+      expect(skill).toContain('skip analytics');
+      expect(skill).toContain('three editable');
+    }
+  );
 });
