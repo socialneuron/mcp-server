@@ -177,8 +177,8 @@ const approvals = await sn.plans.approvals('plan_uuid', 'pending');
 
 const tools = await sn.tools.list();
 const checked = await sn.tools.execute('quality_check', {
-  content: 'Review this copy',
-  platform: 'instagram',
+  caption: 'Review this copy',
+  platforms: ['instagram'],
 });
 ```
 

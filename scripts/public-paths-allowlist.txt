@@ -81,10 +81,6 @@ examples/cli/01-publish-video.sh
 examples/cli/02-analytics-check.sh
 examples/cli/03-plan-management.sh
 examples/cli/04-ci-cd-pipeline.sh
-examples/cli/analytics-report.sh
-examples/cli/content-plan.sh
-examples/cli/generate-and-publish.sh
-examples/mcp/claude-prompts.md
 examples/mcp/prompts.md
 examples/rest/01-generate-content.sh
 examples/rest/02-generate-video.sh
@@ -94,11 +90,6 @@ examples/rest/05-content-plan.sh
 examples/rest/06-brand-extract.sh
 examples/rest/07-comments.sh
 examples/rest/08-tool-proxy.sh
-examples/rest/analytics.sh
-examples/rest/check-credits.sh
-examples/rest/generate-content.sh
-examples/rest/list-tools.sh
-examples/rest/schedule-post.sh
 examples/sdk/01-generate-and-schedule.ts
 examples/sdk/02-content-plan-workflow.ts
 examples/sdk/03-analytics-insights.ts
@@ -164,7 +155,6 @@ scripts/lint-lockfile.mjs
 scripts/lint-tool-descriptions.mjs
 scripts/public-paths-allowlist.txt
 scripts/smoke-all-tools.mjs
-scripts/sync-openapi-docs.ts
 scripts/validate-plugin.d.mts
 scripts/validate-plugin.mjs
 scripts/verify-dependency-contracts.mjs
@@ -218,6 +208,7 @@ src/cli/sn/presets.ts
 src/cli/sn/system.ts
 src/cli/sn/types.ts
 src/connect-time.behavior.test.ts
+src/examples-contract.test.ts
 src/http.test.ts
 src/http.ts
 src/index.registration.test.ts

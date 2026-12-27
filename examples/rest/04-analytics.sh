@@ -3,19 +3,34 @@
 # Requires: curl, jq
 # Scope: mcp:read
 
+set -euo pipefail
+
 API_KEY="${SOCIALNEURON_API_KEY:?Set SOCIALNEURON_API_KEY}"
 BASE="https://mcp.socialneuron.com/v1"
 
-echo "=== Post Performance (last 30 days) ==="
-curl -s "$BASE/analytics?days=30&platform=youtube" \
-  -H "Authorization: Bearer $API_KEY" | jq .
+# Every tool uses the same route: POST /v1/tools/{name}, with its arguments as JSON.
+call_tool() {
+  local response
+  if ! response=$(curl -sS --fail-with-body "$BASE/tools/$1" \
+    -H "Authorization: Bearer $API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$2"); then
+    echo "$1 failed: $response" >&2
+    return 1
+  fi
+  echo "$response"
+}
+
+echo "=== Post performance (last 30 days) ==="
+call_tool fetch_analytics '{"days": 30, "platform": "youtube", "response_format": "json"}' |
+  jq '.content[0].text | fromjson | .data'
 
 echo ""
-echo "=== AI Insights ==="
-curl -s "$BASE/analytics/insights?days=30" \
-  -H "Authorization: Bearer $API_KEY" | jq .
+echo "=== Insights ==="
+call_tool get_performance_insights '{"days": 30, "response_format": "json"}' |
+  jq '.content[0].text | fromjson | .data'
 
 echo ""
-echo "=== Best Posting Times ==="
-curl -s "$BASE/analytics/posting-times?platform=tiktok" \
-  -H "Authorization: Bearer $API_KEY" | jq .
+echo "=== Best posting times ==="
+call_tool get_best_posting_times '{"platform": "tiktok", "response_format": "json"}' |
+  jq '.content[0].text | fromjson | .data'

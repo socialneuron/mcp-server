@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
-# Extract brand identity from a URL and save it.
+# Extract brand identity from a URL, and read the saved brand profile.
 # Requires: curl, jq
-# Scope: mcp:read, mcp:write
+# Scope: mcp:read
+
+set -euo pipefail
 
 API_KEY="${SOCIALNEURON_API_KEY:?Set SOCIALNEURON_API_KEY}"
 BASE="https://mcp.socialneuron.com/v1"
 
+# Every tool uses the same route: POST /v1/tools/{name}, with its arguments as JSON.
+call_tool() {
+  local response
+  if ! response=$(curl -sS --fail-with-body "$BASE/tools/$1" \
+    -H "Authorization: Bearer $API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$2"); then
+    echo "$1 failed: $response" >&2
+    return 1
+  fi
+  echo "$response"
+}
+
 # 1. Extract brand from website
 echo "=== Extracting brand identity ==="
-BRAND=$(curl -s "$BASE/brand/extract" \
-  -H "Authorization: Bearer $API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"url": "https://example.com"}')
-
-echo "$BRAND" | jq '.data'
+call_tool extract_brand '{"url": "https://example.com", "response_format": "json"}' |
+  jq '.content[0].text | fromjson | .data'
 
 # 2. Get current brand profile
 echo ""
 echo "=== Current brand profile ==="
-curl -s "$BASE/brand" \
-  -H "Authorization: Bearer $API_KEY" | jq '.data'
+call_tool get_brand_profile '{"response_format": "json"}' |
+  jq '.content[0].text | fromjson | .data'

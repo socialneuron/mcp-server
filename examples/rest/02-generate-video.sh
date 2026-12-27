@@ -1,52 +1,54 @@
 #!/usr/bin/env bash
-# Generate a video (async) and poll until complete.
-# Demonstrates the 202 Accepted → job polling pattern.
+# Generate a video (async) and poll until it is ready. Uses credits.
 # Requires: curl, jq
 # Scope: mcp:write
+
+set -euo pipefail
 
 API_KEY="${SOCIALNEURON_API_KEY:?Set SOCIALNEURON_API_KEY}"
 BASE="https://mcp.socialneuron.com/v1"
 
-# 1. Start video generation — returns 202 with job ID
+# Every tool uses the same route: POST /v1/tools/{name}, with its arguments as JSON.
+call_tool() {
+  local response
+  if ! response=$(curl -sS --fail-with-body "$BASE/tools/$1" \
+    -H "Authorization: Bearer $API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$2"); then
+    echo "$1 failed: $response" >&2
+    return 1
+  fi
+  echo "$response"
+}
+
+# 1. Start video generation. The result carries a job ID.
 echo "Starting video generation..."
-RESPONSE=$(curl -s -w "\n%{http_code}" "$BASE/content/video" \
-  -H "Authorization: Bearer $API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "prompt": "A timelapse of a sunrise over mountains with fog rolling through valleys",
-    "model": "veo3-fast",
-    "aspect_ratio": "16:9",
-    "duration": 5
-  }')
-
-HTTP_CODE=$(echo "$RESPONSE" | tail -1)
-BODY=$(echo "$RESPONSE" | sed '$d')
-
-if [ "$HTTP_CODE" != "202" ]; then
-  echo "Error: $BODY"
-  exit 1
-fi
-
-JOB_ID=$(echo "$BODY" | jq -r '.data.taskId // .data.asyncJobId')
+JOB_ID=$(call_tool generate_video '{
+  "prompt": "A timelapse of a sunrise over mountains with fog rolling through valleys",
+  "model": "seedance-2-fast",
+  "aspect_ratio": "16:9",
+  "duration": 5,
+  "response_format": "json"
+}' | jq -er '.content[0].text | fromjson | .data.jobId')
 echo "Job started: $JOB_ID"
 
 # 2. Poll for completion
 while true; do
-  echo "Checking status..."
-  STATUS_RESPONSE=$(curl -s "$BASE/jobs/$JOB_ID" \
-    -H "Authorization: Bearer $API_KEY")
-
-  STATUS=$(echo "$STATUS_RESPONSE" | jq -r '.data.status')
+  JOB=$(call_tool check_status "$(jq -n --arg id "$JOB_ID" '{job_id: $id, response_format: "json"}')" |
+    jq '.content[0].text | fromjson | .data')
+  STATUS=$(echo "$JOB" | jq -r '.status')
   echo "  Status: $STATUS"
 
-  if [ "$STATUS" = "completed" ]; then
-    echo "$STATUS_RESPONSE" | jq '.data.resultUrl'
-    break
-  elif [ "$STATUS" = "failed" ]; then
-    echo "Job failed:"
-    echo "$STATUS_RESPONSE" | jq '.data.error'
-    exit 1
-  fi
+  case "$STATUS" in
+    completed)
+      echo "$JOB" | jq -r '.result_url'
+      break
+      ;;
+    failed | cancelled | canceled)
+      echo "$JOB" | jq -r '.error' >&2
+      exit 1
+      ;;
+  esac
 
-  sleep 5
+  sleep 15
 done
