@@ -72,6 +72,7 @@ npx @socialneuron/mcp-server sn discovery tools
 # Publish content
 npx @socialneuron/mcp-server sn publish \
   --media-url "https://..." \
+  --title "My video" \
   --caption "Check this out!" \
   --platforms instagram,youtube \
   --confirm

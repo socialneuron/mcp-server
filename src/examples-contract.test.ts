@@ -5,8 +5,10 @@ import { delimiter, join } from 'node:path';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { TOOL_SCOPES } from './auth/scopes.js';
+import { normalizePlatforms, parseSnArgs } from './cli/sn/parse.js';
 import { printSnUsage } from './cli/sn.js';
 import { buildDiscoveryCatalog } from './lib/discovery-catalog.js';
+import { evaluateQuality } from './lib/quality.js';
 
 /**
  * The published REST examples must call routes and arguments that the server accepts.
@@ -163,33 +165,147 @@ describe('published REST examples', () => {
   });
 });
 
-describe('published CLI examples', () => {
-  const files = [
-    'README.md',
-    'docs/cli-guide.md',
-    'docs/integration-methods.md',
-    ...readdirSync('examples/cli').map(name => `examples/cli/${name}`),
-  ];
+/** Stands in for sn, socialneuron-mcp and npx: records each argument list. */
+const FAKE_CLI = `#!/bin/bash
+printf '%s\\x1f' "\${0##*/}" "$@" >> "$CALLS"
+printf '\\x1e' >> "$CALLS"
+echo '{"balance":12.5}'
+`;
+const PIPELINE = 'examples/cli/04-ci-cd-pipeline.sh';
+const PIPELINE_ENV: Record<string, string> = {
+  SOCIALNEURON_API_KEY: 'test-key',
+  SOCIALNEURON_PRIVACY_POLICY_URL: 'https://example.com/privacy',
+  SOCIALNEURON_TERMS_URL: 'https://example.com/terms',
+  SOCIALNEURON_MAX_CREDITS_PER_RUN: '100',
+  SOCIALNEURON_MAX_ASSETS_PER_RUN: '5',
+  VIDEO_URL: 'https://example.com/video.mp4',
+  TITLE: 'Title',
+  CAPTION: 'Caption',
+};
 
-  it.each(files)('%s uses sn commands and flags that the help lists', file => {
-    const print = vi.spyOn(console, 'error').mockImplementation(() => {});
-    printSnUsage();
-    const help = print.mock.calls.map(([line]) => String(line));
-    print.mockRestore();
-    const flags = (text: string) => [...text.matchAll(/--[a-z][a-z-]*/g)].map(match => match[0]);
-    const known = new Map(
-      help.filter(line => /^ {2}[a-z]/.test(line)).map(line => [line.split(' ')[2], flags(line)])
-    );
-    const text = readFileSync(file, 'utf8').replace(/\\\n\s*/g, ' ');
-    const commands = [...text.matchAll(/^(?!#).*?\bsn (?!<)([a-z].*)$/gm)].map(match => match[1]);
-    for (const command of commands) {
-      const words = command.split(/[\s)]+/);
-      const grouped = ['content', 'account', 'analytics', 'system', 'discovery'];
-      const name = grouped.includes(words[0]) ? words[1] : words[0];
-      expect([...known.keys()], command).toContain(name);
-      for (const flag of flags(command.split(/ [|#>]/)[0]))
-        expect(known.get(name), command).toContain(flag);
-      expect(command, 'the CLI cannot set the privacy status TikTok needs').not.toContain('tiktok');
+/** The sn commands in a guide's code blocks, with placeholders and optional parts filled in. */
+function guideCommands(file: string): string {
+  const blocks = readFileSync(file, 'utf8').matchAll(/^```(?:bash|yaml)\n(.*?)^```/gms);
+  return [...blocks]
+    .flatMap(([, block]) => block.replace(/\\\n\s*/g, ' ').split('\n'))
+    .map(line => line.replace(/^\s*- run: /, ''))
+    .filter(line => /^(sn|socialneuron-mcp sn|npx @socialneuron\/mcp-server sn) /.test(line))
+    .map(line => line.replace(/<([\w-]+)>/g, '$1').replace(/\[(--[^\]]*)\]/g, '$1'))
+    .join('\n');
+}
+
+/** Lets bash split the commands, then returns the arguments that each sn call received. */
+function runCliExample(file: string, env = PIPELINE_ENV) {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-example-'));
+  try {
+    const calls = join(dir, 'calls');
+    writeFileSync(calls, '');
+    for (const name of ['sn', 'socialneuron-mcp', 'npx'])
+      writeFileSync(join(dir, name), FAKE_CLI, { mode: 0o755 });
+    const guide = file.endsWith('.md');
+    const script = guide ? `set -e\n${guideCommands(file)}` : readFileSync(file, 'utf8');
+    const run = spawnSync('bash', ['-c', script], {
+      cwd: dir,
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: { PATH: `${dir}${delimiter}${process.env.PATH}`, CALLS: calls, ...env },
+    });
+    const commands = readFileSync(calls, 'utf8')
+      .split('\x1e')
+      .map(call => call.split('\x1f').slice(0, -1))
+      .filter(argv => argv.includes('sn'))
+      .map(argv => argv.slice(argv.indexOf('sn') + 1));
+    return { status: run.status, commands };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Command name to its group and usage line, as `sn --help` prints them. */
+function readCliHelp() {
+  const print = vi.spyOn(console, 'error').mockImplementation(() => {});
+  printSnUsage();
+  const lines = print.mock.calls.map(([line]) => String(line));
+  print.mockRestore();
+  const help = new Map<string, { group: string; usage: string }>();
+  let group = '';
+  for (const line of lines) {
+    group = line.match(/^([A-Z]\w+):$/)?.[1].toLowerCase() ?? group;
+    const [, name, usage] = line.match(/^ {2}([a-z][\w-]*)(.*)$/) ?? [];
+    if (name) help.set(name, { group, usage });
+  }
+  return help;
+}
+
+describe('published CLI examples', () => {
+  const scripts = readdirSync('examples/cli').map(name => `examples/cli/${name}`);
+  const guides = ['README.md', 'docs/cli-guide.md', 'docs/integration-methods.md'];
+  const help = readCliHelp();
+  const groups = new Set([...help.values()].map(entry => entry.group));
+  const flags = (usage: string) => [...usage.matchAll(/--([a-z][a-z-]*)/g)].map(m => m[1]);
+
+  it.each([...guides, ...scripts])('%s uses sn commands that the CLI accepts', file => {
+    const { status, commands } = runCliExample(file);
+    expect(status).toBe(0);
+    expect(commands.length).toBeGreaterThan(0);
+
+    const checkedCaptions = new Set<unknown>();
+    for (const argv of commands) {
+      const label = `sn ${argv.join(' ')}`;
+      const [name, ...rest] = groups.has(argv[0]) ? argv.slice(1) : argv;
+      const entry = help.get(name);
+      if (!entry) throw new Error(`The help does not list: ${label}`);
+      if (groups.has(argv[0])) expect(entry.group, label).toBe(argv[0]);
+
+      const { _: words, ...args } = parseSnArgs(rest);
+      const choices = entry.usage.match(/^ \(([a-z|]+)\)/)?.[1].split('|');
+      if (choices) expect(choices, label).toContain(words[0]);
+      expect(words, `stray words: ${label}`).toHaveLength(choices ? 1 : 0);
+
+      expect(flags(entry.usage), label).toEqual(expect.arrayContaining(Object.keys(args)));
+      const required = flags(entry.usage.replace(/\[[^\]]*\]|\([^)]*\)/g, ''));
+      if (name === 'plan' && words[0] !== 'list') required.push('plan-id');
+      if (name === 'preset' && words[0] !== 'list') required.push('name');
+      if (words[0] === 'save') required.push('platform', 'max-length');
+      if (name === 'oauth-refresh' && !args.all) required.push('platforms');
+
+      const platforms = normalizePlatforms(String(args.platforms));
+      if (name === 'quality-check') checkedCaptions.add(args.caption);
+      if (name === 'publish' || name === 'e2e') {
+        if (platforms.includes('YouTube')) required.push('title');
+        expect(platforms, 'the CLI cannot set the privacy status TikTok needs').not.toContain(
+          'TikTok'
+        );
+        // A guide that checks a caption and then publishes it must use one that passes.
+        const { caption, title } = args as { caption: string; title?: string };
+        if (checkedCaptions.has(caption))
+          expect(evaluateQuality({ caption, title, platforms }), label).toMatchObject({
+            passed: true,
+            blockers: [],
+          });
+      }
+      for (const flag of new Set([...required, ...Object.keys(args)]))
+        expect(typeof args[flag], `--${flag}: ${label}`).toBe(
+          entry.usage.includes(`--${flag} <`) ? 'string' : 'boolean'
+        );
     }
+  });
+
+  it.each(Object.keys(PIPELINE_ENV))('the pipeline stops at once without %s', name => {
+    const { [name]: _missing, ...env } = PIPELINE_ENV;
+    const { status, commands } = runCliExample(PIPELINE, env);
+    expect(status).not.toBe(0);
+    expect(commands).toEqual([]);
+  });
+
+  it('the pipeline refreshes the sign-ins it publishes to before the pre-flight check', () => {
+    const { commands } = runCliExample(PIPELINE);
+    expect(commands.map(([name]) => name)).toEqual([
+      'oauth-refresh',
+      'preflight',
+      'credits',
+      'publish',
+    ]);
+    expect(parseSnArgs(commands[0]).platforms).toBe(parseSnArgs(commands[3]).platforms);
   });
 });

@@ -8,6 +8,7 @@
 # Publish a video to multiple platforms
 socialneuron-mcp sn publish \
   --media-url "https://example.com/my-video.mp4" \
+  --title "Five productivity tips" \
   --caption "New video! Check out these productivity tips #productivity" \
   --platforms youtube,instagram \
   --confirm
