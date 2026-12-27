@@ -10,13 +10,16 @@ const sn = new SocialNeuron({
   apiKey: process.env.SOCIALNEURON_API_KEY!,
 });
 
+// The plan is saved to this project, and approval needs it too.
+const project_id = process.env.SOCIALNEURON_PROJECT_ID!;
+
 // 1. Create a weekly content plan
 console.log('Creating content plan...');
 const plan = await sn.plans.create({
   topic: 'AI tools for small businesses',
   platforms: ['youtube', 'tiktok', 'linkedin'],
   days: 7,
-  project_id: process.env.SOCIALNEURON_PROJECT_ID!, // the plan is saved to this project
+  project_id,
 });
 
 type Plan = {
@@ -38,5 +41,5 @@ console.log('Schedule preview:', preview.data);
 
 // 4. Send every post for approval. Approve them in the app, then call
 //    sn.plans.schedule again without dry_run to schedule the approved posts.
-await sn.plans.submitForApproval(planId);
+await sn.plans.submitForApproval(planId, { project_id });
 console.log('Plan sent for approval');

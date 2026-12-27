@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Create a content plan, review it, preview the schedule, and send it for approval.
 # Requires: curl, jq
-# Scope: mcp:write, mcp:distribute
+# Scope: mcp:read, mcp:write, mcp:distribute
 
 set -euo pipefail
 

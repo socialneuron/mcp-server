@@ -102,6 +102,8 @@ describe('content calendar project isolation', () => {
     return { promise, resolve, reject };
   }
 
+  const settle = () => new Promise(done => setTimeout(done, 0));
+
   function draft(text: string) {
     document.querySelector<HTMLButtonElement>('.add-btn')!.click();
     const caption = document.querySelector<HTMLTextAreaElement>('#modal textarea')!;
@@ -191,6 +193,87 @@ describe('content calendar project isolation', () => {
       expect(document.querySelector('#modal .error-msg')).toBeNull();
     }
   );
+
+  it.each(['successful', 'refused', 'failed'])(
+    'ignores a %s move that finishes after switching brands',
+    async outcome => {
+      const app = await openCalendar(calendar());
+      const pending = deferredResult();
+      app.callServerTool.mockReturnValueOnce(pending.promise);
+      timeInput()!.value = '09:00';
+      saveButton()!.click();
+      expect(app.callServerTool.mock.calls[0][0].arguments.project_id).toBe('project-1');
+      app.ontoolresult(calendar('project-2'));
+      if (outcome === 'successful') pending.resolve({ content: [] });
+      if (outcome === 'refused')
+        pending.resolve({ isError: true, content: [{ type: 'text', text: 'Slot taken.' }] });
+      if (outcome === 'failed') pending.reject(new Error('Stale failure'));
+      await settle();
+      expect(toast()).toBe('');
+      (document.querySelector('.post-card') as HTMLElement).click();
+      expect(timeInput()?.value).toBe('10:30');
+    }
+  );
+
+  it.each(['refused', 'failed'])(
+    'reports a %s move when the same week refreshed while it was pending',
+    async outcome => {
+      const app = await openCalendar(calendar());
+      const pending = deferredResult();
+      app.callServerTool.mockReturnValueOnce(pending.promise);
+      timeInput()!.value = '09:00';
+      saveButton()!.click();
+      app.ontoolresult(calendar());
+      if (outcome === 'refused')
+        pending.resolve({ isError: true, content: [{ type: 'text', text: 'Slot taken.' }] });
+      else pending.reject(new Error('Network'));
+      await settle();
+      expect(toast()).toContain(outcome === 'refused' ? 'Slot taken.' : 'Reschedule failed.');
+      expect(timeInput()?.value).toBe('10:30');
+    }
+  );
+
+  it.each([
+    ['still has the old time', '2099-01-06T10:30:00.000Z', '09:00'],
+    ['has a newer time', '2099-01-06T15:00:00.000Z', '15:00'],
+  ])('keeps the right time when a refresh during a move %s', async (_label, refreshed, shown) => {
+    const app = await openCalendar(calendar());
+    const pending = deferredResult();
+    app.callServerTool.mockReturnValueOnce(pending.promise);
+    timeInput()!.value = '09:00';
+    saveButton()!.click();
+    const next = calendar();
+    next.structuredContent.posts[0].scheduled_at = refreshed;
+    app.ontoolresult(next);
+    pending.resolve({ content: [] });
+    await settle();
+    expect(toast()).toContain('Rescheduled');
+    expect(timeInput()?.value).toBe(shown);
+  });
+
+  it.each([
+    ['another brand', 'project-2', ''],
+    ['the same brand', 'project-1', 'Failed to find a slot'],
+  ])('handles a slot lookup that fails after %s loads', async (_label, project, message) => {
+    const app = await openCalendar(calendar());
+    const pending = deferredResult();
+    app.callServerTool.mockReturnValueOnce(pending.promise);
+    document.querySelector<HTMLButtonElement>('.suggest-btn')!.click();
+    app.ontoolresult(calendar(project));
+    pending.reject(new Error('Network'));
+    await settle();
+    if (message) expect(toast()).toContain(message);
+    else expect(toast()).toBe('');
+  });
+
+  it('stays closed when an old filter is clicked after teardown', async () => {
+    const app = await openCalendar(calendar());
+    const filter = document.querySelector<HTMLElement>('.pill')!;
+    app.onteardown();
+    filter.click();
+    expect(document.getElementById('toolbar')?.childElementCount).toBe(0);
+    expect(document.getElementById('root')?.childElementCount).toBe(0);
+  });
 
   it.each(['newer result', 'wrong brand', 'wrong week', 'late error'])(
     'keeps the accepted calendar on refresh with %s',

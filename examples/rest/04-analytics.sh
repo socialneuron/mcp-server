@@ -21,16 +21,21 @@ call_tool() {
   echo "$response"
 }
 
+# A new account can get a plain message, such as "no data yet", in place of JSON.
+show_result() {
+  jq -r '.content[0].text | . as $text | try (fromjson | .data) catch $text'
+}
+
 echo "=== Post performance (last 30 days) ==="
 call_tool fetch_analytics '{"days": 30, "platform": "youtube", "response_format": "json"}' |
-  jq '.content[0].text | fromjson | .data'
+  show_result
 
 echo ""
 echo "=== Insights ==="
 call_tool get_performance_insights '{"days": 30, "response_format": "json"}' |
-  jq '.content[0].text | fromjson | .data'
+  show_result
 
 echo ""
 echo "=== Best posting times ==="
 call_tool get_best_posting_times '{"platform": "tiktok", "response_format": "json"}' |
-  jq '.content[0].text | fromjson | .data'
+  show_result

@@ -43,7 +43,7 @@ curl -X POST https://mcp.socialneuron.com/v1/tools/get_credit_balance \
 # Generate content
 curl -X POST https://mcp.socialneuron.com/v1/tools/generate_content \
   -H "Content-Type: application/json" \
-  -d '{"topic": "AI trends", "platforms": ["linkedin"]}' \
+  -d '{"prompt": "AI trends for small businesses", "platform": "linkedin", "content_type": "caption"}' \
   -H "Authorization: Bearer ${SOCIAL_NEURON_API_KEY}" # gitleaks:allow
 
 # Execute any tool by name

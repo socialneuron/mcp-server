@@ -52,11 +52,10 @@ const video = await sn.content.generateVideo({
   project_id: 'project_uuid',
 });
 
-const jobId = video.data.job_id ?? video.data.taskId;
-if (!jobId) throw new Error('No generation job ID returned');
+const { jobId } = video.data as { jobId: string };
 
 const completed = await sn.jobs.waitForCompletion(jobId, { maxWaitMs: 600_000 });
-console.log(completed.data.result_url ?? completed.data.resultUrl);
+console.log(completed.data.result_url);
 ```
 
 Current video model identifiers are typed in `VideoModel`, including `seedance-2-fast`, `seedance-2`, `kling-3`, `kling-3-pro`, `grok-imagine`, `veo3-fast`, and `veo3-quality`. Read the live tool schema before building a model picker because availability and pricing can change independently of the SDK package.
@@ -172,7 +171,7 @@ await sn.plans.save({
   plan: { topic: 'AI workflows', posts: [] },
 });
 
-await sn.plans.submitForApproval('plan_uuid');
+await sn.plans.submitForApproval('plan_uuid', { project_id: 'project_uuid' });
 const approvals = await sn.plans.approvals('plan_uuid', 'pending');
 
 const tools = await sn.tools.list();

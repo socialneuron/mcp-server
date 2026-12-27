@@ -74,7 +74,7 @@ curl -X POST \
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/v1/tools` | List all tools (filter: `?module=`, `?scope=`, `?q=`) |
+| GET | `/v1/tools` | List all tools, each with its `module` and `scope`. Filter the list yourself: the server has no search parameters |
 | POST | `/v1/tools/{name}` | Execute any tool by name |
 
 The tool proxy gives REST access to every MCP tool. Pass tool arguments as JSON body.

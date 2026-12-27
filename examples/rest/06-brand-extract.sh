@@ -21,13 +21,18 @@ call_tool() {
   echo "$response"
 }
 
+# A new account can get a plain message, such as "no data yet", in place of JSON.
+show_result() {
+  jq -r '.content[0].text | . as $text | try (fromjson | .data) catch $text'
+}
+
 # 1. Extract brand from website
 echo "=== Extracting brand identity ==="
 call_tool extract_brand '{"url": "https://example.com", "response_format": "json"}' |
-  jq '.content[0].text | fromjson | .data'
+  show_result
 
 # 2. Get current brand profile
 echo ""
 echo "=== Current brand profile ==="
 call_tool get_brand_profile '{"response_format": "json"}' |
-  jq '.content[0].text | fromjson | .data'
+  show_result

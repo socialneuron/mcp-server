@@ -28,12 +28,12 @@ if (result.data.status !== 'completed' || !result.data.result_url) {
 }
 console.log('Video ready:', result.data.result_url);
 
-// 3. Schedule to platforms
+// 3. Schedule to platforms. TikTok also needs platform_metadata.tiktok.privacy_status.
 const post = await sn.posts.schedule({
   job_id: jobId,
   caption: 'Morning views #sunrise #nature #timelapse',
   title: 'Sunrise Timelapse',
-  platforms: ['youtube', 'tiktok', 'instagram'],
+  platforms: ['youtube', 'instagram'],
   schedule_at: new Date(Date.now() + 3600_000).toISOString(), // 1 hour from now
 });
 

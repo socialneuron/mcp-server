@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generate a video (async) and poll until it is ready. Uses credits.
 # Requires: curl, jq
-# Scope: mcp:write
+# Scope: mcp:write, mcp:read
 
 set -euo pipefail
 

@@ -184,8 +184,9 @@ function applyHostContext(context: HostContextLike | undefined) {
 
 const app = new App({ name: 'Content Calendar', version: '0.5.0' });
 let disposed = false;
-// A new result supersedes pending reads and moves, even when a user
-// switches away and back. A draft keeps its identity across same-week reads.
+// A new result supersedes a pending calendar read, even when a user switches
+// away and back. Drafts, moves and slot lookups outlive a refresh of the same
+// week, so the user still sees how they ended. clearInteractions retires them.
 let revision = 0;
 let draggingPostId: string | null = null;
 let movesPending = new Set<string>();
@@ -571,7 +572,7 @@ function renderRescheduleControl(post: ScheduledPost): HTMLElement | null {
 
 async function suggestNextSlot(platforms: string[]) {
   if (!state.canSchedule) return;
-  const started = revision;
+  const view = movesPending;
   try {
     const result = await app.callServerTool({
       name: 'find_next_slots',
@@ -583,7 +584,7 @@ async function suggestNextSlot(platforms: string[]) {
       },
     });
 
-    if (started !== revision) return;
+    if (view !== movesPending) return;
     if (isScopeDenied(result)) {
       showError(
         'Finding slots requires the mcp:read scope. Check access at socialneuron.com/developers.'
@@ -628,7 +629,7 @@ async function suggestNextSlot(platforms: string[]) {
     renderCalendar();
     showToast(`Suggested ${slot.platform} slot: ${utcLabel(instant)}`);
   } catch {
-    if (started === revision) showError('Failed to find a slot. Please retry.');
+    if (view === movesPending) showError('Failed to find a slot. Please retry.');
   }
 }
 
@@ -696,7 +697,6 @@ async function reschedulePost(post: ScheduledPost, oldScheduledAt: string, newSc
   const pending = movesPending;
   if (!state.canSchedule || !state.posts.includes(post) || pending.has(postId)) return;
   pending.add(postId);
-  const started = revision;
   post.scheduled_at = newScheduledAt;
   renderCalendar();
   renderDrilldown();
@@ -711,9 +711,9 @@ async function reschedulePost(post: ScheduledPost, oldScheduledAt: string, newSc
         expected_scheduled_at: oldScheduledAt,
       },
     });
-    if (started !== revision) return;
+    if (pending !== movesPending) return;
     if (isScopeDenied(result)) {
-      revertPost(postId, oldScheduledAt);
+      revertPost(post, oldScheduledAt);
       showError(
         'Rescheduling requires the mcp:distribute scope. Check access at socialneuron.com/developers.'
       );
@@ -721,23 +721,30 @@ async function reschedulePost(post: ScheduledPost, oldScheduledAt: string, newSc
     }
     if ((result as { isError?: boolean }).isError) {
       const text = result.content?.find(c => c.type === 'text')?.text ?? 'Reschedule failed.';
-      revertPost(postId, oldScheduledAt);
+      revertPost(post, oldScheduledAt);
       showError(text);
       return;
     }
+    // A refresh that was read before the move landed still has the old time.
+    const current = state.posts.find(p => p.id === postId);
+    if (current && current !== post && current.scheduled_at === oldScheduledAt) {
+      current.scheduled_at = newScheduledAt;
+      renderCalendar();
+      renderDrilldown();
+    }
     showToast(`Rescheduled to ${utcLabel(newScheduledAt)}.`);
   } catch {
-    if (started !== revision) return;
-    revertPost(postId, oldScheduledAt);
+    if (pending !== movesPending) return;
+    revertPost(post, oldScheduledAt);
     showError('Reschedule failed. Please refresh and retry.');
   } finally {
     pending.delete(postId);
   }
 }
 
-function revertPost(postId: string, oldScheduledAt: string | null) {
-  const post = state.posts.find(p => p.id === postId);
-  if (!post) return;
+function revertPost(post: ScheduledPost, oldScheduledAt: string | null) {
+  // After a refresh the calendar already shows the server's time for this post.
+  if (!state.posts.includes(post)) return;
   post.scheduled_at = oldScheduledAt;
   renderCalendar();
   renderDrilldown();
@@ -1024,6 +1031,7 @@ async function refreshCalendar() {
 }
 
 function renderAll() {
+  if (disposed) return;
   renderToolbar();
   renderCalendar();
   renderDrilldown();

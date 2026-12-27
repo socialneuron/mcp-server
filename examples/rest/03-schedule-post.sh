@@ -21,6 +21,7 @@ call_tool() {
   echo "$response"
 }
 
+# TikTok also needs platform_metadata.tiktok.privacy_status, so it is left out here.
 # Schedule for 24 hours from now. Leave schedule_at out to publish at once.
 SCHEDULE_AT=$(jq -nr 'now + 86400 | todate')
 
@@ -29,7 +30,7 @@ call_tool schedule_post "$(jq -n --arg at "$SCHEDULE_AT" '{
   media_type: "VIDEO",
   caption: "5 productivity tips that changed my life #productivity #remotework",
   title: "5 Game-Changing Productivity Tips",
-  platforms: ["youtube", "tiktok", "instagram"],
+  platforms: ["youtube", "instagram"],
   schedule_at: $at,
   response_format: "json"
 }')" | jq '.content[0].text | fromjson | .data'

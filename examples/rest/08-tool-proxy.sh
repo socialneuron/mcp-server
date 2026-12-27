@@ -23,16 +23,17 @@ call_tool() {
 
 # 1. List available tools
 echo "=== Available tools ==="
-curl -sS "$BASE/tools" -H "Authorization: Bearer $API_KEY" | jq '.tools | length'
+TOOLS=$(curl -sS --fail-with-body "$BASE/tools" -H "Authorization: Bearer $API_KEY")
+echo "$TOOLS" | jq '.tools | length'
 
-# 2. Filter tools by module, scope or keyword
+# 2. Filter the list by module, scope or keyword. The server always returns every tool.
 echo ""
 echo "=== Content tools ==="
-curl -sS "$BASE/tools?module=content" -H "Authorization: Bearer $API_KEY" | jq -r '.tools[].name'
+echo "$TOOLS" | jq -r '.tools[] | select(.module == "content") | .name'
 
 echo ""
 echo "=== Tools that mention brand ==="
-curl -sS "$BASE/tools?q=brand" -H "Authorization: Bearer $API_KEY" | jq -r '.tools[].name'
+echo "$TOOLS" | jq -r '.tools[] | select("\(.name) \(.description)" | test("brand"; "i")) | .name'
 
 # 3. Execute a tool
 echo ""
