@@ -2,6 +2,15 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 4.0.4 - 2026-12-28
+
+### Fixed
+
+- Plugin and server instructions: honor chat-only, no-files and no-tools requests across all 15 plugin skills and server instructions — skip tool calls even when OAuth is active.
+- Analytics: add bounded First-Look sample mode so onboarding summaries read a capped slice of recent posts without unsolicited refreshes or jobs.
+- Plugin and marketplace manifests: update README data-use guidance and align publisher legal name to Cosmocodex Ltd.
+- CLI guides and examples: align documented commands, required YouTube `--title`, required environment variables, and OAuth refresh ordering with the CLI, with contract tests.
+
 ## 4.0.3 - 2026-12-27
 
 ### Fixed
