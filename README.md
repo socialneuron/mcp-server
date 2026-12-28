@@ -238,8 +238,13 @@ socialneuron-mcp sn credits
 # Agent-native CLI v2
 socialneuron-mcp sn tools [--module ideation] [--scope mcp:write]  # List/filter available tools
 socialneuron-mcp sn info                                            # Version, auth, credits, tool count
-socialneuron-mcp sn plan list|view|approve                          # Content plan management
-socialneuron-mcp sn preset list|show|save|delete                    # Platform presets (6 built-in)
+socialneuron-mcp sn plan list                                       # Content plans
+socialneuron-mcp sn plan view --plan-id <id>
+socialneuron-mcp sn plan approve --plan-id <id>
+socialneuron-mcp sn preset list                                     # Platform presets (6 built-in)
+socialneuron-mcp sn preset show --name <name>
+socialneuron-mcp sn preset save --name <name> --platform <name> --max-length <n>
+socialneuron-mcp sn preset delete --name <name>
 
 # Interactive REPL
 socialneuron-mcp repl
