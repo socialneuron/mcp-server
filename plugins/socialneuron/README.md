@@ -1,6 +1,6 @@
 # Social Neuron
 
-Version **4.0.3**
+Version **4.0.4**
 
 Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling. For chat-only, no-files or no-tools requests, skip all tools even with OAuth. Use only brand facts provided in chat. With permitted reads and sample support, First-Look considers at most three stored posts. It cannot establish account-wide performance.
 

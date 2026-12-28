@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.0.4]
+
+- Honor chat-only, no-files and no-tools requests across all 15 plugin skills, rules and server instructions — skip tool calls even when OAuth is active.
+- Add bounded First-Look analytics sample mode (last 30 days, up to 20 posts, with at most 3 stored posts summarized).
+- Update README data-use guidance and align publisher legal name to Cosmocodex Ltd across all plugin and marketplace manifests.
+
 ## [4.0.3]
 
 - Match the server package version. Skills, rules, permissions and the server address are unchanged.
