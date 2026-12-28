@@ -38,13 +38,13 @@ Credentials are stored in your OS keychain (macOS Keychain, Linux secret-tool).
 
 ## Commands
 
-All subcommands use the `sn` prefix:
+Every command below starts with `sn`. Run it through the installed binary, for example `socialneuron-mcp sn system credits`, or with `npx @socialneuron/mcp-server sn system credits`. YouTube posts need a `--title`.
 
 ### Content
 
 ```bash
-# End-to-end content workflow
-sn content e2e --media-url <url> --caption <text> --platforms instagram,youtube --confirm
+# Check the settings, accounts and text, then publish if they all pass
+sn content e2e --media-url <url> --title <text> --caption <text> --platforms instagram,youtube --confirm
 
 # Publish content
 sn publish --media-url <url> --caption <text> --platforms <list> --confirm
@@ -52,6 +52,15 @@ sn publish --media-url <url> --caption <text> --platforms <list> --confirm
 # Quality check before publishing
 sn content quality-check --caption <text> --platforms instagram
 ```
+
+`sn content e2e` needs two settings, and `sn account preflight` needs all four:
+
+| Environment variable | Value |
+|---|---|
+| `SOCIALNEURON_PRIVACY_POLICY_URL` | Your privacy policy's `https` address |
+| `SOCIALNEURON_TERMS_URL` | Your terms' `https` address |
+| `SOCIALNEURON_MAX_CREDITS_PER_RUN` | A positive number (`preflight` only) |
+| `SOCIALNEURON_MAX_ASSETS_PER_RUN` | A positive number (`preflight` only) |
 
 ### Analytics
 
@@ -140,28 +149,29 @@ on:
 jobs:
   report:
     runs-on: ubuntu-latest
+    env:
+      SOCIALNEURON_API_KEY: ${{ secrets.SN_API_KEY }}
     steps:
-      - run: npx @socialneuron/mcp-server login --paste <<< "${{ secrets.SN_API_KEY }}"
-      - run: npx @socialneuron/mcp-server sn analytics loop --json > report.json
-      - run: npx @socialneuron/mcp-server sn system credits --json >> report.json
+      - run: npx @socialneuron/mcp-server sn analytics loop --json > growth-loop.json
+      - run: npx @socialneuron/mcp-server sn system credits --json > credits.json
 ```
 
 ## Common Workflows
 
-### Generate, Check, Publish
+### Check, Then Publish
 
 ```bash
-# 1. Generate content
-sn content e2e \
-  --media-url "https://r2.socialneuron.com/..." \
-  --caption "New product launch!" \
-  --platforms instagram,youtube \
-  --dry-run
+# 1. Check the text. It exits with an error if the score is below 26 out of 35 or one category is too weak.
+sn content quality-check \
+  --title "Plan a week of posts in 30 minutes" \
+  --caption "How we plan a week of posts in 30 minutes: our workflow, step by step. Save it for your next planning session." \
+  --platforms instagram,youtube
 
-# 2. Review output, then publish
-sn content e2e \
-  --media-url "https://r2.socialneuron.com/..." \
-  --caption "New product launch!" \
+# 2. Publish the same text
+sn content publish \
+  --media-url "https://example.com/my-video.mp4" \
+  --title "Plan a week of posts in 30 minutes" \
+  --caption "How we plan a week of posts in 30 minutes: our workflow, step by step. Save it for your next planning session." \
   --platforms instagram,youtube \
   --confirm
 ```
