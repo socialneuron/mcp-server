@@ -143,7 +143,11 @@ describe('First-Look package contract', () => {
     for (const file of [...skills, 'rules/socialneuron.mdc']) {
       const body = read(file).split('---\n').slice(2).join('---\n');
       const first = body.trim().split('\n\n')[1];
-      expect(first, file).toMatch(/Chat-only or no files overrides all steps/);
+      expect(first, file).toMatch(
+        /^If the person asks for chat-only, no files or no tools, or declines sign-in, that overrides all steps/
+      );
+      expect(first, file).toContain('Otherwise use tools as below');
+      expect(body, file).not.toContain('Chat-only or no files overrides');
       expect(first, file).toContain('use no tools');
       expect(first, file).toContain('even with OAuth');
       expect(first, file).toContain('Never open offloaded results');
@@ -160,6 +164,12 @@ describe('First-Look package contract', () => {
     expect(skill).toContain('even without analytics');
     expect(skill).toContain('Preserve measured zeros even if reach is missing');
     expect(skill).toContain('Never retry through another tool, skill or card');
+  });
+
+  it('states that Social Neuron does not train AI models on user content', () => {
+    expect(read('README.md')).toContain(
+      'Social Neuron does not use your content to train AI models.'
+    );
   });
 
   it('rejects chat-only delegation and credential echoes in the analyst', () => {

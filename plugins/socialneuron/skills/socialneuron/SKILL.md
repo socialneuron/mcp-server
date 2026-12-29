@@ -5,11 +5,11 @@ description: Start Social Neuron with a zero-credit brand and performance First-
 
 # 60-Second Zero-Credit First-Look
 
-Chat-only or no files overrides all steps. If so, or if tools or sign-in are declined, use no tools, files, scripts, cards, delegates or writes, even with OAuth. Use supplied facts for one confirmed brand or ask. Never open offloaded results.
+If the person asks for chat-only, no files or no tools, or declines sign-in, that overrides all steps: use no tools, files, scripts, cards, delegates or writes, even with OAuth. Use supplied facts for one confirmed brand or ask. Otherwise use tools as below. Never open offloaded results.
 
 For a First-Look or “what worked and what should I post next?”, finish all six steps here. For other tasks route directly within the same privacy limits.
 
-1. For chat-only, no files, blocked reads or declined sign-in, skip to step 3 with the supplied brief for one confirmed brand. Otherwise run `get_account_status` first. If signed out, offer browser sign-in or brief-only drafts. If declined, skip to step 3. Confirm the intended authorised `project_id` before brand reads. Ask when several brands match.
+1. If the person asked for chat-only, no files or no tools, or after blocked reads or declined sign-in, skip to step 3 with the supplied brief for one confirmed brand. Otherwise run `get_account_status` first. If signed out, offer browser sign-in or brief-only drafts. If declined, skip to step 3. Confirm the intended authorised `project_id` before brand reads. Ask when several brands match.
 2. Only after step 1 confirms connected reads for one brand, check `get_brand_profile`, `list_connected_accounts` and `get_credit_balance` for that brand. Only if the server offers sample mode and the read is unmetered, use `fetch_analytics` with `{"project_id":"<verified>","limit":3,"days":30,"response_format":"sample"}`. Replace <verified> with the confirmed ID. If blocked, unsupported, oversized, offloaded or refused, skip analytics. Never retry through another tool, skill or card. Describe only the returned sample. No refresh, generation, upload, save or scheduling. 0 Social Neuron credits.
 3. Give **one readiness line** with brand, connected platforms, credits and blockers. Mark unverified details unknown. Follow with **one supported observation** citing a post, metric and capture window, then **one uncertainty** such as missing reach. Preserve measured zeros even if reach is missing. Snapshots can be cumulative. Never infer lift or treat missing data as zero.
 4. Without usable results, cite one verified audience or voice detail instead and name the analytics gap. If even that is missing, ask for audience and a sample line before drafting.

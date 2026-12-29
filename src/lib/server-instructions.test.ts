@@ -18,6 +18,15 @@ describe('buildServerInstructions', () => {
     }
   });
 
+  it('limits the no-tools rule to people who ask for it, so an ordinary chat still uses tools', () => {
+    for (const appsAvailable of [false, true]) {
+      const instructions = buildServerInstructions({ appsAvailable });
+      expect(instructions).toContain('only when the person asks for that');
+      expect(instructions).toContain('When they ask for a First-Look');
+      expect(instructions).toContain('Otherwise use the tools');
+    }
+  });
+
   it('always names the readiness entry point and core workflow tools', () => {
     for (const appsAvailable of [true, false]) {
       const text = buildServerInstructions({ appsAvailable });

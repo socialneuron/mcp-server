@@ -5,7 +5,7 @@ alwaysApply: false
 
 # Social Neuron
 
-Chat-only or no files overrides all steps. If so, or if tools or sign-in are declined, use no tools, files, scripts, cards, delegates or writes, even with OAuth. Use supplied facts for one confirmed brand or ask. Never open offloaded results.
+If the person asks for chat-only, no files or no tools, or declines sign-in, that overrides all steps: use no tools, files, scripts, cards, delegates or writes, even with OAuth. Use supplied facts for one confirmed brand or ask. Otherwise use tools as below. Never open offloaded results.
 
 ## 1. Verify access and brand
 
