@@ -111,7 +111,7 @@
     "@types/node": "26.6.11",
     "esbuild": "^0.28.1",
     "happy-dom": "21.0.4",
-    "playwright": "1.65.2",
+    "playwright": "1.66.0",
     "semver": "7.8.6",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
