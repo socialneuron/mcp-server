@@ -1,5 +1,9 @@
 # Changelog
 
+## [4.1.0]
+
+- Version aligned with the npm package. No change to the plugin itself.
+
 ## [4.0.6]
 
 - Version aligned with the npm package. No change to the plugin itself.
