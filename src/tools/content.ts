@@ -113,7 +113,11 @@ const DEFAULT_VIDEO_AUDIO_MODELS = new Set([
 ]);
 
 const VIDEO_REFERENCE_IMAGE_LIMITS: Partial<Record<(typeof VIDEO_MODEL_ENUM)[number], number>> = {
+  'seedance-2': 10,
+  'seedance-2-fast': 10,
   'seedance-2.5': 30,
+  'gemini-omni-video': 7,
+  'veo3-lite': 3,
   'muse-2': 20,
   'seedance-2.6-flash': 10,
   'seedance-2.6': 30,
@@ -295,6 +299,43 @@ export function registerContentTools(server: McpServer): void {
               };
             }
           }
+        }
+
+        // Keyframe contract: end_frame_url requires image_url and a keyframe-capable model.
+        const END_FRAME_SUPPORTED_MODELS = new Set<string>([
+          'kling-3',
+          'kling-3-pro',
+          'veo3-lite',
+          'hailuo-02-standard',
+          'seedance-2.6',
+          'seedance-2.6-flash',
+          'grok-imagine-1.5',
+          'wan-3.0',
+          'minimax-h3',
+        ]);
+        const hasImageUrl = typeof image_url === 'string' && image_url.trim().length > 0;
+        const hasEndFrameUrl = typeof end_frame_url === 'string' && end_frame_url.trim().length > 0;
+        if (hasEndFrameUrl && !hasImageUrl) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'end_frame_url requires image_url. Provide both image_url (start frame) and end_frame_url (end frame), or omit end_frame_url.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        if (hasEndFrameUrl && !END_FRAME_SUPPORTED_MODELS.has(model)) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `${model} does not support end_frame_url (start-to-end keyframes). Supported models: ${[...END_FRAME_SUPPORTED_MODELS].join(', ')}.`,
+              },
+            ],
+            isError: true,
+          };
         }
 
         const projectResolution = await resolveProjectStrict(project_id);

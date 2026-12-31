@@ -440,6 +440,34 @@ describe('content tools', () => {
       expect(callBody.enableAudio).toBe(true);
     });
 
+    it.each([
+      [
+        'seedance-2.6 end_frame_url without image_url',
+        { model: 'seedance-2.6', end_frame_url: 'https://cdn.example.com/end.png' },
+        /requires image_url/i,
+      ],
+      [
+        'wan-3.0 end_frame_url without image_url',
+        { model: 'wan-3.0', end_frame_url: 'https://cdn.example.com/end.png' },
+        /requires image_url/i,
+      ],
+      [
+        'muse-2 with start and end frames',
+        {
+          model: 'muse-2',
+          image_url: 'https://cdn.example.com/start.png',
+          end_frame_url: 'https://cdn.example.com/end.png',
+        },
+        /does not support end_frame_url/i,
+      ],
+    ])('rejects %s before upstream dispatch', async (_label, extra, expected) => {
+      const handler = server.getHandler('generate_video')!;
+      const res = await handler({ prompt: 'frame transition', ...extra });
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toMatch(expected);
+      expect(mockCallEdge).not.toHaveBeenCalled();
+    });
+
     // 2026-09-15 P0 plumbing (agent-storyboard long-form video plan, step 1 —
     // internal audit notes; this tree is published, so no private-repo path is
     // named here). The prompt cap was 2500 chars and there was no
