@@ -562,19 +562,27 @@ export async function deleteApiKey(): Promise<void> {
       keychainError = error;
     }
   } else if (os === 'linux') {
-    linuxSecretDelete('api-key');
+    if (!linuxSecretDelete('api-key') && linuxSecretRead('api-key')) {
+      keychainError = new Error('Unable to clear credential in Linux keyring.');
+    }
   }
 
-  // Also clean file fallback
+  // Also clean file fallback. Always remove any usable file API key even when
+  // OS keychain cleanup failed, but preserve signInKeyHash on keychain failure
+  // so a retried logout can still recognize and revoke a sign-in key left there.
   const creds = readCredentialsFile();
-  if (creds.apiKey || creds.signInKeyHash) {
-    delete creds.apiKey;
-    delete creds.signInKeyHash;
+  const removeApiKey = creds.apiKey !== undefined;
+  const removeSignInMark = !keychainError && creds.signInKeyHash !== undefined;
+  if (removeApiKey || removeSignInMark) {
+    if (removeApiKey) delete creds.apiKey;
+    if (removeSignInMark) delete creds.signInKeyHash;
     if (Object.keys(creds).length === 0) {
       try {
         unlinkSync(CREDENTIALS_FILE);
-      } catch {
-        /* ignore */
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          writeCredentialsFile(creds);
+        }
       }
     } else {
       writeCredentialsFile(creds);

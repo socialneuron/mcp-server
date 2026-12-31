@@ -5,7 +5,11 @@ import { join } from 'node:path';
 
 const { TEST_HOME, keyStore } = vi.hoisted(() => ({
   // null: no key store on this machine, so the credentials file is used.
-  keyStore: { items: null as Record<string, string> | null, refusesNewKeys: false },
+  keyStore: {
+    items: null as Record<string, string> | null,
+    refusesNewKeys: false,
+    refusesClear: false,
+  },
   TEST_HOME: `${process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? '/tmp'}/social-neuron-sign-in-key-test-${process.pid}`,
 }));
 
@@ -25,6 +29,7 @@ vi.mock('node:child_process', () => ({
       if (!items[name]) throw new Error('not found');
       return items[name];
     } else {
+      if (keyStore.refusesClear) throw new Error('clear refused');
       delete items[name];
     }
     return '';
@@ -76,6 +81,7 @@ describe('the key a sign-in made', () => {
     rmSync(TEST_HOME, { recursive: true, force: true });
     keyStore.items = null;
     keyStore.refusesNewKeys = false;
+    keyStore.refusesClear = false;
     vi.stubEnv('SOCIALNEURON_API_KEY', '');
     // The real address reader, pointed at a stand-in.
     vi.stubEnv('SOCIALNEURON_SUPABASE_URL', 'https://example.invalid');
@@ -260,5 +266,48 @@ describe('the key a sign-in made', () => {
       chmodSync(configDir, 0o700);
       chmodSync(credsFile, 0o600);
     }
+  });
+
+  it('does not leave a file key loadable when unlink is blocked by a read-only directory', async () => {
+    await saveApiKey(FIRST, { fromSignIn: true });
+    chmodSync(configDir, 0o500);
+    try {
+      await deleteApiKey();
+      await expect(loadApiKey()).resolves.toBeNull();
+      await expect(loadSignInKey()).resolves.toBeNull();
+    } finally {
+      chmodSync(configDir, 0o700);
+      if (existsSync(credsFile)) chmodSync(credsFile, 0o600);
+    }
+  });
+
+  it('rejects logout and keeps the sign-in marker for retry when Linux keyring deletion fails', async () => {
+    keyStore.items = {};
+    await saveApiKey(FIRST, { fromSignIn: true });
+    keyStore.refusesClear = true;
+    fetchMock.mockRejectedValueOnce(new Error('offline'));
+
+    await expect(runLogoutCommand({ json: true })).rejects.toThrow(
+      /Unable to clear credential in Linux keyring/
+    );
+    await expect(loadApiKey()).resolves.toBe(FIRST);
+    await expect(loadSignInKey()).resolves.toBe(FIRST);
+
+    keyStore.refusesClear = false;
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValue(reply(200, { valid: true, success: true }));
+    await runLogoutCommand();
+
+    const revokeCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes('action=revoke-by-token')
+    );
+    expect(revokeCalls).toHaveLength(1);
+    expect(revokeCalls[0][0]).toBe(
+      'https://example.invalid/functions/v1/mcp-auth?action=revoke-by-token'
+    );
+    expect(JSON.parse(revokeCalls[0][1].body)).toEqual({ token: FIRST });
+    await expect(loadApiKey()).resolves.toBeNull();
+    await expect(loadSignInKey()).resolves.toBeNull();
+    expect(existsSync(credsFile)).toBe(false);
   });
 });
