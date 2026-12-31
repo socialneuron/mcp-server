@@ -1,5 +1,9 @@
 # Changelog
 
+## [4.0.6]
+
+- Version aligned with the npm package. No change to the plugin itself.
+
 ## [4.0.5]
 
 - Skip tools for chat-only, no-files or no-tools only when the person asks for that. Having no attached files does not switch tools off.

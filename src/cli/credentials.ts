@@ -9,6 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   closeSync,
   constants,
@@ -69,7 +70,11 @@ function loadNativeKeyring(): Promise<NativeKeyringModule | null> {
 interface CredentialsFile {
   apiKey?: string;
   supabaseUrl?: string;
+  /** Fingerprint of the stored key when this CLI's own sign-in made it; absent for a pasted key. */
+  signInKeyHash?: string;
 }
+
+const keyFingerprint = (key: string): string => createHash('sha256').update(key).digest('hex');
 
 function assertSafeCredentialPaths(): void {
   if (platform() === 'win32') return;
@@ -385,7 +390,21 @@ export async function loadApiKey(): Promise<string | null> {
   // 1. Env var (highest priority, for CI)
   const envKey = process.env.SOCIALNEURON_API_KEY;
   if (envKey) return envKey;
+  return loadStoredApiKey();
+}
 
+/**
+ * The stored key, only if this CLI's own sign-in made it. A pasted key may be in use elsewhere and an
+ * environment key belongs to whoever set it, so neither may be revoked by signing out here.
+ */
+export async function loadSignInKey(): Promise<string | null> {
+  const { signInKeyHash } = readCredentialsFile();
+  if (!signInKeyHash) return null;
+  const key = await loadStoredApiKey();
+  return key && keyFingerprint(key) === signInKeyHash ? key : null;
+}
+
+async function loadStoredApiKey(): Promise<string | null> {
   const os = platform();
 
   // 2. OS keychain
@@ -409,9 +428,26 @@ export async function loadApiKey(): Promise<string | null> {
 }
 
 /**
- * Save the API key. Stores in OS keychain, falls back to file.
+ * Remember, or forget, that this CLI's own sign-in made the stored key. The key itself is already
+ * stored, so a file that cannot be used costs only the mark: signing out then leaves the key active.
  */
-export async function saveApiKey(key: string): Promise<void> {
+function markSignInKey(signInKeyHash: string | undefined): void {
+  try {
+    const creds = readCredentialsFile();
+    if (creds.signInKeyHash === signInKeyHash) return;
+    if (signInKeyHash) creds.signInKeyHash = signInKeyHash;
+    else delete creds.signInKeyHash;
+    writeCredentialsFile(creds);
+  } catch {
+    // An old mark is harmless: it names one key by its fingerprint and matches no other.
+  }
+}
+
+/**
+ * Save the API key. Stores in OS keychain, falls back to file. Pass `fromSignIn` only for a key this
+ * CLI's sign-in just made: signing out revokes it.
+ */
+export async function saveApiKey(key: string, options?: { fromSignIn?: boolean }): Promise<void> {
   const os = platform();
   let saved = false;
   let fallbackCredentials: CredentialsFile | undefined;
@@ -448,6 +484,8 @@ export async function saveApiKey(key: string): Promise<void> {
       console.error('[MCP] API key stored in file (keychain unavailable).');
     }
   }
+
+  markSignInKey(options?.fromSignIn ? keyFingerprint(key) : undefined);
 }
 
 /**
@@ -472,8 +510,9 @@ export async function deleteApiKey(): Promise<void> {
 
   // Also clean file fallback
   const creds = readCredentialsFile();
-  if (creds.apiKey) {
+  if (creds.apiKey || creds.signInKeyHash) {
     delete creds.apiKey;
+    delete creds.signInKeyHash;
     if (Object.keys(creds).length === 0) {
       try {
         unlinkSync(CREDENTIALS_FILE);

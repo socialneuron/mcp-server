@@ -5,16 +5,22 @@
  *   login          - Browser-based OAuth flow (default)
  *   login --paste  - Paste an existing API key
  *   login --device - Device code flow for headless/SSH environments
- *   logout         - Revoke key and clear credentials
+ *   logout         - Revoke the key this CLI's sign-in made and clear credentials
  *   whoami         - Display current auth info
  *   health         - Check connectivity, key validity, credits
  */
 
 import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
-import { saveApiKey, loadApiKey, deleteApiKey, saveSupabaseUrl } from './credentials.js';
-import { runSetup, getAppBaseUrl } from './setup.js';
-import { validateApiKey } from '../auth/api-keys.js';
+import {
+  saveApiKey,
+  loadApiKey,
+  loadSignInKey,
+  deleteApiKey,
+  saveSupabaseUrl,
+} from './credentials.js';
+import { runSetup, getAppBaseUrl, saveNewSignInKey } from './setup.js';
+import { revokeApiKey, validateApiKey } from '../auth/api-keys.js';
 import { getSupabaseUrl } from '../lib/supabase.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -202,7 +208,7 @@ async function runLoginDevice(): Promise<void> {
       if (pollData.api_key) {
         // Key received — save is critical, but never print the bearer token to logs.
         try {
-          await saveApiKey(pollData.api_key);
+          await saveNewSignInKey(pollData.api_key);
         } catch (saveErr) {
           console.error('');
           console.error('  Warning: Could not save API key securely.');
@@ -294,8 +300,22 @@ export async function runLogoutCommand(options?: { json?: boolean }): Promise<vo
     // A keyring read failure must not prevent deletion from being attempted.
   }
 
-  if (apiKey) {
-    // Try to revoke the key server-side
+  // Revoke first, while the key is still readable. A key this CLI's sign-in made is of no use once it is
+  // cleared here, but would go on counting toward the plan's number of keys for up to 90 days.
+  const signInKey = await loadSignInKey().catch(() => null);
+  const keyRevoked = signInKey ? await revokeApiKey(signInKey) : false;
+
+  if (signInKey && !asJson) {
+    if (keyRevoked) {
+      console.error('  Your sign-in key was revoked.');
+    } else {
+      console.error(
+        '  Your sign-in key could not be revoked, so it still counts toward your plan.'
+      );
+      console.error('  Revoke it at https://www.socialneuron.com/settings/developer');
+    }
+  } else if (apiKey) {
+    // A pasted or environment key may be in use elsewhere: say where to revoke it.
     try {
       const validation = await validateApiKey(apiKey);
       if (validation.valid && !asJson) {
@@ -320,8 +340,16 @@ export async function runLogoutCommand(options?: { json?: boolean }): Promise<vo
 
   if (asJson) {
     process.stdout.write(
-      JSON.stringify({ ok: true, message: 'Credentials removed', schema_version: '1' }, null, 2) +
-        '\n'
+      JSON.stringify(
+        {
+          ok: true,
+          message: 'Credentials removed',
+          key_revoked: keyRevoked,
+          schema_version: '1',
+        },
+        null,
+        2
+      ) + '\n'
     );
   } else {
     console.error('  Credentials cleared locally.');

@@ -79,7 +79,14 @@ vi.mock('@napi-rs/keyring', () => ({
   },
 }));
 
-import { deleteApiKey, loadApiKey, loadSupabaseUrl, saveApiKey, saveSupabaseUrl } from './credentials.js';
+import {
+  deleteApiKey,
+  loadApiKey,
+  loadSignInKey,
+  loadSupabaseUrl,
+  saveApiKey,
+  saveSupabaseUrl,
+} from './credentials.js';
 
 describe('macOS Keychain credential security', () => {
   beforeEach(() => {
@@ -107,6 +114,37 @@ describe('macOS Keychain credential security', () => {
     expect(keyringConstructor).toHaveBeenCalledWith('socialneuron-api-key', 'socialneuron');
     expect(keyringSetPassword).toHaveBeenCalledWith(apiKey);
     expect(execFileSync).not.toHaveBeenCalled();
+  });
+
+  it('remembers a sign-in key by its fingerprint, never by the key itself', async () => {
+    const apiKey = 'snk_test_sign_in_key_that_stays_in_keychain';
+    keyringGetPassword.mockReturnValue(apiKey);
+
+    await saveApiKey(apiKey, { fromSignIn: true });
+
+    expect(readFileSync(TEST_CREDENTIALS_FILE, 'utf8')).not.toContain(apiKey);
+    await expect(loadSignInKey()).resolves.toBe(apiKey);
+
+    await saveApiKey(apiKey);
+    await expect(loadSignInKey()).resolves.toBeNull();
+  });
+
+  it('does not take another key in the Keychain for its own', async () => {
+    await saveApiKey('snk_test_own_sign_in', { fromSignIn: true });
+    keyringGetPassword.mockReturnValue('snk_test_someone_elses');
+
+    await expect(loadSignInKey()).resolves.toBeNull();
+  });
+
+  it('keeps a sign-in when only the note about it cannot be written', async () => {
+    mkdirSync(TEST_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(`${TEST_HOME}/elsewhere.json`, '{}');
+    symlinkSync(`${TEST_HOME}/elsewhere.json`, TEST_CREDENTIALS_FILE);
+
+    await expect(saveApiKey('snk_test_sign_in', { fromSignIn: true })).resolves.toBeUndefined();
+
+    expect(keyringSetPassword).toHaveBeenCalledWith('snk_test_sign_in');
+    expect(readFileSync(`${TEST_HOME}/elsewhere.json`, 'utf8')).toBe('{}');
   });
 
   it('reads through the native Keychain API without invoking a subprocess', async () => {

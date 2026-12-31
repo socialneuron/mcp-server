@@ -219,7 +219,7 @@ These commands run directly in your terminal — no AI agent needed. Useful for 
 ```bash
 # Auth
 socialneuron-mcp login [--device|--paste]
-socialneuron-mcp logout
+socialneuron-mcp logout              # also revokes the key that login or setup made
 
 # Deterministic CLI (no LLM)
 socialneuron-mcp sn publish --media-url <url> --caption <text> --platforms <list> --confirm

@@ -34,6 +34,37 @@ export interface ValidateApiKeyResult {
   retryable?: boolean;
 }
 
+/**
+ * Revoke a key by presenting it (mcp-auth `revoke-by-token`). True when the server confirmed; false when
+ * it could not be reached or refused, so the key may still work and still count toward the plan.
+ */
+export async function revokeApiKey(apiKey: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    // Inside the try: an unusable address throws, and that must not stop a sign-out.
+    const supabaseUrl = getSupabaseUrl();
+    const anonKey = getSupabasePublicKey(supabaseUrl);
+    if (!anonKey) return false;
+    // Sending the stored key to the fixed first-party auth endpoint is how it is revoked.
+    // codeql[js/file-access-to-http]
+    const response = await fetch(`${supabaseUrl}/functions/v1/mcp-auth?action=revoke-by-token`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json', apikey: anonKey },
+      body: JSON.stringify({ token: apiKey }),
+      signal: controller.signal,
+    });
+    if (!response.ok) return false;
+    const body = (await response.json()) as { success?: unknown } | null;
+    return body?.success === true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const VALIDATE_MAX_RETRIES = 2; // 3 attempts total
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 

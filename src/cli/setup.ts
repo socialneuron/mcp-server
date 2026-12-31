@@ -20,7 +20,8 @@ import {
 import { homedir, platform } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { saveApiKey, saveSupabaseUrl, deleteApiKey } from './credentials.js';
+import { loadSignInKey, saveApiKey, saveSupabaseUrl, deleteApiKey } from './credentials.js';
+import { revokeApiKey } from '../auth/api-keys.js';
 import { getSupabaseUrl } from '../lib/supabase.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -356,7 +357,7 @@ export async function runSetup(): Promise<void> {
 
   // Store credentials
   const apiKey = result.apiKey;
-  await saveApiKey(apiKey);
+  await saveNewSignInKey(apiKey);
 
   const supabaseUrl = getSupabaseUrl();
   await saveSupabaseUrl(supabaseUrl);
@@ -388,6 +389,24 @@ export async function runSetup(): Promise<void> {
   console.error('');
   console.error('  Setup complete!');
   console.error('');
+}
+
+/**
+ * Store the key a sign-in just made, then revoke the one an earlier sign-in here left behind: nothing
+ * can read it any more, but it would go on counting toward the plan's number of keys. Only when the new
+ * key is the one read back: a key store that refuses it can still hold, and return, the previous key.
+ */
+export async function saveNewSignInKey(apiKey: string): Promise<void> {
+  const previous = await loadSignInKey().catch(() => null);
+  await saveApiKey(apiKey, { fromSignIn: true });
+  if (!previous || previous === apiKey) return;
+  const inUse = await loadSignInKey().catch(() => null);
+  if (inUse !== apiKey || !(await revokeApiKey(previous))) {
+    console.error(
+      '  The key from your last sign-in could not be revoked and still counts toward your'
+    );
+    console.error('  plan. Revoke it at https://www.socialneuron.com/settings/developer');
+  }
 }
 
 /**
