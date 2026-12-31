@@ -162,6 +162,7 @@ export function registerContentTools(server: McpServer): void {
         ),
       duration: z
         .number()
+        .int()
         .min(1)
         .max(30)
         .optional()

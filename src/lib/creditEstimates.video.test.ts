@@ -80,7 +80,10 @@ describe('estimateVideoCredits', () => {
     ['wan-3.0', 31, '1080p', 960],
     ['kling-4-flash', 1, '720p', 51],
     ['kling-4-flash', 30, '720p', 340],
-  ])('prices %s at %is and %s as %i credits', (model, duration, resolution, credits) => {
+    ['muse-2', 4.01, '720p', 24],
+    ['wan-3.0', 5.01, '1080p', 160],
+    ['kling-4-flash', 4.5, '720p', 85],
+  ])('prices %s at %ss and %s as %i credits', (model, duration, resolution, credits) => {
     expect(estimateVideoCredits(model, duration, resolution)).toBe(credits);
   });
 });

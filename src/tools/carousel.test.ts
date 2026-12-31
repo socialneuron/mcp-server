@@ -419,6 +419,8 @@ describe('carousel tools', () => {
       { imageModel: 'imagen4-fast' as const, requestedRatio: '4:5' as const },
       { imageModel: 'seedream' as const, requestedRatio: undefined },
       { imageModel: 'seedream' as const, requestedRatio: '4:5' as const },
+      { imageModel: 'seedream-5.5' as const, requestedRatio: undefined },
+      { imageModel: 'seedream-5.5' as const, requestedRatio: '4:5' as const },
     ])(
       'uses provider-supported 3:4 portrait art for $imageModel when the deck ratio is 4:5',
       async ({ imageModel, requestedRatio }) => {

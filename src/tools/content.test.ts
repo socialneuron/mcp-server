@@ -89,6 +89,8 @@ describe('content tools', () => {
       const registration = server.tool.mock.calls.find(call => call[0] === 'generate_video')!;
       const duration = registration[2].duration;
       expect(duration.safeParse(1).success).toBe(true);
+      expect(duration.safeParse(4.5).success).toBe(false);
+      expect(duration.safeParse(5.01).success).toBe(false);
       expect(duration.safeParse(30).success).toBe(true);
       expect(duration.safeParse(0).success).toBe(false);
       expect(duration.safeParse(31).success).toBe(false);

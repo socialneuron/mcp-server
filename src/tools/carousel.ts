@@ -48,6 +48,7 @@ const FOUR_FIVE_UNSUPPORTED_IMAGE_MODELS = new Set<string>([
   'imagen4',
   'imagen4-fast',
   'seedream',
+  'seedream-5.5',
 ]);
 
 function resolveCarouselImageAspectRatio(model: string, requestedRatio: string): string {

@@ -125,7 +125,7 @@ export function estimateVideoCredits(
 ): number {
   const pricing = VIDEO_REQUEST_PRICING[model];
   if (pricing) {
-    const seconds = Math.min(Math.max(duration, pricing.min), pricing.max);
+    const seconds = Math.min(Math.max(Math.round(duration), pricing.min), pricing.max);
     const normalizedResolution = resolution.toLowerCase();
     const highResolution =
       normalizedResolution === '1080p' ||
