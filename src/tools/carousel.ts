@@ -48,6 +48,7 @@ const FOUR_FIVE_UNSUPPORTED_IMAGE_MODELS = new Set<string>([
   'imagen4',
   'imagen4-fast',
   'seedream',
+  'seedream-5.5',
 ]);
 
 function resolveCarouselImageAspectRatio(model: string, requestedRatio: string): string {
@@ -280,7 +281,6 @@ export function registerCarouselTools(server: McpServer): void {
         ),
       image_model: z
         .enum([
-          'midjourney',
           'nano-banana',
           'nano-banana-pro',
           'flux-pro',
@@ -289,9 +289,12 @@ export function registerCarouselTools(server: McpServer): void {
           'imagen4',
           'imagen4-fast',
           'seedream',
+          'muse-image-2',
+          'seedream-5.5',
+          'nano-banana-3',
         ])
         .describe(
-          'Image model for slide visuals. flux-pro for general purpose, imagen4 for photorealistic, midjourney for artistic.'
+          'Image model for slide visuals. muse-image-2 (drafts/bulk), nano-banana-3 (everyday photoreal), seedream-5.5 (stylized/brand), flux-pro (general use), imagen4 (photorealistic), or gpt4o-image (illustrations).'
         ),
       template_id: z
         .enum([
@@ -448,27 +451,11 @@ export function registerCarouselTools(server: McpServer): void {
         // Computed from the INPUT template_pack_id, not the (not-yet-fetched)
         // carousel response — see COMPOSITE_RAIL_SUPPORTED_PACK_ID comment above.
         //
-        // Additional compatibility guards:
-        //   1. `!template_id` — an OMITTED template_pack_id only means "assume
-        //      Signal" when the caller also left template_id unset (i.e. is
-        //      relying fully on defaults). The hosted service resolves pack
-        //      geometry only when the caller explicitly sends the pack, so an
-        //      explicit template_id like 'product-showcase' or 'story-arc' would
-        //      generate text structured for that legacy template while this
-        //      rail still forced every slide through Signal's HTML geometry —
-        //      wrong layout, not just wrong pack. Requiring an explicit
-        //      COMPOSITE_RAIL_SUPPORTED_PACK_ID (case 1 above) is unaffected;
-        //      this only narrows the omitted-pack fallback.
-        //   2. `image_model !== 'midjourney'` — Midjourney can return multiple
-        //      images and does not support the single-image composite contract. Attaching compositeSlide for a
-        //      midjourney request would silently ship art-only textless slides
-        //      (the job completes successfully; nothing else catches it). Keep
-        //      Midjourney entirely on the legacy raw-bake path, which has its
-        //      own Phase-1 OCR read-back gate.
+        // Assume Signal for an omitted pack only when the caller also omits
+        // template_id. Explicit legacy templates use their own slide layouts.
         const useCompositeRail =
           isCompositeRailEnabled() &&
           !template_id &&
-          image_model !== 'midjourney' &&
           (template_pack_id ?? COMPOSITE_RAIL_SUPPORTED_PACK_ID) ===
             COMPOSITE_RAIL_SUPPORTED_PACK_ID;
 

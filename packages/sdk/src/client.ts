@@ -502,7 +502,7 @@ class AccountResource {
   usage() {
     return this.http.callTool('get_mcp_usage', json());
   }
-  /** Current image model IDs and credit estimates. No charge or reservation. */
+  /** Current image or video model IDs, capabilities, and credit estimates. No charge or reservation. */
   generationOptions(params: GenerationOptionsParams = { modality: 'image' }) {
     return this.http.callTool<GenerationOptions>(
       'get_generation_options',

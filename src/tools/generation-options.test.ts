@@ -17,6 +17,30 @@ const options = (credits: unknown = 15) => ({
   limitations: ['One request only'],
 });
 
+const videoOptions = (id = 'muse-2', credits: unknown = 30) => ({
+  modality: 'video',
+  generatedAt: '2026-12-31T12:00:00.000Z',
+  bindingQuote: false,
+  generationScope: 'mcp:write',
+  accessVerified: false,
+  providerAvailabilityVerified: false,
+  models: [
+    {
+      id,
+      credits,
+      costType: 'dynamic',
+      defaultSeconds: 5,
+      minSeconds: 4,
+      maxSeconds: 30,
+      resolutions: ['720p'],
+      audioMode: 'always',
+      maxReferenceImages: 20,
+      supportsKeyframes: false,
+    },
+  ],
+  limitations: ['Estimate only'],
+});
+
 describe('image generation options tool', () => {
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.unstubAllEnvs());
@@ -91,7 +115,92 @@ describe('image generation options tool', () => {
     expect(callEdgeFunction).toHaveBeenCalledTimes(1);
   });
 
-  it('declares read-only image-only schemas and keeps cap validation on generate_image', () => {
+  it('returns video options and fails closed on modality or model mismatch', async () => {
+    const server = createMockServer();
+    registerGenerationOptionsTools(server as unknown as McpServer);
+    vi.mocked(callEdgeFunction).mockResolvedValueOnce({
+      data: { success: true, options: videoOptions('muse-2', 30) },
+      error: null,
+    });
+    const ok = await server.getHandler('get_generation_options')!({
+      modality: 'video',
+      model: 'muse-2',
+    });
+    expect(ok.isError).toBeUndefined();
+    expect(ok.structuredContent).toEqual(videoOptions('muse-2', 30));
+
+    vi.mocked(callEdgeFunction).mockResolvedValueOnce({
+      data: { success: true, options: options(15) },
+      error: null,
+    });
+    expect(
+      (await server.getHandler('get_generation_options')!({ modality: 'video' })).isError
+    ).toBe(true);
+
+    vi.mocked(callEdgeFunction).mockResolvedValueOnce({
+      data: { success: true, options: videoOptions('wan-3.0', 80) },
+      error: null,
+    });
+    expect(
+      (
+        await server.getHandler('get_generation_options')!({
+          modality: 'video',
+          model: 'muse-2',
+        })
+      ).isError
+    ).toBe(true);
+  });
+
+  it('accepts 768p resolution and reference_only audioMode video capabilities', async () => {
+    const server = createMockServer();
+    registerGenerationOptionsTools(server as unknown as McpServer);
+    const hailuo = {
+      ...videoOptions('hailuo-02-standard', 110),
+      models: [
+        {
+          ...videoOptions('hailuo-02-standard', 110).models[0],
+          defaultSeconds: 6,
+          minSeconds: 6,
+          maxSeconds: 10,
+          resolutions: ['768p'],
+          audioMode: 'off',
+          maxReferenceImages: 0,
+          supportsKeyframes: true,
+        },
+      ],
+    };
+    const klingFlash = {
+      ...videoOptions('kling-4-flash', 100),
+      models: [
+        {
+          ...videoOptions('kling-4-flash', 100).models[0],
+          maxSeconds: 20,
+          resolutions: ['720p'],
+          audioMode: 'reference_only',
+          maxReferenceImages: 5,
+        },
+      ],
+    };
+    vi.mocked(callEdgeFunction)
+      .mockResolvedValueOnce({ data: { success: true, options: hailuo }, error: null })
+      .mockResolvedValueOnce({ data: { success: true, options: klingFlash }, error: null });
+
+    const r1 = await server.getHandler('get_generation_options')!({
+      modality: 'video',
+      model: 'hailuo-02-standard',
+    });
+    expect(r1.isError).toBeUndefined();
+    expect(r1.structuredContent).toEqual(hailuo);
+
+    const r2 = await server.getHandler('get_generation_options')!({
+      modality: 'video',
+      model: 'kling-4-flash',
+    });
+    expect(r2.isError).toBeUndefined();
+    expect(r2.structuredContent).toEqual(klingFlash);
+  });
+
+  it('declares read-only image/video schemas and keeps cap validation on generate_image', () => {
     const server = createMockServer();
     registerGenerationOptionsTools(server as unknown as McpServer);
     registerContentTools(server as unknown as McpServer);
@@ -99,7 +208,8 @@ describe('image generation options tool', () => {
       ([name]) => name === 'get_generation_options'
     )![1];
     expect(config.annotations.readOnlyHint).toBe(true);
-    expect(z.object(config.inputSchema).safeParse({ modality: 'video' }).success).toBe(false);
+    expect(z.object(config.inputSchema).safeParse({ modality: 'video' }).success).toBe(true);
+    expect(z.object(config.inputSchema).safeParse({ modality: 'audio' }).success).toBe(false);
     const schema = server.tool.mock.calls.find(([name]) => name === 'generate_image')![2];
     for (const max_credits of [-1, Infinity, NaN, '15', null]) {
       expect(

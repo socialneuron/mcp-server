@@ -9,22 +9,41 @@ export type Platform =
 /** Content types the AI generation endpoint supports. */
 export type ContentType = 'script' | 'caption' | 'blog' | 'hook' | 'generation';
 
-/** Video generation model identifiers (matches kie-video-generate MODEL_CONFIG). */
+/** Model identifiers exposed by generate_video. */
 export type VideoModel =
-  'veo3-fast' | 'veo3-quality' | 'runway-aleph' | 'kling' | 'luma' | 'midjourney-video';
+  | 'seedance-2-fast'
+  | 'kling-3'
+  | 'grok-imagine'
+  | 'veo3-lite'
+  | 'kling-3-pro'
+  | 'seedance-2'
+  | 'seedance-2.5'
+  | 'wan-2.6'
+  | 'gemini-omni-video'
+  | 'hailuo-02-standard'
+  | 'seedance-1.5-pro'
+  | 'kling'
+  | 'muse-2'
+  | 'seedance-2.6-flash'
+  | 'seedance-2.6'
+  | 'grok-imagine-1.5'
+  | 'minimax-h3'
+  | 'wan-3.0'
+  | 'kling-4-flash';
 
-/** Image generation model identifiers (matches kie-image-generate MODEL_CONFIG). */
+/** Model identifiers exposed by generate_image. */
 export type ImageModel =
-  | 'midjourney'
   | 'nano-banana'
   | 'nano-banana-pro'
-  | 'ideogram'
   | 'flux-pro'
   | 'flux-max'
   | 'gpt4o-image'
   | 'imagen4'
   | 'imagen4-fast'
-  | 'seedream';
+  | 'seedream'
+  | 'muse-image-2'
+  | 'seedream-5.5'
+  | 'nano-banana-3';
 
 /** Aspect ratios supported by generation endpoints. */
 export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:3' | '3:4';

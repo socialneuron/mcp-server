@@ -461,7 +461,7 @@ describe('Module: content', () => {
       data: {
         asyncJobId: 'vid-1',
         taskId: 'task-1',
-        model: 'veo3-fast',
+        model: 'veo3-lite',
         creditsDeducted: 10,
         estimatedTime: 60,
         status: 'pending',
@@ -470,7 +470,7 @@ describe('Module: content', () => {
     });
     const result = await server.getHandler('generate_video')!({
       prompt: 'sunset',
-      model: 'veo3-fast',
+      model: 'veo3-lite',
     });
     expect(result.content[0].text).toContain('Job ID: vid-1');
     expect(mockCallEdge.mock.calls[0][0]).toBe('kie-video-generate');
@@ -480,7 +480,7 @@ describe('Module: content', () => {
     mockCallEdge.mockResolvedValueOnce({ data: null, error: 'GPU busy' });
     const result = await server.getHandler('generate_image')!({
       prompt: 'cat',
-      model: 'midjourney',
+      model: 'muse-image-2',
     });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('GPU busy');
@@ -1424,7 +1424,7 @@ describe('JSON envelope format (spot checks)', () => {
       data: {
         asyncJobId: 'env-test',
         taskId: null,
-        model: 'veo3-fast',
+        model: 'veo3-lite',
         creditsDeducted: 10,
         estimatedTime: 60,
         status: 'pending',
@@ -1433,7 +1433,7 @@ describe('JSON envelope format (spot checks)', () => {
     });
     const result = await server.getHandler('generate_video')!({
       prompt: 'test',
-      model: 'veo3-fast',
+      model: 'veo3-lite',
       response_format: 'json',
     });
     const parsed = JSON.parse(result.content[0].text);

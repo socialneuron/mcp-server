@@ -10,19 +10,24 @@ export type VideoModel =
   | 'seedance-2-fast'
   | 'kling-3'
   | 'grok-imagine'
-  | 'veo3-fast'
+  | 'veo3-lite'
   | 'kling-3-pro'
   | 'seedance-2'
   | 'seedance-2.5'
-  | 'veo3-quality'
   | 'wan-2.6'
   | 'gemini-omni-video'
   | 'hailuo-02-standard'
   | 'seedance-1.5-pro'
-  | 'kling';
+  | 'kling'
+  | 'muse-2'
+  | 'seedance-2.6-flash'
+  | 'seedance-2.6'
+  | 'grok-imagine-1.5'
+  | 'minimax-h3'
+  | 'wan-3.0'
+  | 'kling-4-flash';
 
 export type ImageModel =
-  | 'midjourney'
   | 'nano-banana'
   | 'nano-banana-pro'
   | 'flux-pro'
@@ -30,7 +35,10 @@ export type ImageModel =
   | 'gpt4o-image'
   | 'imagen4'
   | 'imagen4-fast'
-  | 'seedream';
+  | 'seedream'
+  | 'muse-image-2'
+  | 'seedream-5.5'
+  | 'nano-banana-3';
 
 export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:3' | '3:4';
 export type JobStatus =
@@ -81,15 +89,16 @@ export interface GenerateVideoParams {
   prompt: string;
   model: VideoModel;
   duration?: number;
-  /** Supported by the Seedance 2 family; other models apply their own. */
+  /** Model-specific. For minimax-h3, omit for 768p or pass 1080p for 2K. */
   resolution?: '480p' | '720p' | '1080p';
   aspect_ratio?: Extract<AspectRatio, '16:9' | '9:16' | '1:1'>;
   enable_audio?: boolean;
   image_url?: string;
   end_frame_url?: string;
   /**
-   * seedance-2.5 only: up to 30 https:// reference images, addressed in the
-   * prompt as @image1..@imageN. Mutually exclusive with image_url/end_frame_url.
+   * Absolute https:// reference image URLs, with limits set by the selected model.
+   * For seedance-2.5, address them in the prompt as @image1..@imageN.
+   * Mutually exclusive with image_url/end_frame_url.
    */
   reference_image_urls?: string[];
   project_id?: string;
@@ -108,23 +117,53 @@ export interface GenerateImageParams {
 }
 
 export interface GenerationOptionsParams {
-  /** Only image generation is covered. */
-  modality: 'image';
-  /** Optional image model ID. Omit to list every exposed image model. */
+  /** Media modality to inspect. */
+  modality: 'image' | 'video';
+  /** Optional model ID for the chosen modality. Omit to list exposed models. */
   model?: string;
 }
 
-/** Estimate only — not a price reservation. */
-export interface GenerationOptions {
-  modality: 'image';
-  generatedAt: string;
-  bindingQuote: false;
-  generationScope: 'mcp:write';
-  accessVerified: false;
-  providerAvailabilityVerified: false;
-  models: Array<{ id: string; credits: number; costType: 'per_image' }>;
-  limitations: string[];
+export interface ImageGenerationOptionModel {
+  id: string;
+  credits: number;
+  costType: 'per_image';
 }
+
+export interface VideoGenerationOptionModel {
+  id: string;
+  credits: number;
+  costType: 'dynamic' | 'flat';
+  defaultSeconds: number;
+  minSeconds: number;
+  maxSeconds: number;
+  resolutions: Array<'480p' | '720p' | '768p' | '1080p'>;
+  audioMode: 'always' | 'optional' | 'reference_only' | 'off';
+  maxReferenceImages: number;
+  supportsKeyframes: boolean;
+}
+
+/** Estimate only — not a price reservation. */
+export type GenerationOptions =
+  | {
+      modality: 'image';
+      generatedAt: string;
+      bindingQuote: false;
+      generationScope: 'mcp:write';
+      accessVerified: false;
+      providerAvailabilityVerified: false;
+      models: ImageGenerationOptionModel[];
+      limitations: string[];
+    }
+  | {
+      modality: 'video';
+      generatedAt: string;
+      bindingQuote: false;
+      generationScope: 'mcp:write';
+      accessVerified: false;
+      providerAvailabilityVerified: false;
+      models: VideoGenerationOptionModel[];
+      limitations: string[];
+    };
 
 export interface GenerateCarouselParams {
   topic: string;

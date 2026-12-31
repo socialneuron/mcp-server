@@ -178,15 +178,8 @@ export function registerResources(server: McpServer): void {
         },
         ai_models: {
           text: ['Gemini 2.5 Flash', 'Gemini 2.5 Pro'],
-          image: [
-            'Flux 1.1 Pro',
-            'DALL-E 3',
-            'Stable Diffusion XL',
-            'Ideogram',
-            'Recraft V3',
-            'Mystic V2',
-          ],
-          video: ['Veo 3', 'Kling 2.0', 'Minimax', 'Wan 2.1'],
+          image: Object.keys(IMAGE_CREDIT_ESTIMATES),
+          video: Object.keys(VIDEO_CREDIT_ESTIMATES),
         },
         credit_costs: {
           text_generation: '1-3 credits',

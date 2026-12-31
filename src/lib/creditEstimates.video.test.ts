@@ -10,6 +10,20 @@ describe('VIDEO_CREDIT_ESTIMATES', () => {
   it('lists seedance-2.5 at its 8s/720p reference cost (provisional)', () => {
     expect(VIDEO_CREDIT_ESTIMATES['seedance-2.5']).toBe(504);
   });
+
+  it.each([
+    ['veo3-lite', 35, 35],
+    ['muse-2', 60, 30],
+    ['seedance-2.6-flash', 224, 140],
+    ['seedance-2.6', 536, 335],
+    ['grok-imagine-1.5', 40, 25],
+    ['minimax-h3', 80, 52],
+    ['wan-3.0', 80, 80],
+    ['kling-4-flash', 85, 85],
+  ])('lists %s at its reference cost of %i credits and default estimate of %i', (model, credits, defaultEstimate) => {
+    expect(VIDEO_CREDIT_ESTIMATES[model]).toBe(credits);
+    expect(estimateVideoCredits(model)).toBe(defaultEstimate);
+  });
 });
 
 describe('estimateVideoCredits', () => {
@@ -47,7 +61,29 @@ describe('estimateVideoCredits', () => {
   });
 
   it('falls back to the reference table for flat models', () => {
-    expect(estimateVideoCredits('veo3-quality')).toBe(1000);
-    expect(estimateVideoCredits('veo3-fast')).toBe(65);
+    expect(estimateVideoCredits('veo3-lite', 30, '480p', false)).toBe(35);
+  });
+
+  it.each([
+    ['muse-2', 1, '720p', 24],
+    ['muse-2', 31, '720p', 180],
+    ['seedance-2.6-flash', 1, '1080p', 228],
+    ['seedance-2.6-flash', 31, '720p', 840],
+    ['seedance-2.6', 1, '720p', 268],
+    ['seedance-2.6', 31, '1080p', 5040],
+    ['grok-imagine-1.5', 1, '480p', 15],
+    ['grok-imagine-1.5', 30, '1080P', 120],
+    ['minimax-h3', 1, '720p', 52],
+    ['minimax-h3', 30, '1080p', 240],
+    ['minimax-h3', 8, '2K', 128],
+    ['wan-3.0', 1, '480p', 40],
+    ['wan-3.0', 31, '1080p', 960],
+    ['kling-4-flash', 1, '720p', 51],
+    ['kling-4-flash', 30, '720p', 340],
+    ['muse-2', 4.01, '720p', 24],
+    ['wan-3.0', 5.01, '1080p', 160],
+    ['kling-4-flash', 4.5, '720p', 85],
+  ])('prices %s at %ss and %s as %i credits', (model, duration, resolution, credits) => {
+    expect(estimateVideoCredits(model, duration, resolution)).toBe(credits);
   });
 });

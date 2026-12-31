@@ -8,10 +8,8 @@
 // estimate) composes that quote from these tables rather than hand-writing a
 // number, so a quoted range can never drift from the amount actually charged.
 //
-// Synced with the platform's pricing source of truth — 2026-07-13 reprice +
-// MCP-surface expansion. Video values are each model's reference-config base cost
-// in credits; dynamic models (kling family, wan, hailuo, seedance, grok) scale
-// with duration/audio/resolution server-side, so the true per-call charge can
+// Video values are each model's base cost in credits for a reference configuration.
+// Dynamic models scale with duration/audio/resolution, so the actual charge can
 // exceed this table. Image values are flat per-image. Both tables cover exactly
 // the models the corresponding tool schema admits — a model added to a tool enum
 // must be added here in the same change.
@@ -22,21 +20,27 @@ export const VIDEO_CREDIT_ESTIMATES: Record<string, number> = {
   'seedance-2-fast': 264,
   'kling-3': 100,
   'grok-imagine': 30,
-  'veo3-fast': 65,
+  'veo3-lite': 35,
   'kling-3-pro': 135,
   'seedance-2': 328,
   // PROVISIONAL — re-pin after the first measured provider job
   'seedance-2.5': 504,
-  'veo3-quality': 1000,
   'wan-2.6': 105,
   'gemini-omni-video': 126,
   'hailuo-02-standard': 180,
   'seedance-1.5-pro': 150,
   kling: 170,
+  'muse-2': 60,
+  // Provisional reference estimates.
+  'seedance-2.6-flash': 224,
+  'seedance-2.6': 536,
+  'grok-imagine-1.5': 40,
+  'minimax-h3': 80,
+  'wan-3.0': 80,
+  'kling-4-flash': 85,
 };
 
 export const IMAGE_CREDIT_ESTIMATES: Record<string, number> = {
-  midjourney: 20,
   'nano-banana': 15,
   'nano-banana-pro': 25,
   'flux-pro': 30,
@@ -45,6 +49,9 @@ export const IMAGE_CREDIT_ESTIMATES: Record<string, number> = {
   imagen4: 35,
   'imagen4-fast': 35,
   seedream: 20,
+  'muse-image-2': 10,
+  'seedream-5.5': 15,
+  'nano-banana-3': 15,
 };
 
 // Suno music models. Unlike video, the backend bills a flat per-model amount, so
@@ -79,34 +86,53 @@ export function formatCreditRange(estimates: Record<string, number>): string {
 // duration the provider is actually dispatched (clamped to the model's range),
 // floored at the model minimum. The VIDEO_CREDIT_ESTIMATES table above stays
 // the reference-config display quote. Rates: [480p, 720p, 1080p] credits/s.
-const SEEDANCE_REQUEST_PRICING: Record<
+const VIDEO_REQUEST_PRICING: Partial<Record<
   string,
-  { rates: readonly number[]; max: number; floor: number }
-> = {
-  'seedance-2': { rates: [19, 41, 102], max: 15, floor: 80 },
-  'seedance-2-fast': { rates: [11, 33, 57], max: 15, floor: 40 },
+  {
+    rates: readonly [number, number, number];
+    min: number;
+    max: number;
+    floor: number;
+    defaultDuration?: number;
+  }
+>> = {
+  'seedance-2': { rates: [19, 41, 102], min: 4, max: 15, floor: 80 },
+  'seedance-2-fast': { rates: [11, 33, 57], min: 4, max: 15, floor: 40 },
   // PROVISIONAL — re-pin after the first measured provider job
-  'seedance-2.5': { rates: [30, 63, 157], max: 30, floor: 80 },
+  'seedance-2.5': { rates: [30, 63, 157], min: 4, max: 30, floor: 80 },
+  'muse-2': { rates: [6, 6, 6], min: 4, max: 30, floor: 24 },
+  // Provisional rates.
+  'seedance-2.6-flash': { rates: [28, 28, 57], min: 4, max: 30, floor: 80 },
+  'seedance-2.6': { rates: [67, 67, 168], min: 4, max: 30, floor: 120 },
+  'grok-imagine-1.5': { rates: [3, 5, 8], min: 1, max: 15, floor: 15 },
+  'minimax-h3': { rates: [10, 10, 16], min: 4, max: 15, floor: 52 },
+  'wan-3.0': { rates: [8, 16, 32], min: 2, max: 30, floor: 40 },
+  'kling-4-flash': { rates: [17, 17, 17], min: 3, max: 20, floor: 51 },
 };
 
-/** Estimate the request dispatched by generate_video (default 5s, no reference video).
+export function defaultVideoDuration(model: string): number {
+  return model === 'veo3-lite' ? 8 : VIDEO_REQUEST_PRICING[model]?.defaultDuration ?? 5;
+}
+
+/** Estimate the request dispatched by generate_video (no reference video).
  * Mirrors the platform charge for the dispatched request; the tables above remain
  * reference-config display quotes, never the per-request budget precheck. */
 export function estimateVideoCredits(
   model: string,
-  duration = 5,
+  duration = defaultVideoDuration(model),
   resolution = '720p',
   enableAudio = false
 ): number {
-  const seedance = SEEDANCE_REQUEST_PRICING[model];
-  if (seedance) {
-    const seconds = Math.min(Math.max(duration, 4), seedance.max);
+  const pricing = VIDEO_REQUEST_PRICING[model];
+  if (pricing) {
+    const seconds = Math.min(Math.max(Math.round(duration), pricing.min), pricing.max);
     const normalizedResolution = resolution.toLowerCase();
+    const highResolution =
+      normalizedResolution === '1080p' ||
+      (model === 'minimax-h3' && normalizedResolution === '2k');
     const rate =
-      seedance.rates[
-        normalizedResolution === '1080p' ? 2 : normalizedResolution === '480p' ? 0 : 1
-      ];
-    return Math.max(Math.round(seconds * rate), seedance.floor);
+      pricing.rates[highResolution ? 2 : normalizedResolution === '480p' ? 0 : 1];
+    return Math.max(Math.round(seconds * rate), pricing.floor);
   }
   if (model === 'kling' || model === 'kling-3' || model === 'kling-3-pro') {
     const pro = model === 'kling-3-pro';

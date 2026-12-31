@@ -22,7 +22,7 @@ const sn = new SocialNeuron({
 
 const video = await sn.content.generateVideo({
   prompt: 'A sunrise timelapse over mountains',
-  model: 'veo3-fast',
+  model: 'veo3-lite',
   aspect_ratio: '9:16',
   project_id: 'project_uuid',
 });
