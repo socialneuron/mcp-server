@@ -2,6 +2,25 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 4.1.0 - 2026-12-31
+
+### Added
+
+- Support for ten new video and image models (`muse-2`, `seedance-2.6`, `seedance-2.6-flash`, `grok-imagine-1.5`, `minimax-h3`, `wan-3.0`, `kling-4-flash`, `muse-image-2`, `seedream-5.5`, and `nano-banana-3`), bringing the catalog to 19 video models and 11 image models.
+- Video capability discovery in `get_generation_options` (per-model durations, resolutions, aspect ratios, frame/reference limits, audio behavior, and credit estimates).
+- Updated SDK types for video and image generation discovery options.
+
+### Changed
+
+- Updated default video, image, and carousel hero models and per-model duration defaults (`muse-2` 10s, `seedance-2.6` / `seedance-2.6-flash` / `grok-imagine-1.5` / `minimax-h3` 8s, others 5s).
+- Aligned `estimate_credits` duration bounds (`1s`–`30s`) with generation support.
+- Mapped `seedream-5.5` carousel artwork requests to `3:4` while preserving the `4:5` deck canvas.
+
+### Fixed
+
+- Rejected invalid frame, reference, and explicit-audio combinations before credit deduction.
+- Rejected fractional video durations across estimation and generation schemas.
+
 ## 4.0.6 - 2026-12-31
 
 ### Fixed
