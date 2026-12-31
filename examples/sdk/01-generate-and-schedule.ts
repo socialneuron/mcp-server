@@ -15,7 +15,7 @@ const sn = new SocialNeuron({
 console.log('Generating video...');
 const video = await sn.content.generateVideo({
   prompt: 'A timelapse of a sunrise over mountains with fog',
-  model: 'veo3-fast',
+  model: 'veo3-lite',
   aspect_ratio: '9:16',
 });
 

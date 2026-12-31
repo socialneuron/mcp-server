@@ -335,7 +335,7 @@ describe('carousel tools', () => {
       const handler = server.getHandler('create_carousel')!;
       await handler({
         topic: 'test',
-        image_model: 'midjourney',
+        image_model: 'muse-image-2',
         image_style_suffix: 'dark moody cinematic',
       });
 
@@ -1106,50 +1106,6 @@ describe('carousel tools', () => {
         const carouselCall = mockCallEdge.mock.calls.find(c => c[0] === 'generate-carousel')!;
         expect(carouselCall[1]).toHaveProperty('rawImageMode', true);
         expect(carouselCall[1]).toHaveProperty('templateId', 'product-showcase');
-      });
-
-      // Midjourney can return multiple images,
-      // which never calls the single-image composite step — attaching
-      // compositeSlide for a midjourney request would ship art-only textless
-      // slides. Keep midjourney entirely on the legacy raw-bake path (it has
-      // its own Phase-1 OCR gate).
-      it('flag ON + image_model=midjourney: falls back to the legacy baked-text path (multi-image jobs never composite)', async () => {
-        process.env[FLAG] = 'true';
-        mockCallEdge.mockResolvedValueOnce({ data: null, error: null });
-        mockCallEdge.mockResolvedValueOnce(makeUniqueTextCarouselResponse(1));
-        mockCallEdge.mockResolvedValueOnce(makeImageResponse('img_1'));
-
-        const handler = server.getHandler('create_carousel')!;
-        await handler({
-          topic: 'test topic',
-          image_model: 'midjourney',
-        });
-
-        const imageCall = mockCallEdge.mock.calls.find(c => c[0] === 'kie-image-generate')!;
-        const body = imageCall[1] as Record<string, unknown>;
-        expect(body).not.toHaveProperty('compositeSlide');
-        expect(body.prompt as string).toContain('UniqueHeadlineMarker1');
-
-        const carouselCall = mockCallEdge.mock.calls.find(c => c[0] === 'generate-carousel')!;
-        expect(carouselCall[1]).toHaveProperty('rawImageMode', true);
-      });
-
-      it('flag ON + explicit Signal template_pack_id + midjourney: still falls back (midjourney guard applies regardless of pack)', async () => {
-        process.env[FLAG] = 'true';
-        mockCallEdge.mockResolvedValueOnce({ data: null, error: null });
-        mockCallEdge.mockResolvedValueOnce(makeUniqueTextCarouselResponse(1));
-        mockCallEdge.mockResolvedValueOnce(makeImageResponse('img_1'));
-
-        const handler = server.getHandler('create_carousel')!;
-        await handler({
-          topic: 'test topic',
-          image_model: 'midjourney',
-          template_pack_id: 'sn_signal_carousel_v1',
-        });
-
-        const imageCall = mockCallEdge.mock.calls.find(c => c[0] === 'kie-image-generate')!;
-        const body = imageCall[1] as Record<string, unknown>;
-        expect(body).not.toHaveProperty('compositeSlide');
       });
     });
   });

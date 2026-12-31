@@ -5,7 +5,7 @@
  * `get_credit_balance`'s description and the docs/capabilities +
  * docs/getting-started resources each hand-wrote a 2-10 image / 15-80 video
  * quote, while the tables `generate_image` and `generate_video` actually
- * budget-check against priced them at 15-50 / 30-1000. Assert the REAL numbers
+ * budget-check against use the current model ranges. Assert the actual numbers
  * (not just cross-surface agreement — two surfaces can agree and both be wrong)
  * so a hand-written string can never reintroduce the drift.
  */
@@ -25,7 +25,7 @@ type ToolListResult = {
   tools: Array<{
     name: string;
     description?: string;
-    inputSchema?: { properties?: { model?: { enum?: string[] } } };
+    inputSchema?: { properties?: Record<string, { enum?: string[] }> };
   }>;
 };
 
@@ -59,10 +59,10 @@ async function readResource(uri: string): Promise<string> {
 
 describe('credit estimate ranges', () => {
   it('formats the admitted-model spans', () => {
-    expect(creditRange(IMAGE_CREDIT_ESTIMATES)).toEqual({ min: 15, max: 50 });
-    expect(creditRange(VIDEO_CREDIT_ESTIMATES)).toEqual({ min: 30, max: 1000 });
-    expect(formatCreditRange(IMAGE_CREDIT_ESTIMATES)).toBe('15-50');
-    expect(formatCreditRange(VIDEO_CREDIT_ESTIMATES)).toBe('30-1000');
+    expect(creditRange(IMAGE_CREDIT_ESTIMATES)).toEqual({ min: 10, max: 50 });
+    expect(creditRange(VIDEO_CREDIT_ESTIMATES)).toEqual({ min: 30, max: 536 });
+    expect(formatCreditRange(IMAGE_CREDIT_ESTIMATES)).toBe('10-50');
+    expect(formatCreditRange(VIDEO_CREDIT_ESTIMATES)).toBe('30-536');
     expect(formatCreditRange({ only: 7 })).toBe('7');
   });
 
@@ -74,11 +74,11 @@ describe('credit estimate ranges', () => {
     expect(generateImage).toBeDefined();
 
     const balanceDescription = creditBalance?.description ?? '';
-    expect(balanceDescription).toContain('15-50');
-    expect(balanceDescription).toContain('30-1000');
+    expect(balanceDescription).toContain('10-50');
+    expect(balanceDescription).toContain('30-536');
     expect(balanceDescription).not.toContain('2-10');
     expect(balanceDescription).not.toContain('15-80');
-    expect(generateImage?.description ?? '').toContain('15-50');
+    expect(generateImage?.description ?? '').toContain('10-50');
   });
 
   it.each(['2026-02-10T12:00:00.000Z', '2026-12-10T12:00:00.000Z'])(
@@ -96,8 +96,8 @@ describe('credit estimate ranges', () => {
                   (JSON.parse(text) as { credit_costs: Record<string, string> }).credit_costs
                 )
               : text;
-          expect(quotes, uri).toContain('15-50');
-          expect(quotes, uri).toContain('30-1000');
+          expect(quotes, uri).toContain('10-50');
+          expect(quotes, uri).toContain('30-536');
           expect(quotes, uri).not.toContain('2-10');
           expect(quotes, uri).not.toContain('15-80');
         }
@@ -113,10 +113,23 @@ describe('credit estimate ranges', () => {
       ?.enum;
     const videoEnum = tools.find(t => t.name === 'generate_video')?.inputSchema?.properties?.model
       ?.enum;
+    const carouselEnum = tools.find(t => t.name === 'create_carousel')?.inputSchema?.properties
+      ?.image_model?.enum;
     // A model added to a tool enum but not to the estimate table would fall to a
     // fallback estimate and silently move the real charge outside the quote.
     expect([...(imageEnum ?? [])].sort()).toEqual(Object.keys(IMAGE_CREDIT_ESTIMATES).sort());
     expect([...(videoEnum ?? [])].sort()).toEqual(Object.keys(VIDEO_CREDIT_ESTIMATES).sort());
+    expect(carouselEnum).toEqual(imageEnum);
+    expect(videoEnum).toHaveLength(19);
+    expect(imageEnum).toHaveLength(11);
+    expect(videoEnum).not.toContain('veo3-fast');
+    expect(videoEnum).not.toContain('veo3-quality');
+    expect(imageEnum).not.toContain('midjourney');
+    expect(IMAGE_CREDIT_ESTIMATES).toMatchObject({
+      'muse-image-2': 10,
+      'seedream-5.5': 15,
+      'nano-banana-3': 15,
+    });
     const musicEnum = tools.find(t => t.name === 'generate_music')?.inputSchema?.properties?.model
       ?.enum;
     expect([...(musicEnum ?? [])].sort()).toEqual(Object.keys(MUSIC_CREDIT_ESTIMATES).sort());

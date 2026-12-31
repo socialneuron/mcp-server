@@ -58,7 +58,7 @@ const completed = await sn.jobs.waitForCompletion(jobId, { maxWaitMs: 600_000 })
 console.log(completed.data.result_url);
 ```
 
-Current video model identifiers are typed in `VideoModel`, including `seedance-2-fast`, `seedance-2`, `kling-3`, `kling-3-pro`, `grok-imagine`, `veo3-fast`, and `veo3-quality`. Read the live tool schema before building a model picker because availability and pricing can change independently of the SDK package.
+Current video model identifiers are typed in `VideoModel`, including `seedance-2-fast`, `seedance-2`, `seedance-2.5`, `seedance-2.6-flash`, `seedance-2.6`, `muse-2`, `grok-imagine-1.5`, `minimax-h3`, `wan-3.0`, `kling-4-flash`, `kling-3`, `kling-3-pro`, `grok-imagine`, and `veo3-lite`. Read the live tool schema before building a model picker because availability and pricing can change independently of the SDK package.
 
 Failed and cancelled jobs expose `credits_reserved`, `credits_charged`, `credits_refunded`, `billing_status`, and `failure_reason`. These are server-derived billing facts; do not infer a reservation or refund from the quoted generation cost.
 
@@ -191,7 +191,7 @@ import { SocialNeuronError } from '@socialneuron/sdk';
 try {
   await sn.content.generateVideo({
     prompt: '...',
-    model: 'veo3-fast',
+    model: 'veo3-lite',
     project_id: 'project_uuid',
   });
 } catch (error) {

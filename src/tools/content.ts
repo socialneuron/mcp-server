@@ -29,6 +29,7 @@ import {
 } from '../lib/budget.js';
 import {
   VIDEO_CREDIT_ESTIMATES,
+  defaultVideoDuration,
   estimateVideoCredits,
   IMAGE_CREDIT_ESTIMATES,
   formatCreditRange,
@@ -77,24 +78,50 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
   };
 }
 
-// The MCP-exposed model set, in quality-ladder order (best->worst for steering). Hidden by design: runway-aleph (upstream sunsets
-// 2026-07-30), luma + midjourney-video (dead kie endpoints). sora2/sora2-pro were removed from the
-// server catalogue entirely (OpenAI API shutdown 2026-09-24). Kept in sync with the server's exposure flags.
 const VIDEO_MODEL_ENUM = [
   'seedance-2-fast',
   'kling-3',
   'grok-imagine',
-  'veo3-fast',
+  'veo3-lite',
   'kling-3-pro',
   'seedance-2',
   'seedance-2.5',
-  'veo3-quality',
   'wan-2.6',
   'gemini-omni-video',
   'hailuo-02-standard',
   'seedance-1.5-pro',
   'kling',
+  'muse-2',
+  'seedance-2.6-flash',
+  'seedance-2.6',
+  'grok-imagine-1.5',
+  'minimax-h3',
+  'wan-3.0',
+  'kling-4-flash',
 ] as const;
+
+const DEFAULT_VIDEO_AUDIO_MODELS = new Set([
+  'veo3-lite',
+  'seedance-2',
+  'seedance-2-fast',
+  'seedance-2.5',
+  'muse-2',
+  'seedance-2.6-flash',
+  'seedance-2.6',
+  'grok-imagine-1.5',
+  'wan-3.0',
+]);
+
+const VIDEO_REFERENCE_IMAGE_LIMITS: Partial<Record<(typeof VIDEO_MODEL_ENUM)[number], number>> = {
+  'seedance-2.5': 30,
+  'muse-2': 20,
+  'seedance-2.6-flash': 10,
+  'seedance-2.6': 30,
+  'grok-imagine-1.5': 7,
+  'minimax-h3': 3,
+  'wan-3.0': 5,
+  'kling-4-flash': 5,
+};
 
 // Composed once at module load so `generate_image`'s description can never
 // hand-drift from IMAGE_CREDIT_ESTIMATES, the same table the estimate lookup
@@ -125,7 +152,7 @@ export function registerContentTools(server: McpServer): void {
         .max(30000)
         .describe(
           'Video prompt — be specific about visual style, camera movement, lighting, and mood. Example: "Aerial drone shot of coastal cliffs at golden hour, slow dolly forward, cinematic 24fps, warm color grading." Vague prompts produce generic results. ' +
-            'Up to 30,000 characters (matches the Kie provider cap) — seedance-2.5 supports long, structured multi-shot scripts (timed shot lists, camera moves, dialogue/VO cues); most other models still work best with 2-3 sentences.'
+            'Up to 30,000 characters. seedance-2.5 supports long, structured multi-shot scripts (timed shot lists, camera moves, dialogue cues). Most other models work best with 2–3 sentences.'
         ),
       model: z
         .enum(VIDEO_MODEL_ENUM)
@@ -135,20 +162,23 @@ export function registerContentTools(server: McpServer): void {
         ),
       duration: z
         .number()
-        .min(3)
+        .min(1)
         .max(30)
         .optional()
         .describe(
-          'Video duration in seconds. kling: 5 or 10s · kling-3: 5 or 10s · kling-3-pro: 5/10/15s · ' +
-            'grok-imagine/hailuo: 6 or 10s · wan-2.6: 5/10/15s · seedance-2.5: 4–30 s single shot · other seedance models: 4-15s · ' +
-            'veo3-fast/veo3-quality: fixed 8s (duration ignored). Out-of-range values are clamped ' +
-            'server-side, never rejected. Defaults to 5 seconds.'
+          'Video duration in seconds (1–30). veo3-lite: fixed 8s. muse-2, seedance-2.6-flash and seedance-2.6: 4–30s. ' +
+            'grok-imagine-1.5: 1–15s. minimax-h3: 4–15s. wan-3.0: 2–30s. kling-4-flash: 3–20s. ' +
+            'seedance-2.5: 4–30 s single shot. seedance-2 and seedance-2-fast: 4–15s. ' +
+            'kling and kling-3 use 5 or 10s. grok-imagine and hailuo-02-standard use 6 or 10s. kling-3-pro and wan-2.6 use 5/10/15s. ' +
+            'Omitted requests default to 8s for veo3-lite and 5s otherwise before model adjustments.'
         ),
       resolution: z
         .enum(['480p', '720p', '1080p'])
         .optional()
         .describe(
-          'Video resolution for supported models, including the Seedance 2 family. Seedance defaults to 720p; other models apply their supported resolution. Resolution can change credit usage.'
+          'Video resolution for supported models. veo3-lite is fixed at 1080p. muse-2 and kling-4-flash use 720p. ' +
+            'seedance-2.6-flash and seedance-2.6 support 720p (default) and 1080p. The other Seedance 2 models, grok-imagine-1.5 and wan-3.0 support 480p, 720p (default) and 1080p. ' +
+            'For minimax-h3, omit resolution for 768p or pass 1080p for 2K. Resolution can change credit usage.'
         ),
       aspect_ratio: z
         .enum(['16:9', '9:16', '1:1'])
@@ -160,7 +190,9 @@ export function registerContentTools(server: McpServer): void {
         .boolean()
         .optional()
         .describe(
-          'Enable native audio when the selected model supports it. If omitted, Social Neuron applies the model-safe default. Audio can change credit usage; confirm sufficient balance before generation.'
+          'Enable native audio when the selected model supports it. Defaults to true for ' +
+            `${[...DEFAULT_VIDEO_AUDIO_MODELS].join(', ')} and false for the other models. ` +
+            'Audio can change credit usage. Check the credit balance to confirm sufficient balance before generation.'
         ),
       image_url: z
         .string()
@@ -175,10 +207,10 @@ export function registerContentTools(server: McpServer): void {
         .max(30)
         .optional()
         .describe(
-          'Seedance 2.5 ONLY (bytedance/seedance-2.5) — up to 30 reference image URLs for multi-reference/multimodal generation (character sheets, product shots, location plates, style boards, etc.). Ignored by other models. ' +
-            'Order matters: image N in this array is addressed in the prompt as @imageN (1-indexed, e.g. the first URL is @image1). Reference each one in the prompt with a scope + exclusion line, e.g. "@image2 = character card; face/hair/wardrobe from it only. Do not use its background." ' +
-            'Every entry must be an absolute https:// URL — kie-video-generate rejects http:// references before generation, so an http URL is refused here rather than failing downstream. ' +
-            'Mutually exclusive with first/last-frame mode (image_url/end_frame_url) for this model — passing both is rejected, because the Seedance request builder would give these references precedence and silently discard the supplied start/end frame.'
+          'Absolute https:// reference image URLs. Limits: 30 for Seedance 2.5 and seedance-2.6, 20 for muse-2, 10 for seedance-2.6-flash, ' +
+            '7 for grok-imagine-1.5, 5 for wan-3.0 and kling-4-flash, and 3 for minimax-h3. ' +
+            'For Seedance 2.5, refer to each image as @imageN in the prompt (the first URL is @image1). ' +
+            'Mutually exclusive with first/last-frame mode (image_url/end_frame_url).'
         ),
       project_id: z
         .string()
@@ -210,17 +242,21 @@ export function registerContentTools(server: McpServer): void {
         } = args;
         const format = response_format ?? 'text';
 
-        // Reference-image contract (#4104 gate-review P2). Both checks run
-        // FIRST — before the project lookup, the budget checks and the EF call —
-        // so a malformed call costs nothing and the caller gets a specific
-        // reason instead of a downstream 400 (or, worse, a silently-honoured
-        // subset of the inputs it sent).
+        // Reject invalid reference inputs before project lookup or credit checks.
         if (reference_image_urls?.length) {
-          // (a) Frame-mode exclusivity. kie-video-generate's Seedance branch
-          //     resolves `reference_image_urls` ahead of `imageUrl` and never
-          //     reads `endFrameUrl` at all, so accepting both produced a render
-          //     that honoured only the references while the caller believed the
-          //     start/end frames applied.
+          const limit = VIDEO_REFERENCE_IMAGE_LIMITS[model];
+          if (limit !== undefined && reference_image_urls.length > limit) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `${model} accepts up to ${limit} reference images. Remove extra URLs and retry.`,
+                },
+              ],
+              isError: true,
+            };
+          }
+
           if (image_url || end_frame_url) {
             const supplied = [image_url && 'image_url', end_frame_url && 'end_frame_url']
               .filter(Boolean)
@@ -239,10 +275,6 @@ export function registerContentTools(server: McpServer): void {
             };
           }
 
-          // (b) https-only, matching the Edge Function's own validation
-          //     (kie-video-generate rejects any non-https reference with a 400
-          //     before SSRF resolution). `z.string().url()` accepts http:, so
-          //     without this the two public contracts disagreed.
           for (let i = 0; i < reference_image_urls.length; i++) {
             const protocol = new URL(reference_image_urls[i]).protocol;
             if (protocol !== 'https:') {
@@ -284,7 +316,16 @@ export function registerContentTools(server: McpServer): void {
             isError: true,
           };
         }
-        const estimatedCost = estimateVideoCredits(model, duration ?? 5, resolution, enable_audio);
+        const fixedVideo = model === 'veo3-lite';
+        const requestedDuration = (fixedVideo ? undefined : duration) ?? defaultVideoDuration(model);
+        const requestedResolution = fixedVideo ? '1080p' : resolution;
+        const enableAudio = enable_audio ?? DEFAULT_VIDEO_AUDIO_MODELS.has(model);
+        const estimatedCost = estimateVideoCredits(
+          model,
+          requestedDuration,
+          requestedResolution,
+          enableAudio
+        );
         const budgetCheck = checkCreditBudget(estimatedCost);
         if (!budgetCheck.ok) {
           return {
@@ -310,19 +351,10 @@ export function registerContentTools(server: McpServer): void {
           {
             prompt,
             model,
-            duration: duration ?? 5,
-            ...(resolution && { resolution }),
+            duration: requestedDuration,
+            ...(requestedResolution && { resolution: requestedResolution }),
             aspectRatio: aspect_ratio ?? '16:9',
-            // Default FALSE (2026-07-13) for kling-family etc: the old `?? true` default
-            // silently multiplied cost (2.65x on kling 2.6) for callers that never asked
-            // for audio. seedance-2/-fast/2.5 are native audio-video models with no audio
-            // cost multiplier (kie-video-generate/index.ts `generate_audio = enableAudio
-            // !== false`, defaults true) — this tool must not override that default to a
-            // silent `false`, or every MCP seedance call ships mute unless the caller
-            // remembers to pass `enable_audio: true` (2026-07-20 pilot silent-video bug).
-            enableAudio:
-              enable_audio ??
-              (model === 'seedance-2' || model === 'seedance-2-fast' || model === 'seedance-2.5'),
+            enableAudio,
             ...(image_url && { imageUrl: image_url }),
             ...(end_frame_url && { endFrameUrl: end_frame_url }),
             ...(reference_image_urls?.length && { referenceImageUrls: reference_image_urls }),
@@ -426,7 +458,6 @@ export function registerContentTools(server: McpServer): void {
         ),
       model: z
         .enum([
-          'midjourney',
           'nano-banana',
           'nano-banana-pro',
           'flux-pro',
@@ -435,11 +466,12 @@ export function registerContentTools(server: McpServer): void {
           'imagen4',
           'imagen4-fast',
           'seedream',
+          'muse-image-2',
+          'seedream-5.5',
+          'nano-banana-3',
         ])
         .describe(
-          'Image generation model. midjourney for artistic style, imagen4 for ' +
-            'photorealistic quality, flux-pro for general purpose, gpt4o-image ' +
-            'for creative/illustrated styles.'
+          'Image generation model. Use imagen4 for photorealistic images, flux-pro for general use, or gpt4o-image for illustrations.'
         ),
       aspect_ratio: z
         .enum(['16:9', '9:16', '1:1', '4:3', '3:4'])

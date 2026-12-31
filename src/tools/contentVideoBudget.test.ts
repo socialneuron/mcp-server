@@ -9,6 +9,31 @@ afterEach(() => {
 });
 
 describe('generate_video request-shaped credit budget', () => {
+  it('checks the default five seconds and explicit eight seconds for Seedance 2.6 before dispatch', async () => {
+    vi.stubEnv('SOCIALNEURON_MAX_CREDITS_PER_RUN', '334');
+    vi.resetModules();
+    const { registerContentTools } = await import('./content.js');
+    const { callEdgeFunction } = await import('../lib/edge-function.js');
+    const server = createMockServer();
+    registerContentTools(server as any);
+    const rejected5 = await server.getHandler('generate_video')!({
+      prompt: 'test',
+      model: 'seedance-2.6',
+    });
+    expect(rejected5.isError).toBe(true);
+    expect(rejected5.content[0].text).toContain('estimated at ~335 more');
+    expect(callEdgeFunction).not.toHaveBeenCalled();
+
+    const rejected8 = await server.getHandler('generate_video')!({
+      prompt: 'test',
+      model: 'seedance-2.6',
+      duration: 8,
+    });
+    expect(rejected8.isError).toBe(true);
+    expect(rejected8.content[0].text).toContain('estimated at ~536 more');
+    expect(callEdgeFunction).not.toHaveBeenCalled();
+  });
+
   it('admits resolution and forwards it into both the budget estimate and generation request', async () => {
     vi.stubEnv('SOCIALNEURON_MAX_CREDITS_PER_RUN', '1500');
     vi.resetModules();

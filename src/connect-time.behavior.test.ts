@@ -163,8 +163,8 @@ describe('connect-time behavior over a real MCP connection', () => {
       // string can never silently reintroduce the drift.
       const expectedImageRange = formatCreditRange(IMAGE_CREDIT_ESTIMATES);
       const expectedVideoRange = formatCreditRange(VIDEO_CREDIT_ESTIMATES);
-      expect(expectedImageRange).toBe('15-50');
-      expect(expectedVideoRange).toBe('30-1000');
+      expect(expectedImageRange).toBe('10-50');
+      expect(expectedVideoRange).toBe('30-536');
 
       const { client } = await connectRealClient({ appsAvailable: true, scopes: ['mcp:read'] });
 

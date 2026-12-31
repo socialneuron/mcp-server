@@ -85,6 +85,49 @@ describe('content tools', () => {
       );
     });
 
+    it('accepts common duration bounds of 1–30 seconds', () => {
+      const registration = server.tool.mock.calls.find(call => call[0] === 'generate_video')!;
+      const duration = registration[2].duration;
+      expect(duration.safeParse(1).success).toBe(true);
+      expect(duration.safeParse(30).success).toBe(true);
+      expect(duration.safeParse(0).success).toBe(false);
+      expect(duration.safeParse(31).success).toBe(false);
+    });
+
+    it.each([
+      ['veo3-lite', 8, true],
+      ['muse-2', 5, true],
+      ['seedance-2.6-flash', 5, true],
+      ['seedance-2.6', 5, true],
+      ['grok-imagine-1.5', 5, true],
+      ['minimax-h3', 5, false],
+      ['wan-3.0', 5, true],
+      ['kling-4-flash', 5, false],
+    ])('sends the default duration and audio for %s', async (model, duration, enableAudio) => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: { asyncJobId: 'video-job' },
+        error: null,
+      });
+      await server.getHandler('generate_video')!({ prompt: 'test', model });
+      expect(mockCallEdge.mock.lastCall?.[1]).toMatchObject({ model, duration, enableAudio });
+    });
+
+    it('dispatches veo3-lite at 8 seconds and 1080p and preserves explicit audio settings', async () => {
+      mockCallEdge.mockResolvedValueOnce({ data: { asyncJobId: 'video-job' }, error: null });
+      await server.getHandler('generate_video')!({
+        prompt: 'test',
+        model: 'veo3-lite',
+        duration: 15,
+        resolution: '480p',
+        enable_audio: false,
+      });
+      expect(mockCallEdge.mock.lastCall?.[1]).toMatchObject({
+        duration: 8,
+        resolution: '1080p',
+        enableAudio: false,
+      });
+    });
+
     it('describes the balance check and the accepted-job charge without promising an estimate', () => {
       const registrationCall = (server.tool as any).mock.calls.find(
         (call: unknown[]) => call[0] === 'generate_video'
@@ -106,7 +149,7 @@ describe('content tools', () => {
         data: {
           asyncJobId: 'job-1',
           taskId: 'task-1',
-          model: 'veo3-fast',
+          model: 'kling-3',
           creditsDeducted: 10,
           estimatedTime: 60,
           status: 'pending',
@@ -115,13 +158,13 @@ describe('content tools', () => {
       });
 
       const handler = server.getHandler('generate_video')!;
-      await handler({ prompt: 'a sunset over the ocean', model: 'veo3-fast' });
+      await handler({ prompt: 'a sunset over the ocean', model: 'kling-3' });
 
       expect(mockCallEdge).toHaveBeenCalledWith(
         'kie-video-generate',
         {
           prompt: 'a sunset over the ocean',
-          model: 'veo3-fast',
+          model: 'kling-3',
           duration: 5,
           aspectRatio: '16:9',
           // 2026-07-13: enable_audio now defaults FALSE (cost control — the old
@@ -138,8 +181,8 @@ describe('content tools', () => {
         data: {
           asyncJobId: 'job-p1',
           taskId: 'task-p1',
-          model: 'veo3-fast',
-          creditsDeducted: 65,
+          model: 'veo3-lite',
+          creditsDeducted: 35,
           estimatedTime: 60,
           status: 'pending',
         },
@@ -147,7 +190,7 @@ describe('content tools', () => {
       });
 
       const handler = server.getHandler('generate_video')!;
-      await handler({ prompt: 'brand clip', model: 'veo3-fast', project_id: 'proj-123' });
+      await handler({ prompt: 'brand clip', model: 'veo3-lite', project_id: 'proj-123' });
 
       expect(mockCallEdge).toHaveBeenCalledWith(
         'kie-video-generate',
@@ -162,7 +205,7 @@ describe('content tools', () => {
       });
 
       const handler = server.getHandler('generate_video')!;
-      const result = await handler({ prompt: 'brand clip', model: 'veo3-fast' });
+      const result = await handler({ prompt: 'brand clip', model: 'veo3-lite' });
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('project_id is required');
@@ -266,7 +309,7 @@ describe('content tools', () => {
         data: {
           asyncJobId: 'async-1',
           taskId: 'task-1',
-          model: 'veo3-fast',
+          model: 'veo3-lite',
           creditsDeducted: 10,
           estimatedTime: 60,
           status: 'pending',
@@ -275,7 +318,7 @@ describe('content tools', () => {
       });
 
       const handler = server.getHandler('generate_video')!;
-      const result = await handler({ prompt: 'test', model: 'veo3-fast' });
+      const result = await handler({ prompt: 'test', model: 'veo3-lite' });
 
       const text = result.content[0].text;
       expect(text).toContain('Job ID: async-1');
@@ -302,7 +345,7 @@ describe('content tools', () => {
         data: {
           asyncJobId: null,
           taskId: null,
-          model: 'veo3-fast',
+          model: 'veo3-lite',
           creditsDeducted: 0,
           estimatedTime: 0,
           status: 'failed',
@@ -311,7 +354,7 @@ describe('content tools', () => {
       });
 
       const handler = server.getHandler('generate_video')!;
-      const result = await handler({ prompt: 'test', model: 'veo3-fast' });
+      const result = await handler({ prompt: 'test', model: 'veo3-lite' });
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('no job ID returned');
@@ -322,7 +365,7 @@ describe('content tools', () => {
         data: {
           asyncJobId: 'vid-json-1',
           taskId: 'task-json-1',
-          model: 'veo3-fast',
+          model: 'veo3-lite',
           creditsDeducted: 120,
           estimatedTime: 60,
           status: 'pending',
@@ -333,14 +376,14 @@ describe('content tools', () => {
       const handler = server.getHandler('generate_video')!;
       const result = await handler({
         prompt: 'test json',
-        model: 'veo3-fast',
+        model: 'veo3-lite',
         response_format: 'json',
       });
 
       const parsed = JSON.parse(result.content[0].text);
       expect(parsed._meta.version).toBe(MCP_VERSION);
       expect(parsed.data.jobId).toBe('vid-json-1');
-      expect(parsed.data.model).toBe('veo3-fast');
+      expect(parsed.data.model).toBe('veo3-lite');
       expect(parsed.data.estimatedTime).toBe(60);
       expect(result.isError).toBeUndefined();
     });
@@ -401,7 +444,7 @@ describe('content tools', () => {
     // reference-image array at
     // all, so a founder could not send a 5-ref, ~16.7k-char Seedance 2.5 montage
     // prompt through this tool.
-    it('accepts a prompt over 2500 chars, up to the 30,000-char Kie provider cap', () => {
+    it('accepts a prompt over 2500 chars, up to 30,000 characters', () => {
       const registrationCall = (server.tool as any).mock.calls.find(
         (call: unknown[]) => call[0] === 'generate_video'
       );
@@ -412,7 +455,7 @@ describe('content tools', () => {
       expect(shape.prompt.safeParse('a'.repeat(30001)).success).toBe(false);
     });
 
-    it('describes reference_image_urls as Seedance-only with @imageN ordering semantics', () => {
+    it('describes reference image limits and Seedance ordering semantics', () => {
       const registrationCall = (server.tool as any).mock.calls.find(
         (call: unknown[]) => call[0] === 'generate_video'
       );
@@ -470,7 +513,7 @@ describe('content tools', () => {
         data: {
           asyncJobId: 'job-no-refs',
           taskId: null,
-          model: 'veo3-fast',
+          model: 'veo3-lite',
           creditsDeducted: 10,
           estimatedTime: 60,
           status: 'pending',
@@ -479,7 +522,7 @@ describe('content tools', () => {
       });
 
       const handler = server.getHandler('generate_video')!;
-      await handler({ prompt: 'no refs here', model: 'veo3-fast' });
+      await handler({ prompt: 'no refs here', model: 'veo3-lite' });
 
       const callBody = mockCallEdge.mock.calls[0][1];
       expect(callBody).not.toHaveProperty('referenceImageUrls');
@@ -605,20 +648,20 @@ describe('content tools', () => {
         data: {
           asyncJobId: 'img-1',
           taskId: 'task-img-1',
-          model: 'midjourney',
+          model: 'muse-image-2',
           status: 'pending',
         },
         error: null,
       });
 
       const handler = server.getHandler('generate_image')!;
-      await handler({ prompt: 'a cat in space', model: 'midjourney' });
+      await handler({ prompt: 'a cat in space', model: 'muse-image-2' });
 
       expect(mockCallEdge).toHaveBeenCalledWith(
         'kie-image-generate',
         {
           prompt: 'a cat in space',
-          model: 'midjourney',
+          model: 'muse-image-2',
           aspectRatio: '1:1',
           imageUrl: undefined,
           projectId: 'test-project-id',
@@ -664,7 +707,7 @@ describe('content tools', () => {
         data: {
           asyncJobId: 'img-json-1',
           taskId: 'task-img-json-1',
-          model: 'midjourney',
+          model: 'muse-image-2',
           status: 'pending',
         },
         error: null,
@@ -673,14 +716,14 @@ describe('content tools', () => {
       const handler = server.getHandler('generate_image')!;
       const result = await handler({
         prompt: 'test json',
-        model: 'midjourney',
+        model: 'muse-image-2',
         response_format: 'json',
       });
 
       const parsed = JSON.parse(result.content[0].text);
       expect(parsed._meta.version).toBe(MCP_VERSION);
       expect(parsed.data.jobId).toBe('img-json-1');
-      expect(parsed.data.model).toBe('midjourney');
+      expect(parsed.data.model).toBe('muse-image-2');
       expect(result.isError).toBeUndefined();
     });
 
@@ -2157,6 +2200,28 @@ describe('generate_video reference-image contract', () => {
     expect(r.content[0].text).toContain('reference_image_urls[1]');
     expect(r.content[0].text).toContain('https');
     expect(mockCallEdge).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['muse-2', 20],
+    ['seedance-2.6-flash', 10],
+    ['grok-imagine-1.5', 7],
+    ['minimax-h3', 3],
+    ['wan-3.0', 5],
+    ['kling-4-flash', 5],
+  ])('enforces the %s limit of %i reference images before project lookup', async (model, limit) => {
+    const refs = Array.from({ length: limit + 1 }, (_, i) => `https://cdn.example.com/${i}.png`);
+    const handler = server.getHandler('generate_video')!;
+    const result = await handler({ prompt: 'montage', model, reference_image_urls: refs });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(`up to ${limit}`);
+    expect(mockResolveProjectStrict).not.toHaveBeenCalled();
+    expect(mockCallEdge).not.toHaveBeenCalled();
+
+    mockCallEdge.mockResolvedValueOnce({ data: { asyncJobId: 'video-job' }, error: null });
+    const allowed = refs.slice(0, limit);
+    await handler({ prompt: 'montage', model, reference_image_urls: allowed });
+    expect(mockCallEdge.mock.lastCall?.[1]).toMatchObject({ referenceImageUrls: allowed });
   });
 
   it('documents the https-only requirement and the frame-mode exclusivity in the schema', () => {
