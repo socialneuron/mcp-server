@@ -16,8 +16,8 @@ const videoModelRowSchema = z.object({
   defaultSeconds: z.number().int().positive(),
   minSeconds: z.number().int().positive(),
   maxSeconds: z.number().int().positive(),
-  resolutions: z.array(z.enum(['480p', '720p', '1080p'])).min(1),
-  audioMode: z.enum(['always', 'optional', 'off']),
+  resolutions: z.array(z.enum(['480p', '720p', '768p', '1080p'])).min(1),
+  audioMode: z.enum(['always', 'optional', 'reference_only', 'off']),
   maxReferenceImages: z.number().int().nonnegative(),
   supportsKeyframes: z.boolean(),
 });

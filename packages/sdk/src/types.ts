@@ -136,8 +136,8 @@ export interface VideoGenerationOptionModel {
   defaultSeconds: number;
   minSeconds: number;
   maxSeconds: number;
-  resolutions: Array<'480p' | '720p' | '1080p'>;
-  audioMode: 'always' | 'optional' | 'off';
+  resolutions: Array<'480p' | '720p' | '768p' | '1080p'>;
+  audioMode: 'always' | 'optional' | 'reference_only' | 'off';
   maxReferenceImages: number;
   supportsKeyframes: boolean;
 }

@@ -199,7 +199,9 @@ export function registerContentTools(server: McpServer): void {
       image_url: z
         .string()
         .optional()
-        .describe('Start-frame image URL for image-to-video on frame-capable models (all except kling). Mutually exclusive with reference_image_urls.'),
+        .describe(
+          'Start-frame image URL for image-to-video on frame-capable models (kling-3, kling-3-pro, veo3-lite, grok-imagine, grok-imagine-1.5, wan-2.6, wan-3.0, hailuo-02-standard, seedance-1.5-pro, seedance-2.6, seedance-2.6-flash, minimax-h3, kling-4-flash). On muse-2, seedance-2, seedance-2-fast, seedance-2.5, and gemini-omni-video, image_url is passed as a visual reference rather than a strict start frame. Ignored by kling. Mutually exclusive with reference_image_urls.'
+        ),
       end_frame_url: z
         .string()
         .optional()

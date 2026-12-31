@@ -151,6 +151,55 @@ describe('image generation options tool', () => {
     ).toBe(true);
   });
 
+  it('accepts 768p resolution and reference_only audioMode video capabilities', async () => {
+    const server = createMockServer();
+    registerGenerationOptionsTools(server as unknown as McpServer);
+    const hailuo = {
+      ...videoOptions('hailuo-02-standard', 110),
+      models: [
+        {
+          ...videoOptions('hailuo-02-standard', 110).models[0],
+          defaultSeconds: 6,
+          minSeconds: 6,
+          maxSeconds: 10,
+          resolutions: ['768p'],
+          audioMode: 'off',
+          maxReferenceImages: 0,
+          supportsKeyframes: true,
+        },
+      ],
+    };
+    const klingFlash = {
+      ...videoOptions('kling-4-flash', 100),
+      models: [
+        {
+          ...videoOptions('kling-4-flash', 100).models[0],
+          maxSeconds: 20,
+          resolutions: ['720p'],
+          audioMode: 'reference_only',
+          maxReferenceImages: 5,
+        },
+      ],
+    };
+    vi.mocked(callEdgeFunction)
+      .mockResolvedValueOnce({ data: { success: true, options: hailuo }, error: null })
+      .mockResolvedValueOnce({ data: { success: true, options: klingFlash }, error: null });
+
+    const r1 = await server.getHandler('get_generation_options')!({
+      modality: 'video',
+      model: 'hailuo-02-standard',
+    });
+    expect(r1.isError).toBeUndefined();
+    expect(r1.structuredContent).toEqual(hailuo);
+
+    const r2 = await server.getHandler('get_generation_options')!({
+      modality: 'video',
+      model: 'kling-4-flash',
+    });
+    expect(r2.isError).toBeUndefined();
+    expect(r2.structuredContent).toEqual(klingFlash);
+  });
+
   it('declares read-only image/video schemas and keeps cap validation on generate_image', () => {
     const server = createMockServer();
     registerGenerationOptionsTools(server as unknown as McpServer);
