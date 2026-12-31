@@ -16,4 +16,6 @@ jobs:
           node-version: 24
       - name: Verify npm and GitHub release consistency
         timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/verify-release-consistency.mjs

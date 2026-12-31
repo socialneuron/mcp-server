@@ -1,7 +1,7 @@
 {
   "name": "socialneuron",
   "version": "4.0.6",
-  "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities; every publish requires confirmation.",
+  "description": "Plan and review content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook; publishing requires approval. Free MIT plugin; requires a Social Neuron account. Optional AI generation and publishing use account credits.",
   "author": {
     "name": "Cosmocodex Ltd",
     "email": "hello@socialneuron.com",
