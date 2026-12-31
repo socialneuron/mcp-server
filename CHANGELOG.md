@@ -2,6 +2,17 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 4.0.6 - 2026-12-31
+
+### Fixed
+
+- `logout` now revokes the key that `login` or `setup` made, and signing in again revokes the key from the previous sign-in on the same machine. Before, those keys stayed active until they expired. A key you pasted, or a different key set in the environment, is not revoked; `logout` says where to do it. Keys saved by an earlier version are not revoked either: revoke them on the Developers page.
+- `logout` clears the stored key when the server cannot be reached, and says that the key is still active.
+
+### Added
+
+- `logout --json` includes `key_revoked`.
+
 ## 4.0.5 - 2026-12-31
 
 ### Fixed

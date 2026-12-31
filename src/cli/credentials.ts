@@ -9,6 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
   closeSync,
   constants,
@@ -69,6 +70,38 @@ function loadNativeKeyring(): Promise<NativeKeyringModule | null> {
 interface CredentialsFile {
   apiKey?: string;
   supabaseUrl?: string;
+  /** Fingerprint of the stored key when this CLI's own sign-in made it; absent for a pasted key. */
+  signInKeyHash?: string;
+}
+
+const SIGN_IN_KEY_SALT_BYTES = 16;
+const SIGN_IN_KEY_HASH_BYTES = 32;
+const SIGN_IN_KEY_HASH_PREFIX = 'scrypt$';
+const HEX_RE = /^[0-9a-f]+$/i;
+
+function hashSignInKey(key: string): string {
+  const salt = randomBytes(SIGN_IN_KEY_SALT_BYTES);
+  const derived = scryptSync(key, salt, SIGN_IN_KEY_HASH_BYTES);
+  return `${SIGN_IN_KEY_HASH_PREFIX}${salt.toString('hex')}$${derived.toString('hex')}`;
+}
+
+function matchesSignInKeyHash(key: string, stored: unknown): boolean {
+  if (typeof stored !== 'string' || !stored.startsWith(SIGN_IN_KEY_HASH_PREFIX)) return false;
+  const parts = stored.slice(SIGN_IN_KEY_HASH_PREFIX.length).split('$');
+  if (parts.length !== 2) return false;
+  const [saltHex, hashHex] = parts;
+  if (
+    saltHex.length !== SIGN_IN_KEY_SALT_BYTES * 2 ||
+    hashHex.length !== SIGN_IN_KEY_HASH_BYTES * 2 ||
+    !HEX_RE.test(saltHex) ||
+    !HEX_RE.test(hashHex)
+  ) {
+    return false;
+  }
+  const salt = Buffer.from(saltHex, 'hex');
+  const expected = Buffer.from(hashHex, 'hex');
+  const derived = scryptSync(key, salt, SIGN_IN_KEY_HASH_BYTES);
+  return derived.length === expected.length && timingSafeEqual(derived, expected);
 }
 
 function assertSafeCredentialPaths(): void {
@@ -362,14 +395,23 @@ function linuxSecretWrite(key: string, value: string): boolean {
   }
 }
 
-function linuxSecretDelete(key: string): boolean {
+type LinuxSecretDeleteResult = 'cleared' | 'unavailable' | 'failed';
+
+function linuxSecretDelete(key: string): LinuxSecretDeleteResult {
+  let helper: string;
   try {
-    execFileSync(credentialHelper('secret-tool'), ['clear', 'service', KEYCHAIN_ACCOUNT, 'key', key], {
-      env: helperEnvironment(), stdio: ['pipe', 'pipe', 'pipe'],
+    helper = credentialHelper('secret-tool');
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'unavailable' : 'failed';
+  }
+  try {
+    execFileSync(helper, ['clear', 'service', KEYCHAIN_ACCOUNT, 'key', key], {
+      env: helperEnvironment(),
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-    return true;
-  } catch {
-    return false;
+    return 'cleared';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'unavailable' : 'failed';
   }
 }
 
@@ -385,7 +427,21 @@ export async function loadApiKey(): Promise<string | null> {
   // 1. Env var (highest priority, for CI)
   const envKey = process.env.SOCIALNEURON_API_KEY;
   if (envKey) return envKey;
+  return loadStoredApiKey();
+}
 
+/**
+ * The stored key, only if this CLI's own sign-in made it. A pasted key may be in use elsewhere and an
+ * environment key belongs to whoever set it, so neither may be revoked by signing out here.
+ */
+export async function loadSignInKey(): Promise<string | null> {
+  const { signInKeyHash } = readCredentialsFile();
+  if (!signInKeyHash) return null;
+  const key = await loadStoredApiKey();
+  return key && matchesSignInKeyHash(key, signInKeyHash) ? key : null;
+}
+
+async function loadStoredApiKey(): Promise<string | null> {
   const os = platform();
 
   // 2. OS keychain
@@ -409,9 +465,45 @@ export async function loadApiKey(): Promise<string | null> {
 }
 
 /**
- * Save the API key. Stores in OS keychain, falls back to file.
+ * Remember that this CLI's own sign-in made the stored key. The key itself is already in the OS
+ * keychain, so a file that cannot be written costs only the mark: signing out leaves the key active.
  */
-export async function saveApiKey(key: string): Promise<void> {
+function setSignInKeyMark(key: string): void {
+  try {
+    const creds = readCredentialsFile();
+    if (creds.signInKeyHash && matchesSignInKeyHash(key, creds.signInKeyHash)) return;
+    creds.signInKeyHash = hashSignInKey(key);
+    writeCredentialsFile(creds);
+  } catch {
+    // Fail-safe on set: without a matching mark, logout leaves the key active instead of revoking it.
+  }
+}
+
+/**
+ * Remove any previous sign-in mark when saving a pasted key. Never swallow failures here: leaving
+ * a matching mark behind after re-pasting the same key would cause logout to revoke a pasted key.
+ */
+function clearSignInKeyMark(): void {
+  const creds = readCredentialsFile();
+  if (creds.signInKeyHash === undefined) return;
+  delete creds.signInKeyHash;
+  if (Object.keys(creds).length === 0) {
+    try {
+      unlinkSync(CREDENTIALS_FILE);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      // Fall through to rewriting the file without signInKeyHash if unlink failed on a writable file.
+    }
+  }
+  writeCredentialsFile(creds);
+}
+
+/**
+ * Save the API key. Stores in OS keychain, falls back to file. Pass `fromSignIn` only for a key this
+ * CLI's sign-in just made: signing out revokes it.
+ */
+export async function saveApiKey(key: string, options?: { fromSignIn?: boolean }): Promise<void> {
   const os = platform();
   let saved = false;
   let fallbackCredentials: CredentialsFile | undefined;
@@ -429,9 +521,14 @@ export async function saveApiKey(key: string): Promise<void> {
   }
 
   if (!saved) {
-    // File fallback
+    // File fallback — update apiKey and signInKeyHash atomically in one write.
     const creds = fallbackCredentials ?? readCredentialsFile();
     creds.apiKey = key;
+    if (options?.fromSignIn) {
+      creds.signInKeyHash = hashSignInKey(key);
+    } else {
+      delete creds.signInKeyHash;
+    }
     writeCredentialsFile(creds);
 
     if (os === 'win32') {
@@ -447,6 +544,13 @@ export async function saveApiKey(key: string): Promise<void> {
     } else {
       console.error('[MCP] API key stored in file (keychain unavailable).');
     }
+    return;
+  }
+
+  if (options?.fromSignIn) {
+    setSignInKeyMark(key);
+  } else {
+    clearSignInKeyMark();
   }
 }
 
@@ -456,6 +560,8 @@ export async function saveApiKey(key: string): Promise<void> {
 export async function deleteApiKey(): Promise<void> {
   const os = platform();
   let keychainError: unknown;
+
+  let linuxDeleteResult: LinuxSecretDeleteResult | undefined;
 
   if (os === 'darwin') {
     try {
@@ -467,18 +573,37 @@ export async function deleteApiKey(): Promise<void> {
       keychainError = error;
     }
   } else if (os === 'linux') {
-    linuxSecretDelete('api-key');
+    linuxDeleteResult = linuxSecretDelete('api-key');
   }
 
-  // Also clean file fallback
+  // Also clean file fallback. Always remove any usable file API key even when
+  // OS keychain cleanup failed, but preserve signInKeyHash on keychain failure
+  // so a retried logout can still recognize and revoke a sign-in key left there.
   const creds = readCredentialsFile();
-  if (creds.apiKey) {
-    delete creds.apiKey;
+  if (os === 'linux' && linuxDeleteResult === 'failed') {
+    const remainingInKeyring = linuxSecretRead('api-key');
+    const fileHoldsMarkedSignInKey =
+      creds.apiKey !== undefined &&
+      creds.signInKeyHash !== undefined &&
+      matchesSignInKeyHash(creds.apiKey, creds.signInKeyHash);
+    const hasKeyringSignInMark =
+      creds.signInKeyHash !== undefined && !fileHoldsMarkedSignInKey;
+    if (remainingInKeyring || creds.apiKey === undefined || hasKeyringSignInMark) {
+      keychainError = new Error('Unable to clear credential in Linux keyring.');
+    }
+  }
+  const removeApiKey = creds.apiKey !== undefined;
+  const removeSignInMark = !keychainError && creds.signInKeyHash !== undefined;
+  if (removeApiKey || removeSignInMark) {
+    if (removeApiKey) delete creds.apiKey;
+    if (removeSignInMark) delete creds.signInKeyHash;
     if (Object.keys(creds).length === 0) {
       try {
         unlinkSync(CREDENTIALS_FILE);
-      } catch {
-        /* ignore */
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          writeCredentialsFile(creds);
+        }
       }
     } else {
       writeCredentialsFile(creds);

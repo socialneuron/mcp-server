@@ -195,6 +195,7 @@ src/cli/error-handling.ts
 src/cli/repl.ts
 src/cli/setup-security.test.ts
 src/cli/setup.ts
+src/cli/sign-in-key.test.ts
 src/cli/sn.ts
 src/cli/sn/account.ts
 src/cli/sn/analytics.ts

@@ -61,8 +61,8 @@ describe('credential file fallback security', () => {
     await saveApiKey(key);
     await loadApiKey();
     await deleteApiKey();
-    expect(calls).toHaveBeenCalledTimes(3);
-    for (const [index, operation] of ['store', 'lookup', 'clear'].entries()) {
+    expect(calls).toHaveBeenCalledTimes(4);
+    for (const [index, operation] of ['store', 'lookup', 'clear', 'lookup'].entries()) {
       expect(calls).toHaveBeenNthCalledWith(
         index + 1,
         '/usr/bin/secret-tool',
