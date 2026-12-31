@@ -6,20 +6,19 @@ All notable changes to `@socialneuron/mcp-server` will be documented in this fil
 
 ### Added
 
-- Support for ten new video and image models (`muse-2`, `seedance-2.6`, `seedance-2.6-flash`, `grok-imagine-1.5`, `minimax-h3`, `wan-3.0`, `kling-4-flash`, `muse-image-2`, `seedream-5.5`, and `nano-banana-3`), bringing the catalog to 19 video models and 11 image models.
-- Video capability discovery in `get_generation_options` (per-model durations, resolutions, aspect ratios, frame/reference limits, audio behavior, and credit estimates).
-- Updated SDK types for video and image generation discovery options.
+- Support for new video and image models (`muse-2`, `seedance-2.6`, `seedance-2.6-flash`, `grok-imagine-1.5`, `minimax-h3`, `wan-3.0`, `kling-4-flash`, `veo3-lite`, `muse-image-2`, `seedream-5.5`, and `nano-banana-3`), bringing the exposed catalog to 19 video models and 11 image models and retiring `veo3-fast` and `veo3-quality`.
+- Video capability discovery in `get_generation_options` (`modality: "video"`) returning per-model duration ranges, supported resolutions (including `768p`), audio modes (including `reference_only`), keyframe support, reference-image limits, and default credit estimates, with matching SDK discovery types.
 
 ### Changed
 
-- Updated default video, image, and carousel hero models and per-model duration defaults (`muse-2` 10s, `seedance-2.6` / `seedance-2.6-flash` / `grok-imagine-1.5` / `minimax-h3` 8s, others 5s).
-- Aligned `estimate_credits` duration bounds (`1s`–`30s`) with generation support.
-- Mapped `seedream-5.5` carousel artwork requests to `3:4` while preserving the `4:5` deck canvas.
+- Updated dynamic credit estimation (`defaultVideoDuration` returns `8s` for `veo3-lite` and `5s` for other video models) and expanded `generate_video` integer duration validation to `1s`–`30s` with explicit `model` selection.
+- Updated `generate_carousel` image model options (adding `muse-image-2`, `seedream-5.5`, and `nano-banana-3`, replacing `midjourney`) and mapped `seedream-5.5` `4:5` artwork requests to `3:4` while preserving the `4:5` deck canvas.
+- Clarified `image_url` frame-anchor vs visual-reference behavior and completed video reference-image limits for `seedance-2`, `seedance-2-fast`, `gemini-omni-video`, and `veo3-lite`.
 
 ### Fixed
 
-- Rejected invalid frame, reference, and explicit-audio combinations before credit deduction.
-- Rejected fractional video durations across estimation and generation schemas.
+- Rejected `end_frame_url` without `image_url`, `end_frame_url` on models without start-to-end keyframe support, and explicit `enable_audio: true` on audio-off models (`grok-imagine`, `wan-2.6`, `hailuo-02-standard`, `seedance-1.5-pro`) or `kling-4-flash` without `reference_image_urls` before upstream dispatch.
+- Rejected fractional durations in `generate_video`.
 
 ## 4.0.6 - 2026-12-31
 
