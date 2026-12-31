@@ -13,7 +13,7 @@
 npx -y @socialneuron/mcp-server login --device
 ```
 
-This opens your browser to authorize access. Requires a Social Neuron Pro plan or higher. See [pricing](https://socialneuron.com/pricing).
+This opens your browser to authorize access. Included with the 14-day no-card trial and Starter ($19/mo) or higher. See [pricing](https://socialneuron.com/pricing).
 
 ### 2. Add to Claude Code
 
@@ -176,15 +176,15 @@ Keys are stored in your OS keychain (macOS Keychain, Linux secret-tool) or a fil
 
 ## Pricing
 
-MCP/API access requires a Pro plan or higher:
+MCP access is included with the 14-day no-card trial (300 credits) and Starter ($19/mo) or higher; REST API access requires Pro ($49/mo) or higher:
 
 | Plan | Price | Credits/mo | MCP/API Access |
 |------|-------|-----------|------------|
-| Free | $0 | 50 | — |
-| Starter | $19/mo | 500 | — |
-| Pro | $49/mo | 1,500 | MCP/API: Read + Analytics + Write + Distribute |
-| Team | $99/mo | 3,500 | Full MCP/API + 5 keys |
-| Agency | $249/mo | 10,000 | Full MCP/API + 20 keys |
+| Free | $0 | 50 | — (14-day no-card trial includes 300 credits + MCP: Read, Analytics, Write, Distribute) |
+| Starter | $19/mo | 500 | MCP: Read + Analytics + Write + Distribute (2 keys) |
+| Pro | $49/mo | 1,500 | MCP & REST API: Read + Analytics + Write + Distribute (2 keys) |
+| Team | $99/mo | 3,500 | Full MCP & REST API + 5 keys |
+| Agency | $249/mo | 10,000 | Full MCP & REST API + 20 keys |
 
 Sign up at [socialneuron.com/pricing](https://socialneuron.com/pricing).
 

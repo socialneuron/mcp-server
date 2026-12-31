@@ -47,9 +47,10 @@ OAuth users **cannot self-grant scopes** the way API-key users can. Scopes are d
 
 | Plan | Granted scopes |
 |---|---|
-| Free / Starter | No MCP access — upgrade to Pro or higher |
+| Free | No MCP access on plain Free (14-day no-card trial includes Read, Analytics, Write, Distribute) |
 | Trial (14 days) | `mcp:read`, `mcp:analytics`, `mcp:write`, `mcp:distribute` |
-| Pro | `mcp:read`, `mcp:analytics`, `mcp:write`, `mcp:distribute` |
+| Starter ($19/mo) | `mcp:read`, `mcp:analytics`, `mcp:write`, `mcp:distribute` (2 keys; no REST API) |
+| Pro ($49/mo) | `mcp:read`, `mcp:analytics`, `mcp:write`, `mcp:distribute` (2 keys; adds REST API) |
 | Team / Agency | `mcp:full` (adds `mcp:comments`, `mcp:autopilot`) |
 
 If a tool returns `Permission denied: '<tool>' requires scope '<scope>'` and you are connected via OAuth, upgrade your plan — there is no key-regeneration step.
