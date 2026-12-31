@@ -83,12 +83,12 @@
   },
   "pricing": {
     "has_free_tier": true,
-    "free_tier_note": "50 credits/mo (no MCP access). MCP/API requires Pro ($49/mo) or higher; the 14-day trial includes Read, Write, Distribute, and Analytics scopes.",
+    "free_tier_note": "50 credits/mo (no MCP access). The 14-day no-card trial includes 300 credits and MCP Read, Analytics, Write, and Distribute scopes; paid MCP access starts on Starter ($19/mo) and REST API access starts on Pro ($49/mo).",
     "starting_price": "$19/mo",
     "pricing_url": "https://socialneuron.com/pricing"
   },
   "hosted": {
-    "version": "3.0.0",
+    "version": "4.0.2",
     "tools": [
       "adapt_content",
       "audit_brand_colors",
@@ -107,6 +107,7 @@
       "delete_comment",
       "delete_content_plan",
       "detect_anomalies",
+      "estimate_credits",
       "explain_brand_system",
       "export_design_tokens",
       "extract_brand",
