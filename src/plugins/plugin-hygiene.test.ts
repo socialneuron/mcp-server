@@ -175,7 +175,7 @@ describe('First-Look package contract', () => {
   it('rejects chat-only delegation and credential echoes in the analyst', () => {
     const analyst = read('agents/sn-analyst.md');
     expect(analyst).toContain('tools: []');
-    expect(analyst).toContain('Decline delegation for chat-only or no-files requests');
+    expect(analyst).toContain('Decline delegation if the person asks for chat-only, no files or no tools, or declines sign-in');
     expect(analyst).toContain('Never use files, scripts or offloaded results');
     expect(analyst).toContain('Never repeat credentials');
   });

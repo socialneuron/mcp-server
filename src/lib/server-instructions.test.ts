@@ -23,7 +23,12 @@ describe('buildServerInstructions', () => {
       const instructions = buildServerInstructions({ appsAvailable });
       expect(instructions).toContain('only when the person asks for that');
       expect(instructions).toContain('When they ask for a First-Look');
-      expect(instructions).toContain('Otherwise use the tools');
+      expect(instructions).toContain('it overrides every step below');
+      // "Otherwise" must follow the no-tools rule, not the First-Look limits.
+      expect(instructions.indexOf('Otherwise use the tools')).toBeGreaterThan(-1);
+      expect(instructions.indexOf('Otherwise use the tools')).toBeLessThan(
+        instructions.indexOf('First-Look')
+      );
     }
   });
 
