@@ -1,8 +1,8 @@
 # Social Neuron
 
-Version **4.0.4**
+Version **4.0.5**
 
-Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling. For chat-only, no-files or no-tools requests, skip all tools even with OAuth. Use only brand facts provided in chat. With permitted reads and sample support, First-Look considers at most three stored posts. It cannot establish account-wide performance.
+Start with a **60-second zero-credit First-Look**. Ask “What can we learn from my recent posts? Draft three alternatives in my brand's voice.” You get a readiness line, one observation, one uncertainty and three editable posts in chat. Each draft explains its evidence. No generation jobs, saves, refreshes or scheduling. If you ask for chat-only, no files or no tools, it skips all tools even with OAuth and uses only the brand facts you give in chat. With permitted reads and sample support, First-Look considers at most three stored posts. It cannot establish account-wide performance.
 
 ## Install
 
@@ -54,7 +54,7 @@ Missing or failed quality checks keep posts in draft. The default text threshold
 
 ## Your data
 
-Social Neuron processes the prompts, brand settings and media needed for your request. Sub-processors may include AI text and media providers and cloud storage providers. Connected social platforms receive content for approved distribution and provide account metrics. Review the privacy and data-use terms of your host and enabled providers before sharing content. Performance data personalizes suggestions for your own account.
+Social Neuron processes the prompts, brand settings and media needed for your request. Sub-processors may include AI text and media providers and cloud storage providers. Connected social platforms receive content for approved distribution and provide account metrics. Social Neuron does not use your content to train its own AI models. Third-party AI providers may process your content under their own terms. Kie.ai does not offer a data processing agreement or a confirmed guarantee against using submitted data to improve its services. Review the privacy and data-use terms of your host and enabled providers before sharing content, and see our [Privacy Policy](https://socialneuron.com/privacy). Performance data personalizes suggestions for your own account.
 
 The host contacts `https://mcp.socialneuron.com/mcp` and uses OAuth discovery, registration, authorisation, token exchange and revocation where supported. Sign-in and consent use Social Neuron. Media previews can include temporary links. Manage or disconnect access in your host.
 
@@ -69,7 +69,7 @@ The host contacts `https://mcp.socialneuron.com/mcp` and uses OAuth discovery, r
 | Logos | 2 | PNG and SVG |
 | Hooks, commands and executable scripts | 0 | Instruction-only plugin |
 
-On hosts that support subagents, route read-only evidence synthesis to `sn-analyst`. Supply only evidence already gathered for the confirmed brand.
+On hosts that support subagents, route read-only evidence synthesis to `sn-analyst` unless the person asked for chat-only, no files or no tools, or declined sign-in. Supply only evidence already gathered for the confirmed brand.
 
 | Skill | Use it to |
 |---|---|

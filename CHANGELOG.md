@@ -2,6 +2,13 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 4.0.5 - 2026-12-31
+
+### Fixed
+
+- Server instructions, plugin rules and all 15 plugin skills: chat-only, no-files and no-tools handling now applies only when the person asks for it. The 4.0.4 wording could be read as "no attached files means no tools".
+- Plugin README: clarify that Social Neuron does not use your content to train its own AI models, disclose third-party provider terms including Kie.ai, and qualify subagent delegation with the chat-only exception.
+
 ## 4.0.4 - 2026-12-28
 
 ### Fixed
