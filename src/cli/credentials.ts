@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
   closeSync,
   constants,
@@ -74,7 +74,35 @@ interface CredentialsFile {
   signInKeyHash?: string;
 }
 
-const keyFingerprint = (key: string): string => createHash('sha256').update(key).digest('hex');
+const SIGN_IN_KEY_SALT_BYTES = 16;
+const SIGN_IN_KEY_HASH_BYTES = 32;
+const SIGN_IN_KEY_HASH_PREFIX = 'scrypt$';
+const HEX_RE = /^[0-9a-f]+$/i;
+
+function hashSignInKey(key: string): string {
+  const salt = randomBytes(SIGN_IN_KEY_SALT_BYTES);
+  const derived = scryptSync(key, salt, SIGN_IN_KEY_HASH_BYTES);
+  return `${SIGN_IN_KEY_HASH_PREFIX}${salt.toString('hex')}$${derived.toString('hex')}`;
+}
+
+function matchesSignInKeyHash(key: string, stored: unknown): boolean {
+  if (typeof stored !== 'string' || !stored.startsWith(SIGN_IN_KEY_HASH_PREFIX)) return false;
+  const parts = stored.slice(SIGN_IN_KEY_HASH_PREFIX.length).split('$');
+  if (parts.length !== 2) return false;
+  const [saltHex, hashHex] = parts;
+  if (
+    saltHex.length !== SIGN_IN_KEY_SALT_BYTES * 2 ||
+    hashHex.length !== SIGN_IN_KEY_HASH_BYTES * 2 ||
+    !HEX_RE.test(saltHex) ||
+    !HEX_RE.test(hashHex)
+  ) {
+    return false;
+  }
+  const salt = Buffer.from(saltHex, 'hex');
+  const expected = Buffer.from(hashHex, 'hex');
+  const derived = scryptSync(key, salt, SIGN_IN_KEY_HASH_BYTES);
+  return derived.length === expected.length && timingSafeEqual(derived, expected);
+}
 
 function assertSafeCredentialPaths(): void {
   if (platform() === 'win32') return;
@@ -401,7 +429,7 @@ export async function loadSignInKey(): Promise<string | null> {
   const { signInKeyHash } = readCredentialsFile();
   if (!signInKeyHash) return null;
   const key = await loadStoredApiKey();
-  return key && keyFingerprint(key) === signInKeyHash ? key : null;
+  return key && matchesSignInKeyHash(key, signInKeyHash) ? key : null;
 }
 
 async function loadStoredApiKey(): Promise<string | null> {
@@ -428,19 +456,38 @@ async function loadStoredApiKey(): Promise<string | null> {
 }
 
 /**
- * Remember, or forget, that this CLI's own sign-in made the stored key. The key itself is already
- * stored, so a file that cannot be used costs only the mark: signing out then leaves the key active.
+ * Remember that this CLI's own sign-in made the stored key. The key itself is already in the OS
+ * keychain, so a file that cannot be written costs only the mark: signing out leaves the key active.
  */
-function markSignInKey(signInKeyHash: string | undefined): void {
+function setSignInKeyMark(key: string): void {
   try {
     const creds = readCredentialsFile();
-    if (creds.signInKeyHash === signInKeyHash) return;
-    if (signInKeyHash) creds.signInKeyHash = signInKeyHash;
-    else delete creds.signInKeyHash;
+    if (creds.signInKeyHash && matchesSignInKeyHash(key, creds.signInKeyHash)) return;
+    creds.signInKeyHash = hashSignInKey(key);
     writeCredentialsFile(creds);
   } catch {
-    // An old mark is harmless: it names one key by its fingerprint and matches no other.
+    // Fail-safe on set: without a matching mark, logout leaves the key active instead of revoking it.
   }
+}
+
+/**
+ * Remove any previous sign-in mark when saving a pasted key. Never swallow failures here: leaving
+ * a matching mark behind after re-pasting the same key would cause logout to revoke a pasted key.
+ */
+function clearSignInKeyMark(): void {
+  const creds = readCredentialsFile();
+  if (creds.signInKeyHash === undefined) return;
+  delete creds.signInKeyHash;
+  if (Object.keys(creds).length === 0) {
+    try {
+      unlinkSync(CREDENTIALS_FILE);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      // Fall through to rewriting the file without signInKeyHash if unlink failed on a writable file.
+    }
+  }
+  writeCredentialsFile(creds);
 }
 
 /**
@@ -465,9 +512,14 @@ export async function saveApiKey(key: string, options?: { fromSignIn?: boolean }
   }
 
   if (!saved) {
-    // File fallback
+    // File fallback — update apiKey and signInKeyHash atomically in one write.
     const creds = fallbackCredentials ?? readCredentialsFile();
     creds.apiKey = key;
+    if (options?.fromSignIn) {
+      creds.signInKeyHash = hashSignInKey(key);
+    } else {
+      delete creds.signInKeyHash;
+    }
     writeCredentialsFile(creds);
 
     if (os === 'win32') {
@@ -483,9 +535,14 @@ export async function saveApiKey(key: string, options?: { fromSignIn?: boolean }
     } else {
       console.error('[MCP] API key stored in file (keychain unavailable).');
     }
+    return;
   }
 
-  markSignInKey(options?.fromSignIn ? keyFingerprint(key) : undefined);
+  if (options?.fromSignIn) {
+    setSignInKeyMark(key);
+  } else {
+    clearSignInKeyMark();
+  }
 }
 
 /**

@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const { TEST_HOME, keyStore } = vi.hoisted(() => ({
@@ -63,7 +64,15 @@ describe('the key a sign-in made', () => {
   const fetchMock = vi.fn();
   let consoleError: ReturnType<typeof vi.spyOn>;
 
+  const configDir = join(TEST_HOME, '.config', 'social-neuron');
+  const credsFile = join(configDir, 'credentials.json');
+  const restorePermissions = () => {
+    if (existsSync(configDir)) chmodSync(configDir, 0o700);
+    if (existsSync(credsFile)) chmodSync(credsFile, 0o600);
+  };
+
   beforeEach(() => {
+    restorePermissions();
     rmSync(TEST_HOME, { recursive: true, force: true });
     keyStore.items = null;
     keyStore.refusesNewKeys = false;
@@ -82,7 +91,10 @@ describe('the key a sign-in made', () => {
     vi.unstubAllEnvs();
   });
 
-  afterAll(() => rmSync(TEST_HOME, { recursive: true, force: true }));
+  afterAll(() => {
+    restorePermissions();
+    rmSync(TEST_HOME, { recursive: true, force: true });
+  });
 
   it('is known as its own until it is cleared or a key is pasted over it', async () => {
     await saveApiKey(FIRST, { fromSignIn: true });
@@ -188,5 +200,65 @@ describe('the key a sign-in made', () => {
     await expect(revokeApiKey(FIRST)).resolves.toBe(false);
     fetchMock.mockRejectedValueOnce(new Error('offline'));
     await expect(revokeApiKey(FIRST)).resolves.toBe(false);
+  });
+
+  it('stores a salted scrypt hash rather than a fast unsalted digest', async () => {
+    await saveApiKey(FIRST, { fromSignIn: true });
+    const firstStored = JSON.parse(readFileSync(credsFile, 'utf8')) as { signInKeyHash?: string };
+    expect(firstStored.signInKeyHash).toMatch(/^scrypt\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
+    expect(firstStored.signInKeyHash).not.toContain(FIRST);
+    expect(firstStored.signInKeyHash).not.toBe(createHash('sha256').update(FIRST).digest('hex'));
+
+    await deleteApiKey();
+    await saveApiKey(FIRST, { fromSignIn: true });
+    const secondStored = JSON.parse(readFileSync(credsFile, 'utf8')) as { signInKeyHash?: string };
+    expect(secondStored.signInKeyHash).toMatch(/^scrypt\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
+    expect(secondStored.signInKeyHash).not.toBe(firstStored.signInKeyHash);
+    await expect(loadSignInKey()).resolves.toBe(FIRST);
+  });
+
+  it('fails closed when signInKeyHash is malformed', async () => {
+    await saveApiKey(FIRST, { fromSignIn: true });
+    const malformedValues: unknown[] = [
+      createHash('sha256').update(FIRST).digest('hex'),
+      'sha256$abc$def',
+      'scrypt$nothex$nothex',
+      'scrypt$00$00',
+      123,
+    ];
+    for (const bad of malformedValues) {
+      writeFileSync(credsFile, JSON.stringify({ apiKey: FIRST, signInKeyHash: bad }), {
+        mode: 0o600,
+      });
+      await expect(loadSignInKey()).resolves.toBeNull();
+    }
+  });
+
+  it('rejects pasting over a sign-in key when the old marker cannot be cleared', async () => {
+    keyStore.items = {};
+    await saveApiKey(FIRST, { fromSignIn: true });
+    const elsewhere = join(TEST_HOME, 'elsewhere.json');
+    writeFileSync(elsewhere, readFileSync(credsFile, 'utf8'));
+    rmSync(credsFile);
+    symlinkSync(elsewhere, credsFile);
+
+    await expect(saveApiKey(FIRST)).rejects.toThrow(/Unsafe/);
+    expect(JSON.parse(readFileSync(elsewhere, 'utf8')).signInKeyHash).toMatch(
+      /^scrypt\$[0-9a-f]{32}\$[0-9a-f]{64}$/
+    );
+  });
+
+  it('still clears the marker when unlink is blocked by a read-only directory', async () => {
+    keyStore.items = {};
+    await saveApiKey(FIRST, { fromSignIn: true });
+    chmodSync(credsFile, 0o400);
+    chmodSync(configDir, 0o500);
+    try {
+      await saveApiKey(FIRST);
+      await expect(loadSignInKey()).resolves.toBeNull();
+    } finally {
+      chmodSync(configDir, 0o700);
+      chmodSync(credsFile, 0o600);
+    }
   });
 });
