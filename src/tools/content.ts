@@ -157,8 +157,9 @@ export function registerContentTools(server: McpServer): void {
       model: z
         .enum(VIDEO_MODEL_ENUM)
         .describe(
-          'REQUIRED. Must exactly match one of the enum values below (case-sensitive, hyphenated) — ' +
-            'an unrecognized string is rejected before any credit spend. Select a model based on the required capabilities shown in the authenticated product; do not infer routing priority, quality, or cost from enum order.'
+          'REQUIRED. Exact enum value (case-sensitive). Call get_generation_options({ modality: "video" }) to inspect duration, resolution, audio, frame, reference-image limits, and default credit estimates. ' +
+            'Quick capabilities: grok-imagine-1.5 (1–15s, 480p–1080p, optional audio, keyframes/refs); muse-2 (4–30s 720p, native audio, up to 20 refs); veo3-lite (fixed 8s 1080p, native audio); ' +
+            'kling-4-flash (3–20s 720p, start frame or refs); wan-3.0 (2–30s, 480p–1080p, optional audio, keyframes/refs); minimax-h3 (4–15s, 768P/2K, keyframes/refs); seedance-2 / kling-3-pro (high fidelity).'
         ),
       duration: z
         .number()
@@ -198,11 +199,11 @@ export function registerContentTools(server: McpServer): void {
       image_url: z
         .string()
         .optional()
-        .describe('Start frame image URL for image-to-video (Kling 3.0 frame control).'),
+        .describe('Start-frame image URL for image-to-video on frame-capable models (all except kling). Mutually exclusive with reference_image_urls.'),
       end_frame_url: z
         .string()
         .optional()
-        .describe('End frame image URL (Kling 3.0 only). Enables seamless loop transitions.'),
+        .describe('End-frame image URL for start-to-end transitions on keyframe-capable models (kling-3, kling-3-pro, veo3-lite, hailuo-02-standard, seedance-2.6, seedance-2.6-flash, grok-imagine-1.5, wan-3.0, minimax-h3). Requires image_url.'),
       reference_image_urls: z
         .array(z.string().url())
         .max(30)
@@ -472,7 +473,9 @@ export function registerContentTools(server: McpServer): void {
           'nano-banana-3',
         ])
         .describe(
-          'Image generation model. Use imagen4 for photorealistic images, flux-pro for general use, or gpt4o-image for illustrations.'
+          'Image generation model. Call get_generation_options({ modality: "image" }) for current estimates. ' +
+            'muse-image-2 (fast drafts/bulk), nano-banana-3 (everyday photoreal), seedream-5.5 (stylized/brand), ' +
+            'flux-pro (general purpose), imagen4 (photorealistic), or gpt4o-image (illustrated).'
         ),
       aspect_ratio: z
         .enum(['16:9', '9:16', '1:1', '4:3', '3:4'])

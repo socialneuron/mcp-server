@@ -117,23 +117,53 @@ export interface GenerateImageParams {
 }
 
 export interface GenerationOptionsParams {
-  /** Only image generation is covered. */
-  modality: 'image';
-  /** Optional image model ID. Omit to list every exposed image model. */
+  /** Media modality to inspect. */
+  modality: 'image' | 'video';
+  /** Optional model ID for the chosen modality. Omit to list exposed models. */
   model?: string;
 }
 
-/** Estimate only — not a price reservation. */
-export interface GenerationOptions {
-  modality: 'image';
-  generatedAt: string;
-  bindingQuote: false;
-  generationScope: 'mcp:write';
-  accessVerified: false;
-  providerAvailabilityVerified: false;
-  models: Array<{ id: string; credits: number; costType: 'per_image' }>;
-  limitations: string[];
+export interface ImageGenerationOptionModel {
+  id: string;
+  credits: number;
+  costType: 'per_image';
 }
+
+export interface VideoGenerationOptionModel {
+  id: string;
+  credits: number;
+  costType: 'dynamic' | 'flat';
+  defaultSeconds: number;
+  minSeconds: number;
+  maxSeconds: number;
+  resolutions: Array<'480p' | '720p' | '1080p'>;
+  audioMode: 'always' | 'optional' | 'off';
+  maxReferenceImages: number;
+  supportsKeyframes: boolean;
+}
+
+/** Estimate only — not a price reservation. */
+export type GenerationOptions =
+  | {
+      modality: 'image';
+      generatedAt: string;
+      bindingQuote: false;
+      generationScope: 'mcp:write';
+      accessVerified: false;
+      providerAvailabilityVerified: false;
+      models: ImageGenerationOptionModel[];
+      limitations: string[];
+    }
+  | {
+      modality: 'video';
+      generatedAt: string;
+      bindingQuote: false;
+      generationScope: 'mcp:write';
+      accessVerified: false;
+      providerAvailabilityVerified: false;
+      models: VideoGenerationOptionModel[];
+      limitations: string[];
+    };
 
 export interface GenerateCarouselParams {
   topic: string;

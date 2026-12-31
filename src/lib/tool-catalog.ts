@@ -501,7 +501,7 @@ export const TOOL_CATALOG: ToolEntry[] = [
   {
     name: 'get_generation_options',
     description:
-      'Read current image model IDs and customer credit estimates without charging or reserving a price. Video and other paid workflows are not covered.',
+      'Read current image or video model IDs, capabilities, and customer credit estimates without charging or reserving.',
     module: 'credits',
     scope: 'mcp:read',
   },

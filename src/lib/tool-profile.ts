@@ -15,6 +15,7 @@ export type ToolProfile = (typeof TOOL_PROFILES)[number];
  * silently. The separate directory deployment is still reviewed before launch.
  */
 export const ANTHROPIC_DIRECTORY_EXCLUDED_TOOLS = new Set<string>([
+  'get_generation_options',
   'generate_video',
   'generate_image',
   'generate_music',

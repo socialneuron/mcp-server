@@ -38,7 +38,7 @@ export function buildServerInstructions({ appsAvailable }: ServerInstructionsOpt
     '',
     'Core workflows:',
     '- Create & publish: generate_content → quality_check (scored out of 35; passing is 26+) → list_connected_accounts → schedule_post.',
-    '- Media generation is async: generate_image / generate_video / generate_carousel return a job id — poll check_status until it completes.',
+    '- Async media: generate_image / generate_video / create_carousel return job ids — poll check_status. Call get_generation_options for model options.',
     '- Weekly planning: plan_content_week → save_content_plan → schedule_content_plan (or use the create_weekly_content_plan prompt).',
     '- Performance: fetch_analytics → get_performance_insights → get_best_posting_times.',
   ];
@@ -54,7 +54,7 @@ export function buildServerInstructions({ appsAvailable }: ServerInstructionsOpt
   lines.push(
     '',
     'Notes:',
-    '- Connecting a social platform is a one-time browser step: start_platform_connection returns a link the user opens on socialneuron.com, then wait_for_connection confirms it. It is not another OAuth inside this client.',
+    '- Connect platforms via start_platform_connection (browser link on socialneuron.com) + wait_for_connection.',
     `- Generation costs credits (text 1-3, images ${formatCreditRange(IMAGE_CREDIT_ESTIMATES)}, video ${formatCreditRange(VIDEO_CREDIT_ESTIMATES)} — dynamic models can run higher based on duration/audio/resolution). Check get_credit_balance before expensive runs.`,
     '- Some tools need scopes this connection may not have; permission errors name the missing scope.'
   );

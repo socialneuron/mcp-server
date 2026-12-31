@@ -294,7 +294,7 @@ export function registerCarouselTools(server: McpServer): void {
           'nano-banana-3',
         ])
         .describe(
-          'Image model for slide visuals. Use flux-pro for general use, imagen4 for photorealistic images, or gpt4o-image for illustrations.'
+          'Image model for slide visuals. muse-image-2 (drafts/bulk), nano-banana-3 (everyday photoreal), seedream-5.5 (stylized/brand), flux-pro (general use), imagen4 (photorealistic), or gpt4o-image (illustrations).'
         ),
       template_id: z
         .enum([
