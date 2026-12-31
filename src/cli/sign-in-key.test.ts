@@ -9,6 +9,7 @@ const { TEST_HOME, keyStore } = vi.hoisted(() => ({
     items: null as Record<string, string> | null,
     refusesNewKeys: false,
     refusesClear: false,
+    outage: false,
   },
   TEST_HOME: `${process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? '/tmp'}/social-neuron-sign-in-key-test-${process.pid}`,
 }));
@@ -21,6 +22,7 @@ vi.mock('node:child_process', () => ({
     if (!items) {
       throw Object.assign(new Error('keyring executable unavailable'), { code: 'ENOENT' });
     }
+    if (keyStore.outage) throw new Error('keyring temporarily unavailable');
     const name = args[args.length - 1];
     if (args[0] === 'store') {
       if (keyStore.refusesNewKeys) throw new Error('store refused');
@@ -82,6 +84,7 @@ describe('the key a sign-in made', () => {
     keyStore.items = null;
     keyStore.refusesNewKeys = false;
     keyStore.refusesClear = false;
+    keyStore.outage = false;
     vi.stubEnv('SOCIALNEURON_API_KEY', '');
     // The real address reader, pointed at a stand-in.
     vi.stubEnv('SOCIALNEURON_SUPABASE_URL', 'https://example.invalid');
@@ -309,5 +312,52 @@ describe('the key a sign-in made', () => {
     await expect(loadApiKey()).resolves.toBeNull();
     await expect(loadSignInKey()).resolves.toBeNull();
     expect(existsSync(credsFile)).toBe(false);
+  });
+
+  it('rejects logout and keeps the sign-in marker during a Linux keyring outage when both lookup and clear fail', async () => {
+    keyStore.items = {};
+    await saveApiKey(FIRST, { fromSignIn: true });
+    keyStore.outage = true;
+
+    await expect(runLogoutCommand({ json: true })).rejects.toThrow(
+      /Unable to clear credential in Linux keyring/
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    keyStore.outage = false;
+    await expect(loadApiKey()).resolves.toBe(FIRST);
+    await expect(loadSignInKey()).resolves.toBe(FIRST);
+
+    fetchMock.mockResolvedValue(reply(200, { valid: true, success: true }));
+    await runLogoutCommand();
+
+    const revokeCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes('action=revoke-by-token')
+    );
+    expect(revokeCalls).toHaveLength(1);
+    expect(JSON.parse(revokeCalls[0][1].body)).toEqual({ token: FIRST });
+    await expect(loadApiKey()).resolves.toBeNull();
+    await expect(loadSignInKey()).resolves.toBeNull();
+    expect(existsSync(credsFile)).toBe(false);
+  });
+
+  it('still fails closed and preserves a keyring sign-in marker during an outage even if an older file key exists', async () => {
+    keyStore.items = null;
+    await saveApiKey(SECOND);
+    keyStore.items = {};
+    await saveApiKey(FIRST, { fromSignIn: true });
+
+    keyStore.outage = true;
+    await expect(deleteApiKey()).rejects.toThrow(/Unable to clear credential in Linux keyring/);
+
+    const stored = JSON.parse(readFileSync(credsFile, 'utf8')) as {
+      apiKey?: string;
+      signInKeyHash?: string;
+    };
+    expect(stored.apiKey).toBeUndefined();
+    expect(stored.signInKeyHash).toMatch(/^scrypt\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
+
+    keyStore.outage = false;
+    await expect(loadSignInKey()).resolves.toBe(FIRST);
   });
 });

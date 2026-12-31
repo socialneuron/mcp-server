@@ -395,14 +395,23 @@ function linuxSecretWrite(key: string, value: string): boolean {
   }
 }
 
-function linuxSecretDelete(key: string): boolean {
+type LinuxSecretDeleteResult = 'cleared' | 'unavailable' | 'failed';
+
+function linuxSecretDelete(key: string): LinuxSecretDeleteResult {
+  let helper: string;
   try {
-    execFileSync(credentialHelper('secret-tool'), ['clear', 'service', KEYCHAIN_ACCOUNT, 'key', key], {
-      env: helperEnvironment(), stdio: ['pipe', 'pipe', 'pipe'],
+    helper = credentialHelper('secret-tool');
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'unavailable' : 'failed';
+  }
+  try {
+    execFileSync(helper, ['clear', 'service', KEYCHAIN_ACCOUNT, 'key', key], {
+      env: helperEnvironment(),
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-    return true;
-  } catch {
-    return false;
+    return 'cleared';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'unavailable' : 'failed';
   }
 }
 
@@ -552,6 +561,8 @@ export async function deleteApiKey(): Promise<void> {
   const os = platform();
   let keychainError: unknown;
 
+  let linuxDeleteResult: LinuxSecretDeleteResult | undefined;
+
   if (os === 'darwin') {
     try {
       await clearMacKeychain(KEYCHAIN_SERVICE_API);
@@ -562,15 +573,25 @@ export async function deleteApiKey(): Promise<void> {
       keychainError = error;
     }
   } else if (os === 'linux') {
-    if (!linuxSecretDelete('api-key') && linuxSecretRead('api-key')) {
-      keychainError = new Error('Unable to clear credential in Linux keyring.');
-    }
+    linuxDeleteResult = linuxSecretDelete('api-key');
   }
 
   // Also clean file fallback. Always remove any usable file API key even when
   // OS keychain cleanup failed, but preserve signInKeyHash on keychain failure
   // so a retried logout can still recognize and revoke a sign-in key left there.
   const creds = readCredentialsFile();
+  if (os === 'linux' && linuxDeleteResult === 'failed') {
+    const remainingInKeyring = linuxSecretRead('api-key');
+    const fileHoldsMarkedSignInKey =
+      creds.apiKey !== undefined &&
+      creds.signInKeyHash !== undefined &&
+      matchesSignInKeyHash(creds.apiKey, creds.signInKeyHash);
+    const hasKeyringSignInMark =
+      creds.signInKeyHash !== undefined && !fileHoldsMarkedSignInKey;
+    if (remainingInKeyring || creds.apiKey === undefined || hasKeyringSignInMark) {
+      keychainError = new Error('Unable to clear credential in Linux keyring.');
+    }
+  }
   const removeApiKey = creds.apiKey !== undefined;
   const removeSignInMark = !keychainError && creds.signInKeyHash !== undefined;
   if (removeApiKey || removeSignInMark) {
