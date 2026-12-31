@@ -338,6 +338,35 @@ export function registerContentTools(server: McpServer): void {
           };
         }
 
+        const AUDIO_OFF_MODELS = new Set<string>([
+          'grok-imagine',
+          'wan-2.6',
+          'hailuo-02-standard',
+          'seedance-1.5-pro',
+        ]);
+        if (enable_audio === true && AUDIO_OFF_MODELS.has(model)) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `${model} does not support native audio generation. Omit enable_audio or set enable_audio: false.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        if (enable_audio === true && model === 'kling-4-flash' && !reference_image_urls?.length) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'kling-4-flash only supports enable_audio when reference_image_urls are provided (reference-to-video mode).',
+              },
+            ],
+            isError: true,
+          };
+        }
+
         const projectResolution = await resolveProjectStrict(project_id);
         if (!projectResolution.projectId) {
           return {

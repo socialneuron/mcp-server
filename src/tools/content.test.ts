@@ -441,6 +441,56 @@ describe('content tools', () => {
     });
 
     it.each([
+      ['grok-imagine', { model: 'grok-imagine', enable_audio: true }, /does not support/i],
+      ['wan-2.6', { model: 'wan-2.6', enable_audio: true }, /does not support/i],
+      [
+        'hailuo-02-standard',
+        { model: 'hailuo-02-standard', enable_audio: true },
+        /does not support/i,
+      ],
+      ['seedance-1.5-pro', { model: 'seedance-1.5-pro', enable_audio: true }, /does not support/i],
+      [
+        'kling-4-flash without reference_image_urls',
+        { model: 'kling-4-flash', enable_audio: true },
+        /reference_image_urls/i,
+      ],
+    ])(
+      'rejects explicit enable_audio on %s before upstream dispatch',
+      async (_label, extra, expected) => {
+        const handler = server.getHandler('generate_video')!;
+        const res = await handler({ prompt: 'audio request', ...extra });
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toMatch(expected);
+        expect(mockCallEdge).not.toHaveBeenCalled();
+      }
+    );
+
+    it('allows kling-4-flash with enable_audio: true and reference_image_urls', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          asyncJobId: 'vid-kling4-audio-1',
+          taskId: null,
+          model: 'kling-4-flash',
+          creditsDeducted: 85,
+          estimatedTime: 90,
+          status: 'pending',
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('generate_video')!;
+      const res = await handler({
+        prompt: 'reference clip with original sound',
+        model: 'kling-4-flash',
+        enable_audio: true,
+        reference_image_urls: ['https://cdn.example.com/ref.png'],
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(mockCallEdge.mock.calls[0][1].enableAudio).toBe(true);
+    });
+
+    it.each([
       [
         'seedance-2.6 end_frame_url without image_url',
         { model: 'seedance-2.6', end_frame_url: 'https://cdn.example.com/end.png' },
