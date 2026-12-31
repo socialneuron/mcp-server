@@ -5,14 +5,14 @@
     "email": "hello@socialneuron.com"
   },
   "metadata": {
-    "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities. Every publish requires confirmation.",
+    "description": "Plan and review content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook; publishing requires approval. Free MIT plugin; connected features require a Social Neuron account with MCP access. Optional AI generation and publishing use account credits.",
     "version": "4.0.6"
   },
   "plugins": [
     {
       "name": "socialneuron",
       "source": "./plugins/socialneuron",
-      "description": "Plan and review organic content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook. Available creation, publishing and analytics depend on connection capabilities. Every publish requires confirmation.",
+      "description": "Plan and review content for YouTube, TikTok, Instagram, X, Threads, Bluesky and Facebook; publishing requires approval. Free MIT plugin; connected features require a Social Neuron account with MCP access. Optional AI generation and publishing use account credits.",
       "version": "4.0.6",
       "author": {
         "name": "Cosmocodex Ltd",

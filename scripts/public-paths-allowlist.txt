@@ -360,6 +360,7 @@ src/lib/validation-cache.test.ts
 src/lib/validation-cache.ts
 src/lib/verified-media-reference.test.ts
 src/lib/verified-media-reference.ts
+src/lib/verify-release-consistency.test.ts
 src/lib/version.test.ts
 src/lib/version.ts
 src/lib/visualGate.ts

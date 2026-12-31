@@ -5,14 +5,15 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write # Publish the matching formal GitHub release after npm succeeds.
-  id-token: write  # Required for npm provenance attestation (OIDC)
+permissions: {}
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     environment: production  # Requires manual approval before publish
+    permissions:
+      contents: write # Publish the matching formal GitHub release after npm succeeds.
+      id-token: write  # Required for npm provenance attestation (OIDC)
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -120,14 +121,28 @@ jobs:
           --title "${GITHUB_REF_NAME}"
           --latest
 
+  verify:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
       - name: Verify npm/GitHub release consistency
         timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           # npm propagation can lag a successful Trusted Publishing run. Keep
           # this verification-only wait bounded at ten minutes; never republish
           # or retag from a consistency check.
           for attempt in $(seq 1 60); do
-            npm run verify:release:live && exit 0
+            node scripts/verify-release-consistency.mjs && exit 0
             sleep 10
           done
           exit 1
