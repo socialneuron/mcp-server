@@ -2,9 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error -- JS script verified at runtime via Vitest
 import { verifyReleaseConsistency } from '../../scripts/verify-release-consistency.mjs';
 
+const NPM_ORIGIN = 'https://registry.npmjs.org';
+const GITHUB_ORIGIN = 'https://api.github.com';
+
 interface RecordedCall {
-  url: string;
+  origin: string;
   headers: Record<string, string>;
+  redirect: RequestRedirect | undefined;
 }
 
 function makeFetch(options: {
@@ -15,19 +19,19 @@ function makeFetch(options: {
 }) {
   const calls: RecordedCall[] = [];
   const fetchImpl = vi.fn(async (url: string | URL, init?: RequestInit) => {
-    const urlStr = String(url);
+    const origin = new URL(String(url)).origin;
     const headers = Object.fromEntries(
       Object.entries((init?.headers as Record<string, string>) ?? {}).map(([k, v]) => [k, String(v)])
     );
-    calls.push({ url: urlStr, headers });
-    if (urlStr.includes('registry.npmjs.org')) {
+    calls.push({ origin, headers, redirect: init?.redirect });
+    if (origin === NPM_ORIGIN) {
       const status = options.npmStatus ?? 200;
       return new Response(JSON.stringify(options.npmBody ?? { version: '4.0.6' }), {
         status,
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (urlStr.includes('api.github.com')) {
+    if (origin === GITHUB_ORIGIN) {
       const status = options.githubStatus ?? 200;
       return new Response(
         JSON.stringify(
@@ -39,7 +43,7 @@ function makeFetch(options: {
         }
       );
     }
-    throw new Error(`Unexpected URL: ${urlStr}`);
+    throw new Error(`Unexpected origin: ${origin}`);
   });
   return { fetchImpl, calls };
 }
@@ -70,8 +74,8 @@ describe('verifyReleaseConsistency', () => {
       githubToken: '  ghs_example_token  ',
     });
     expect(result.ok).toBe(true);
-    const npmCall = calls.find(c => c.url.includes('registry.npmjs.org'));
-    const ghCall = calls.find(c => c.url.includes('api.github.com'));
+    const npmCall = calls.find(c => c.origin === NPM_ORIGIN);
+    const ghCall = calls.find(c => c.origin === GITHUB_ORIGIN);
     expect(npmCall).toBeDefined();
     expect(ghCall).toBeDefined();
     expect(npmCall?.headers.Authorization).toBeUndefined();
@@ -85,7 +89,7 @@ describe('verifyReleaseConsistency', () => {
     vi.stubEnv('GITHUB_TOKEN', 'gh_fallback');
     const { fetchImpl, calls } = makeFetch({});
     await verifyReleaseConsistency({ pkgVersion: '4.0.6', fetchImpl });
-    const ghCall = calls.find(c => c.url.includes('api.github.com'));
+    const ghCall = calls.find(c => c.origin === GITHUB_ORIGIN);
     expect(ghCall?.headers.Authorization).toBe('Bearer gh_primary');
   });
 
@@ -94,7 +98,7 @@ describe('verifyReleaseConsistency', () => {
     vi.stubEnv('GITHUB_TOKEN', '  gh_fallback  ');
     const { fetchImpl, calls } = makeFetch({});
     await verifyReleaseConsistency({ pkgVersion: '4.0.6', fetchImpl });
-    const ghCall = calls.find(c => c.url.includes('api.github.com'));
+    const ghCall = calls.find(c => c.origin === GITHUB_ORIGIN);
     expect(ghCall?.headers.Authorization).toBe('Bearer gh_fallback');
   });
 
@@ -103,9 +107,74 @@ describe('verifyReleaseConsistency', () => {
     vi.stubEnv('GITHUB_TOKEN', '   ');
     const { fetchImpl, calls } = makeFetch({});
     await verifyReleaseConsistency({ pkgVersion: '4.0.6', fetchImpl });
-    const ghCall = calls.find(c => c.url.includes('api.github.com'));
+    const ghCall = calls.find(c => c.origin === GITHUB_ORIGIN);
     expect(ghCall?.headers.Authorization).toBeUndefined();
     expect(ghCall?.headers['X-GitHub-Api-Version']).toBeUndefined();
+  });
+
+  it('ignores non-string githubToken overrides without coercing them', async () => {
+    for (const override of [null, 123, { token: 'secret' }] as unknown[]) {
+      const { fetchImpl, calls } = makeFetch({});
+      const result = await verifyReleaseConsistency({
+        pkgVersion: '4.0.6',
+        fetchImpl,
+        githubToken: override,
+      });
+      expect(result.ok).toBe(true);
+      const ghCall = calls.find(c => c.origin === GITHUB_ORIGIN);
+      expect(ghCall?.headers.Authorization).toBeUndefined();
+      expect(ghCall?.headers['X-GitHub-Api-Version']).toBeUndefined();
+    }
+  });
+
+  it('rejects malformed tokens without calling GitHub or leaking the token', async () => {
+    for (const badToken of ['tok\nwith-newline', 'tok with space', 'tok\u2014nonascii']) {
+      const { fetchImpl, calls } = makeFetch({});
+      const result = await verifyReleaseConsistency({
+        pkgVersion: '4.0.6',
+        fetchImpl,
+        githubToken: badToken,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.failures).toEqual(['GitHub latest release: invalid token format']);
+      expect(result.failures.join(' ')).not.toContain(badToken);
+      expect(calls.find(c => c.origin === GITHUB_ORIGIN)).toBeUndefined();
+    }
+  });
+
+  it('redacts raw tokens and Bearer values from thrown fetch errors', async () => {
+    const secret = 'ghp_secret_value_12345';
+    const fetchImpl = vi.fn(async (url: string | URL) => {
+      const origin = new URL(String(url)).origin;
+      if (origin === NPM_ORIGIN) {
+        return new Response(JSON.stringify({ version: '4.0.6' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`request failed with Bearer ${secret} and raw=${secret}`);
+    });
+    const result = await verifyReleaseConsistency({
+      pkgVersion: '4.0.6',
+      fetchImpl,
+      githubToken: secret,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures.join(' ')).not.toContain(secret);
+    expect(result.failures[0]).toContain('Bearer [REDACTED]');
+    expect(result.failures[0]).toContain('raw=[REDACTED]');
+  });
+
+  it('uses manual redirect mode and fails cleanly on 302 responses', async () => {
+    const { fetchImpl, calls } = makeFetch({ npmStatus: 302, githubStatus: 302 });
+    const result = await verifyReleaseConsistency({
+      pkgVersion: '4.0.6',
+      fetchImpl,
+      githubToken: 'ghs_redirect_test',
+    });
+    expect(calls.every(c => c.redirect === 'manual')).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual(['npm latest: HTTP 302', 'GitHub latest release: HTTP 302']);
   });
 
   it('fails clearly on npm version mismatch', async () => {
