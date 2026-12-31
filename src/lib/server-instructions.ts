@@ -24,7 +24,7 @@ export interface ServerInstructionsOptions {
 }
 
 const FIRST_LOOK =
-  'Chat-only, no files, no tools or declined sign-in: use no tools, files, scripts, cards, delegates or writes, even with OAuth. Use supplied facts for one confirmed brand or ask. Never open offloaded results. First-Look: only with allowed reads, use fetch_analytics once with explicit project_id, response_format="sample", limit=3, days=30. Never retry. Report gaps and three drafts in chat. No refresh, saving or spending.';
+  'Chat-only, no files, no tools or declined sign-in: only when the person asks for that, and then it overrides every step below: use no tools, files, scripts, cards, delegates or writes, even with OAuth. Use supplied facts for one confirmed brand or ask. Otherwise use the tools. Never open offloaded results. When they ask for a First-Look, only with allowed reads, use fetch_analytics once with explicit project_id, response_format="sample", limit=3, days=30. Never retry. Report gaps and three drafts in chat. No refresh, saving or spending in a First-Look.';
 
 export function buildServerInstructions({ appsAvailable }: ServerInstructionsOptions): string {
   const lines: string[] = [

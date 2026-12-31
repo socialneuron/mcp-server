@@ -1,9 +1,14 @@
 # Changelog
 
+## [4.0.5]
+
+- Skip tools for chat-only, no-files or no-tools only when the person asks for that. Having no attached files does not switch tools off.
+- Clarify that Social Neuron does not use your content to train its own AI models, disclose third-party provider terms including Kie.ai, and qualify subagent delegation with the chat-only exception.
+
 ## [4.0.4]
 
 - Honor chat-only, no-files and no-tools requests across all 15 plugin skills, rules and server instructions — skip tool calls even when OAuth is active.
-- Add bounded First-Look analytics sample mode (last 30 days, up to 20 posts, with at most 3 stored posts summarized).
+- Add bounded First-Look analytics sample mode (last 30 days, at most 3 stored posts).
 - Update README data-use guidance and align publisher legal name to Cosmocodex Ltd across all plugin and marketplace manifests.
 
 ## [4.0.3]

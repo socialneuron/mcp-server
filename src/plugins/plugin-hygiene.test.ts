@@ -143,7 +143,11 @@ describe('First-Look package contract', () => {
     for (const file of [...skills, 'rules/socialneuron.mdc']) {
       const body = read(file).split('---\n').slice(2).join('---\n');
       const first = body.trim().split('\n\n')[1];
-      expect(first, file).toMatch(/Chat-only or no files overrides all steps/);
+      expect(first, file).toMatch(
+        /^If the person asks for chat-only, no files or no tools, or declines sign-in, that overrides all steps/
+      );
+      expect(first, file).toContain('Otherwise use tools as below');
+      expect(body, file).not.toContain('Chat-only or no files overrides');
       expect(first, file).toContain('use no tools');
       expect(first, file).toContain('even with OAuth');
       expect(first, file).toContain('Never open offloaded results');
@@ -162,10 +166,22 @@ describe('First-Look package contract', () => {
     expect(skill).toContain('Never retry through another tool, skill or card');
   });
 
+  it('states that Social Neuron does not train AI models on user content', () => {
+    const readme = read('README.md');
+    expect(readme).toContain(
+      'Social Neuron does not use your content to train its own AI models.'
+    );
+    expect(readme).toContain('Kie.ai does not offer a data processing agreement');
+    expect(readme).toContain('https://socialneuron.com/privacy');
+    expect(readme).toContain(
+      'route read-only evidence synthesis to `sn-analyst` unless the person asked for chat-only, no files or no tools, or declined sign-in.'
+    );
+  });
+
   it('rejects chat-only delegation and credential echoes in the analyst', () => {
     const analyst = read('agents/sn-analyst.md');
     expect(analyst).toContain('tools: []');
-    expect(analyst).toContain('Decline delegation for chat-only or no-files requests');
+    expect(analyst).toContain('Decline delegation if the person asks for chat-only, no files or no tools, or declines sign-in');
     expect(analyst).toContain('Never use files, scripts or offloaded results');
     expect(analyst).toContain('Never repeat credentials');
   });
