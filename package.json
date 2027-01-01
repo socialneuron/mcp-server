@@ -123,7 +123,10 @@
     "hono": "4.13.26",
     "cross-spawn": "7.1.2",
     "ip-address": "10.7.4",
-    "path-to-regexp": "8.4.2"
+    "path-to-regexp": "8.4.2",
+    "@sentry/bundler-plugins": {
+      "glob": "15.0.15"
+    }
   },
   "engines": {
     "node": ">=22.23.5 <23 || >=24.22.1 <25 || >=26.12.1"
