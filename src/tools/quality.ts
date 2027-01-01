@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { evaluateQuality } from '../lib/quality.js';
+import { evaluateDraftQuality } from '../lib/draft-quality.js';
 import { MCP_VERSION } from '../lib/version.js';
 import type { ResponseEnvelope } from '../types/index.js';
 
@@ -11,14 +11,9 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
 export function registerQualityTools(server: McpServer): void {
   server.tool(
     'quality_check',
-    'Score post quality across 7 categories: Hook Strength, Message Clarity, Platform Fit, Brand Alignment, Novelty, CTA Strength, and Safety/Claims. Each scored 0-5, total 35. Default pass threshold is 26 (~75%). Run after generate_content and before schedule_post. Include hashtags in caption if they will be published — they affect Platform Fit and Safety scores.',
+    'Score a caption across seven criteria (0-5 each). Default pass 26/35. Verify claims separately.',
     {
-      caption: z
-        .string()
-        .max(20000)
-        .describe(
-          'The post text to score. Include hashtags if they will be published — they affect Platform Fit and Safety/Claims scores.'
-        ),
+      caption: z.string().max(20000).describe('Include hashtags intended for publication.'),
       title: z.string().max(1000).optional().describe('Post title (important for YouTube)'),
       platforms: z
         .array(
@@ -40,14 +35,12 @@ export function registerQualityTools(server: McpServer): void {
         .min(0)
         .max(35)
         .default(26)
-        .describe(
-          'Minimum total score to pass (max 35, scored across 7 categories at 0-5 each). Default 26 (~75%). Use 20 for rough drafts, 28+ for final posts going to large audiences.'
-        ),
+        .describe('Pass score out of 35. Default 26.'),
       brand_keyword: z
         .string()
         .optional()
         .describe(
-          'Brand keyword for the Brand Alignment axis — this affects pass/fail: with it, brand mentions earn +1 and missing second-person voice costs -1; without it the axis scores a neutral 3 (brand fit unjudged).'
+          'Alignment defaults to 3. With keyword, +1 for mentions, -1 without second person.'
         ),
       brand_avoid_patterns: z.array(z.string()).optional(),
       custom_banned_terms: z.array(z.string()).optional(),
@@ -56,7 +49,7 @@ export function registerQualityTools(server: McpServer): void {
         .max(50)
         .optional()
         .describe(
-          'The brand’s published or approved captions from the last 30 days, up to 50. Used for novelty comparison; an empty history scores neutral, while omitted history uses the base rubric.'
+          'Up to 50 approved or published captions from 30 days. Empty scores neutral novelty. Omit for base rubric.'
         ),
       response_format: z.enum(['text', 'json']).default('text'),
     },
@@ -71,7 +64,7 @@ export function registerQualityTools(server: McpServer): void {
       recent_captions,
       response_format,
     }) => {
-      const result = evaluateQuality({
+      const result = evaluateDraftQuality({
         caption,
         title,
         platforms,
@@ -113,7 +106,7 @@ export function registerQualityTools(server: McpServer): void {
 
   server.tool(
     'quality_check_plan',
-    'Batch quality check all posts in a content plan. Returns per-post scores and aggregate pass/fail summary. Catches low-quality posts in a plan from plan_content_week before the plan is scheduled.',
+    'Score each planned post and report overall pass or fail.',
     {
       plan: z
         .object({
@@ -133,14 +126,12 @@ export function registerQualityTools(server: McpServer): void {
         .min(0)
         .max(35)
         .default(26)
-        .describe(
-          'Minimum total score to pass (max 35, scored across 7 categories at 0-5 each). Default 26 (~75%). Use 20 for rough drafts, 28+ for final posts going to large audiences.'
-        ),
+        .describe('Pass score out of 35. Default 26.'),
       response_format: z.enum(['text', 'json']).default('text'),
     },
     async ({ plan, threshold, response_format }) => {
       const postsWithQuality = plan.posts.map(post => {
-        const result = evaluateQuality({
+        const result = evaluateDraftQuality({
           caption: post.caption,
           title: post.title,
           platforms: [post.platform],
@@ -153,6 +144,7 @@ export function registerQualityTools(server: McpServer): void {
             max_score: result.maxTotal,
             passed: result.passed,
             blockers: result.blockers,
+            evidenceNeeded: result.evidenceNeeded,
             categories: result.categories.map(c => ({
               name: c.name,
               score: c.score,
@@ -208,7 +200,7 @@ export function registerQualityTools(server: McpServer): void {
           const weakest = [...post.quality.categories].sort(
             (a, b) => a.score / a.max_score - b.score / b.max_score
           )[0];
-          if (weakest) {
+          if (weakest && !post.quality.evidenceNeeded) {
             lines.push(
               `       Revise ${weakest.name} first, then run quality_check on that post for the detail.`
             );

@@ -355,15 +355,33 @@ export function registerBrandTools(server: McpServer): void {
       const profileId = saveResult.profileId;
 
       // Fetch the saved profile for display
-      const { data: profileResult } = await callEdgeFunction<{
+      const { data: profileResult, error: readError } = await callEdgeFunction<{
         success: boolean;
         profile: Record<string, unknown> | null;
       }>('mcp-data', { action: 'brand-profile', projectId });
 
       const savedProfile = profileResult?.profile;
+      if (
+        readError ||
+        !profileResult?.success ||
+        savedProfile?.project_id !== projectId ||
+        (profileId != null && savedProfile.id != null && savedProfile.id !== profileId)
+      ) {
+        return toolError(
+          'upstream_error',
+          'The write was accepted, but its active brand profile could not be verified. Do not repeat the save automatically.',
+          {
+            details: { save_confirmed: false },
+            recover_with: [
+              'Check get_brand_profile with the same project_id before making changes.',
+            ],
+          }
+        );
+      }
 
       const payload = {
         success: true,
+        project_id: projectId,
         profile_id: profileId != null ? String(profileId) : null,
         version: (savedProfile?.version as number) ?? null,
         updated_at: (savedProfile?.updated_at as string) ?? null,

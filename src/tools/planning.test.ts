@@ -38,23 +38,26 @@ const MOCK_POSTS = [
   },
 ];
 
+beforeEach(() => {
+  vi.clearAllMocks();
+  mockGetUserId.mockResolvedValue('test-user-id');
+  mockGetProjectId.mockResolvedValue('11111111-1111-1111-1111-111111111111');
+  mockResolveStrict.mockImplementation(async (explicitProjectId?: string) => {
+    const projectId = explicitProjectId ?? (await mockGetProjectId());
+    if (projectId) return { projectId };
+    return {
+      error:
+        'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
+    };
+  });
+});
+
 describe('planning tools', () => {
   let server: ReturnType<typeof createMockServer>;
 
   beforeEach(() => {
-    vi.clearAllMocks();
     server = createMockServer();
     registerPlanningTools(server as any);
-    mockGetUserId.mockResolvedValue('test-user-id');
-    mockGetProjectId.mockResolvedValue('11111111-1111-1111-1111-111111111111');
-    mockResolveStrict.mockImplementation(async (explicitProjectId?: string) => {
-      const projectId = explicitProjectId ?? (await mockGetProjectId());
-      if (projectId) return { projectId };
-      return {
-        error:
-          'project_id is required. Configure an explicit project or use an API key scoped to exactly one project.',
-      };
-    });
   });
 
   it('omits source_url from the OpenAI review planning schema and description', () => {
@@ -418,7 +421,6 @@ describe('backend result failure privacy', () => {
     'synthetic diagnostic internal.example.invalid',
     null,
   ])('returns only a fixed string for failed backend results: %j', async backendError => {
-    vi.clearAllMocks();
     const server = createMockServer();
     registerPlanningTools(server as any);
     mockCallEdge.mockResolvedValueOnce({

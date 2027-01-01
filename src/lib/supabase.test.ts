@@ -500,6 +500,62 @@ describe('supabase module', () => {
   });
 
   describe('getDefaultProjectId() HTTP-mode request context precedence', () => {
+    it('never selects a process project without an HTTP request context', async () => {
+      vi.resetModules();
+      process.env.MCP_TRANSPORT = 'http';
+      const api = await vi.importActual<typeof import('./supabase.js')>('./supabase.js');
+      expect(await api.getDefaultProjectId()).toBeNull();
+    });
+
+    it.each([false, true])(
+      'does not reuse process defaults in HTTP after switching brands (authenticated=%s)',
+      async authenticated => {
+        vi.resetModules();
+        const { requestContext } = await import('./request-context.js');
+        const api = await vi.importActual<typeof import('./supabase.js')>('./supabase.js');
+        if (authenticated) {
+          authDoubles.loadApiKey.mockResolvedValue('fixture');
+          authDoubles.validateApiKey.mockResolvedValue({
+            valid: true,
+            userId: 'stdio',
+            scopes: ['mcp:read'],
+            projectId: 'project-A',
+          });
+          await api.initializeAuth();
+        }
+        const context = {
+          userId: 'http',
+          token: 'fixture',
+          scopes: ['mcp:read'],
+          creditsUsed: 0,
+          assetsGenerated: 0,
+          projectId: null,
+        };
+        await requestContext.run(context, async () => {
+          expect(await api.resolveProjectStrict('project-B')).toEqual({ projectId: 'project-B' });
+          expect(await api.getDefaultProjectId()).toBeNull();
+          expect(await api.resolveProjectStrict()).toMatchObject({
+            error: expect.stringContaining('project_id is required'),
+          });
+        });
+        expect(
+          await requestContext.run(
+            { ...context, projectIds: ['project-A', 'project-B'] },
+            api.getDefaultProjectId
+          )
+        ).toBeNull();
+        expect(
+          await requestContext.run(
+            { ...context, projectIds: ['project-B'] },
+            api.getDefaultProjectId
+          )
+        ).toBe('project-B');
+        expect(await api.getDefaultProjectId()).toBe(
+          authenticated ? 'project-A' : 'test-project-id'
+        );
+      }
+    );
+
     it('prefers the per-request project scope over the module-level authenticated one', async () => {
       vi.resetModules();
       const { requestContext } = await import('./request-context.js');

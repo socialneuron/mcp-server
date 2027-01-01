@@ -27,20 +27,10 @@ export function registerIdeationTools(server: McpServer, profile: ToolProfile = 
   // ---------------------------------------------------------------------------
   server.tool(
     'generate_content',
-    'Create a script, caption, hook, or blog post tailored to a specific platform. Pass project_id to auto-load brand profile and performance context, or use the fuller context from get_ideation_context. project_id may be omitted only when exactly one project is accessible; multi-project and zero-project accounts fail closed before generation. Output is draft text ready for quality_check then schedule_post.',
+    'Draft a script, caption, hook or blog using project brand and performance context. Check quality before publication.',
     {
-      prompt: z
-        .string()
-        .max(10000)
-        .describe(
-          'Detailed content prompt. Include topic, angle, audience, and requirements. Example: "LinkedIn post about AI productivity for CTOs, 300 words, include 3 actionable tips, conversational tone." Richer prompts produce better results.'
-        ),
-      content_type: z
-        .enum(['script', 'caption', 'blog', 'hook'])
-        .describe(
-          'Type of content to generate. "script" for video scripts, "caption" for ' +
-            'social media captions, "blog" for blog posts, "hook" for attention-grabbing hooks.'
-        ),
+      prompt: z.string().max(10000).describe('Topic, angle, audience and requirements.'),
+      content_type: z.enum(['script', 'caption', 'blog', 'hook']).describe('Draft format.'),
       platform: z
         .enum([
           'youtube',
@@ -53,27 +43,21 @@ export function registerIdeationTools(server: McpServer, profile: ToolProfile = 
           'bluesky',
         ])
         .optional()
-        .describe('Target social media platform. Helps tailor tone, length, and format.'),
+        .describe('Target channel.'),
       brand_voice: z
         .string()
         .max(500)
         .optional()
-        .describe(
-          'Tone directive (e.g. "direct, no jargon, second person" or "witty Gen-Z energy with emoji"). Leave blank to auto-load from project brand profile if project_id is set.'
-        ),
+        .describe('Tone override. Defaults to project voice.'),
       model: z
         .enum(['gemini-2.5-flash', 'gemini-2.5-pro'])
         .optional()
-        .describe(
-          'AI model to use. Defaults to gemini-2.5-flash. Use gemini-2.5-pro for highest quality. Retired provider models are intentionally not accepted.'
-        ),
+        .describe('Default gemini-2.5-flash. Higher quality with gemini-2.5-pro.'),
       project_id: z
         .string()
         .uuid()
         .optional()
-        .describe(
-          'Project ID to auto-load brand profile and performance context for prompt enrichment. Required when more than one project is accessible; omitted values auto-resolve only for a sole project.'
-        ),
+        .describe('Required unless only one project is accessible.'),
     },
     async ({ prompt, content_type, platform, brand_voice, model, project_id }) => {
       const projectResolution = await resolveProjectStrict(project_id);
@@ -200,7 +184,7 @@ export function registerIdeationTools(server: McpServer, profile: ToolProfile = 
   server.tool(
     'fetch_trends',
     profile === 'openai-review'
-      ? 'Get current trending topics for content inspiration. Source "youtube" returns trending videos with view counts, "google_trends" returns rising search terms. Results cached 1 hour — set force_refresh=true for real-time. Use results in generate_content or plan_content_week.'
+      ? 'Find trending videos or rising search terms. Cached one hour unless force_refresh is set.'
       : 'Get current trending topics for content inspiration. Source "youtube" returns trending videos with view counts, "google_trends" returns rising search terms, "rss"/"url" extracts topics from any feed or page. Results cached 1 hour — set force_refresh=true for real-time. Feed results into generate_content or plan_content_week.',
     {
       source: z
@@ -211,22 +195,13 @@ export function registerIdeationTools(server: McpServer, profile: ToolProfile = 
         )
         .describe(
           profile === 'openai-review'
-            ? 'Data source. "youtube" fetches trending videos, "google_trends" fetches daily search trends.'
+            ? 'YouTube videos or daily search trends.'
             : 'Data source. "youtube" fetches trending videos, "google_trends" fetches ' +
                 'daily search trends, "rss" fetches from a custom RSS feed URL, "url" ' +
                 'extracts trend data from a web page.'
         ),
-      category: z
-        .string()
-        .optional()
-        .describe(
-          'Category filter (for YouTube). Examples: general, entertainment, ' +
-            'education, tech, music, gaming, sports, news.'
-        ),
-      niche: z
-        .string()
-        .optional()
-        .describe('Niche keyword filter. Only return trends matching these keywords.'),
+      category: z.string().optional().describe('YouTube category.'),
+      niche: z.string().optional().describe('Keyword filter.'),
       ...(profile === 'openai-review'
         ? {}
         : {
@@ -329,12 +304,9 @@ export function registerIdeationTools(server: McpServer, profile: ToolProfile = 
   // ---------------------------------------------------------------------------
   server.tool(
     'adapt_content',
-    'Rewrite existing content for a different platform — adjusts character limits, hashtag style, tone, and CTA format automatically. Useful when the same message is needed on several platforms. Pass project_id to apply platform-specific voice overrides from your brand profile.',
+    'Rewrite supplied copy for a platform using its limits, tone, hashtags and project voice.',
     {
-      content: z
-        .string()
-        .max(5000)
-        .describe('The content to adapt. Can be a caption, script, blog excerpt, or any text.'),
+      content: z.string().max(5000).describe('Source text.'),
       source_platform: z
         .enum([
           'youtube',
@@ -347,7 +319,7 @@ export function registerIdeationTools(server: McpServer, profile: ToolProfile = 
           'bluesky',
         ])
         .optional()
-        .describe('The platform the content was originally written for. Helps preserve intent.'),
+        .describe('Original channel.'),
       target_platform: z
         .enum([
           'youtube',
@@ -359,21 +331,13 @@ export function registerIdeationTools(server: McpServer, profile: ToolProfile = 
           'threads',
           'bluesky',
         ])
-        .describe('The platform to adapt the content for.'),
-      brand_voice: z
-        .string()
-        .max(500)
-        .optional()
-        .describe(
-          'Brand voice guidelines to maintain during adaptation (e.g. "professional", "playful").'
-        ),
+        .describe('Destination.'),
+      brand_voice: z.string().max(500).optional().describe('Tone to preserve.'),
       project_id: z
         .string()
         .uuid()
         .optional()
-        .describe(
-          'Project ID to load platform voice overrides and attribute generation spend. Required when more than one project is accessible; omitted values auto-resolve only for a sole project.'
-        ),
+        .describe('Required unless only one project is accessible.'),
     },
     async ({ content, source_platform, target_platform, brand_voice, project_id }) => {
       const projectResolution = await resolveProjectStrict(project_id);

@@ -20,16 +20,10 @@ export function registerAutopilotTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'list_autopilot_configs',
-    'List autopilot configurations showing schedules, credit budgets, last run times, and active/inactive status. Use to check what is automated before creating new configs, or to find config_id for update_autopilot_config.',
+    'List automation IDs, schedules, budgets, activity and last runs.',
     {
-      active_only: z
-        .boolean()
-        .optional()
-        .describe('If true, only return active configs. Defaults to false (show all).'),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Optional response format. Defaults to text.'),
+      active_only: z.boolean().optional().describe('Default false.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({ active_only, response_format }) => {
       const format = response_format ?? 'text';
@@ -122,11 +116,8 @@ export function registerAutopilotTools(server: McpServer): void {
       schedule_days: z
         .array(z.enum(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']))
         .optional()
-        .describe('Days of the week to run (e.g., ["mon", "wed", "fri"]).'),
-      schedule_time: z
-        .string()
-        .optional()
-        .describe('Time to run in HH:MM format (24h, user timezone). E.g., "09:00".'),
+        .describe('Weekday codes, e.g. mon.'),
+      schedule_time: z.string().optional().describe('HH:MM, local 24-hour time.'),
       max_credits_per_run: z.number().optional().describe('Maximum credits per execution.'),
       max_credits_per_week: z.number().optional().describe('Maximum credits per week.'),
     },
@@ -217,12 +208,9 @@ export function registerAutopilotTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'get_autopilot_status',
-    'Get autopilot system overview: active config count, recent execution results, credits consumed, and next scheduled run time. Use as a dashboard check before modifying autopilot settings.',
+    'Inspect active automations, recent outcomes, credits and next run.',
     {
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Optional response format. Defaults to text.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({ response_format }) => {
       const format = response_format ?? 'text';
@@ -286,8 +274,7 @@ export function registerAutopilotTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'create_autopilot_config',
-    'Create a new autopilot configuration for automated content pipeline execution. ' +
-      'Defines schedule, credit budgets, and approval mode.',
+    'Configure recurring content runs, budgets and approvals.',
     {
       name: z.string().min(1).max(100).describe('Name for this autopilot config'),
       project_id: z.string().uuid().describe('Project to run autopilot for'),
@@ -299,11 +286,8 @@ export function registerAutopilotTools(server: McpServer): void {
         .array(z.enum(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']))
         .min(1)
         .describe('Days of the week to run'),
-      schedule_time: z.string().describe('Time to run in HH:MM format (24h). E.g., "09:00"'),
-      timezone: z
-        .string()
-        .optional()
-        .describe('Timezone (e.g., "America/New_York"). Defaults to UTC.'),
+      schedule_time: z.string().describe('HH:MM, 24-hour time.'),
+      timezone: z.string().optional().describe('IANA zone, default UTC.'),
       max_credits_per_run: z.number().min(0).optional().describe('Maximum credits per execution'),
       max_credits_per_week: z.number().min(0).optional().describe('Maximum credits per week'),
       approval_mode: z
@@ -311,10 +295,7 @@ export function registerAutopilotTools(server: McpServer): void {
         .default('review_low_confidence')
         .describe('How to handle post approvals'),
       is_active: z.boolean().default(true).describe('Whether to activate immediately'),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Response format. Defaults to text.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({
       name,

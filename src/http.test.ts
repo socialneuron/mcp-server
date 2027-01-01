@@ -1444,6 +1444,11 @@ describe('hosted profile HTTP contracts', () => {
           res.end(JSON.stringify({ success: true, profile: { name: 'Saved' } }));
           return;
         }
+        if (body.action === 'brand-profile' && body.projectId === PROJECT) {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ success: true, profile: { id: 'saved', project_id: PROJECT } }));
+          return;
+        }
         if (body.action === 'projects') {
           res.statusCode = 200;
           res.end(JSON.stringify({ success: true, projects: [{ id: PROJECT, name: 'BrandCo' }] }));

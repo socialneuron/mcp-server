@@ -37,6 +37,7 @@ This policy covers:
 
 | Version | Supported |
 | ------- | --------- |
+| 4.2.x   | Yes       |
 | 4.1.x   | Yes       |
 | 4.0.x   | Yes       |
 | 3.0.x   | Yes       |

@@ -1,7 +1,9 @@
+import { carouselPlatformRefusal } from '../lib/carousel-platform.js';
 import { withToolIdempotency } from '../lib/idempotency.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { callEdgeFunction } from '../lib/edge-function.js';
+import { callEdgeFunction, type EdgeFailure } from '../lib/edge-function.js';
+import { resolveMediaSettings, ESTIMATE_SOUND_ON_MODELS } from '../lib/media-quote-options.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
 import {
   getDefaultUserId,
@@ -58,6 +60,80 @@ interface AsyncJob {
     fallback_reason?: string;
     [key: string]: unknown;
   } | null;
+}
+
+// All status lookups are reads. Preserve typed failures and turn thrown
+// transport errors into the same structured recovery path without raw details.
+async function statusRead<T>(name: string, body: Record<string, unknown>) {
+  try {
+    return await callEdgeFunction<T>(name, body);
+  } catch {
+    return { data: null, error: 'Status read failed', failure: { kind: 'network' as const } };
+  }
+}
+
+export function isPollableJobId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,160}$/.test(value);
+}
+
+const JOB_STATES = new Set([
+  'queued',
+  'pending',
+  'processing',
+  'completed',
+  'failed',
+  'cancelled',
+  'canceled',
+]);
+
+function validStatusRow(job: AsyncJob | null | undefined): job is AsyncJob {
+  return (
+    !!job &&
+    isPollableJobId(job.id) &&
+    typeof job.job_type === 'string' &&
+    JOB_STATES.has(job.status) &&
+    (job.result_url == null || typeof job.result_url === 'string')
+  );
+}
+
+const MAX_STATUS_POLLS = 10;
+const pollAdvice = (seconds: number) =>
+  `Wait at least ${seconds} seconds before checking the same job_id. Stop after ${MAX_STATUS_POLLS} checks and verify the job before starting another generation.`;
+
+function lookupFailure(failure?: EdgeFailure, status?: number) {
+  const http = failure?.kind === 'http' ? failure : undefined;
+  const code = http?.status ?? status;
+  if (failure?.kind === 'auth' || code === 401 || code === 403) {
+    return toolError('permission_denied', 'This connection cannot read the job.', {
+      recover_with: ['Check the connection and project before polling again.'],
+    });
+  }
+  const wait = http?.retryAfterMs ?? 15_000;
+  const seconds = Math.max(1, Math.ceil(wait / 1000));
+  return toolError(
+    code === 429 ? 'rate_limited' : 'upstream_error',
+    code === 429
+      ? 'Job status checks are rate limited.'
+      : 'Unable to verify the current job status.',
+    {
+      details: {
+        retry_after_ms: wait,
+        retry_after_seconds: seconds,
+        max_poll_attempts: MAX_STATUS_POLLS,
+      },
+      recover_with: [pollAdvice(seconds)],
+    }
+  );
+}
+
+function pollGuidance(status: string, jobType: string) {
+  if (!['queued', 'pending', 'processing'].includes(status)) return undefined;
+  const seconds = jobType.includes('image') ? 10 : 15;
+  return {
+    poll_after_seconds: seconds,
+    max_poll_attempts: MAX_STATUS_POLLS,
+    guidance: pollAdvice(seconds),
+  };
 }
 
 function buildFallbackDisclosureLine(meta: AsyncJob['result_metadata']): string | null {
@@ -301,70 +377,25 @@ export function registerContentTools(server: McpServer): void {
           }
         }
 
-        // Keyframe contract: end_frame_url requires image_url and a keyframe-capable model.
-        const END_FRAME_SUPPORTED_MODELS = new Set<string>([
-          'kling-3',
-          'kling-3-pro',
-          'veo3-lite',
-          'hailuo-02-standard',
-          'seedance-2.6',
-          'seedance-2.6-flash',
-          'grok-imagine-1.5',
-          'wan-3.0',
-          'minimax-h3',
-        ]);
-        const hasImageUrl = typeof image_url === 'string' && image_url.trim().length > 0;
-        const hasEndFrameUrl = typeof end_frame_url === 'string' && end_frame_url.trim().length > 0;
-        if (hasEndFrameUrl && !hasImageUrl) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'end_frame_url requires image_url. Provide both image_url (start frame) and end_frame_url (end frame), or omit end_frame_url.',
-              },
-            ],
-            isError: true,
-          };
-        }
-        if (hasEndFrameUrl && !END_FRAME_SUPPORTED_MODELS.has(model)) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: `${model} does not support end_frame_url (start-to-end keyframes). Supported models: ${[...END_FRAME_SUPPORTED_MODELS].join(', ')}.`,
-              },
-            ],
-            isError: true,
-          };
-        }
-
-        const AUDIO_OFF_MODELS = new Set<string>([
-          'grok-imagine',
-          'wan-2.6',
-          'hailuo-02-standard',
-          'seedance-1.5-pro',
-        ]);
-        if (enable_audio === true && AUDIO_OFF_MODELS.has(model)) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: `${model} does not support native audio generation. Omit enable_audio or set enable_audio: false.`,
-              },
-            ],
-            isError: true,
-          };
-        }
-        if (enable_audio === true && model === 'kling-4-flash' && !reference_image_urls?.length) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'kling-4-flash only supports enable_audio when reference_image_urls are provided (reference-to-video mode).',
-              },
-            ],
-            isError: true,
-          };
+        // The model enum is validated by the registered schema. Validate
+        // overrides here, before project lookup, reservation or dispatch.
+        if (
+          resolution !== undefined ||
+          aspect_ratio !== undefined ||
+          enable_audio !== undefined ||
+          image_url ||
+          end_frame_url ||
+          reference_image_urls?.length
+        ) {
+          const settings = resolveMediaSettings('video', model, {
+            resolution,
+            aspect_ratio,
+            sound: enable_audio,
+            hasStartFrame: Boolean(image_url?.trim()),
+            hasEndFrame: Boolean(end_frame_url?.trim()),
+            referenceCount: reference_image_urls?.length,
+          });
+          if ('error' in settings) return toolError('validation_error', settings.error);
         }
 
         const projectResolution = await resolveProjectStrict(project_id);
@@ -585,6 +616,8 @@ export function registerContentTools(server: McpServer): void {
       withToolIdempotency('generate_image', args, async () => {
         const { prompt, model, aspect_ratio, image_url, project_id, response_format, max_credits } =
           args;
+        const settings = resolveMediaSettings('image', model, { aspect_ratio });
+        if ('error' in settings) return toolError('validation_error', settings.error);
         if (max_credits !== undefined && !imageCreditLimitEnabled) {
           return toolError(
             'policy_block',
@@ -644,7 +677,7 @@ export function registerContentTools(server: McpServer): void {
             prompt,
             model,
             ...(max_credits !== undefined && { max_credits }),
-            aspectRatio: aspect_ratio ?? '1:1',
+            aspectRatio: settings.aspect_ratio,
             imageUrl: image_url,
             projectId: resolvedProjectId,
           },
@@ -737,14 +770,19 @@ export function registerContentTools(server: McpServer): void {
     },
     async ({ job_id, response_format }) => {
       const format = response_format ?? 'text';
-      if (!/^[a-zA-Z0-9_.:-]{1,160}$/.test(job_id)) {
+      if (!isPollableJobId(job_id)) {
         return toolError('validation_error', 'Invalid job_id format.', {
           recover_with: ['Copy the job_id from the generation result.'],
         });
       }
 
       // Route through mcp-data EF (works with API key via gateway — no service role key needed)
-      const { data: jobData, error: jobLookupError } = await callEdgeFunction<{
+      const {
+        data: jobData,
+        error: jobLookupError,
+        failure,
+        status,
+      } = await statusRead<{
         success: boolean;
         job?: AsyncJob;
         error?: string;
@@ -752,26 +790,22 @@ export function registerContentTools(server: McpServer): void {
 
       let job: AsyncJob | null = jobData?.job ?? null;
 
-      // Distinguish "not found" (expected) from real errors (network, auth, etc.)
-      const isNotFoundError = jobLookupError && /not found/i.test(jobLookupError);
-      if (jobLookupError && !isNotFoundError) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: `Failed to look up job: ${jobLookupError}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      if (!job) {
+      const lookupStatus = failure?.kind === 'http' ? failure.status : status;
+      if (
+        lookupStatus === 404 ||
+        (!failure &&
+          !job &&
+          (/not found/i.test(jobLookupError ?? jobData?.error ?? '') || jobData?.success === true))
+      ) {
         return toolError('not_found', 'No job found for this ID on this connection.', {
           recover_with: [
             'Verify the original job_id and project before requesting another generation.',
           ],
         });
+      }
+
+      if (jobLookupError || failure || jobData?.success !== true || !validStatusRow(job)) {
+        return lookupFailure(failure, status);
       }
 
       // Project discovery (F1, 2026-07-15): when the caller's own project
@@ -793,10 +827,25 @@ export function registerContentTools(server: McpServer): void {
 
       // If job is still pending/processing, try to get live status from the upstream task-status adapter
       if (job.external_id && (job.status === 'pending' || job.status === 'processing')) {
-        const { data: liveStatus } = await callEdgeFunction<JobStatusResponse>('kie-task-status', {
+        const {
+          data: liveStatus,
+          failure: liveFailure,
+          error: liveError,
+          status: liveHttp,
+        } = await statusRead<JobStatusResponse>('kie-task-status', {
           taskId: job.external_id,
           model: job.model,
         });
+
+        if (
+          liveFailure ||
+          liveError ||
+          !liveStatus ||
+          !JOB_STATES.has(liveStatus.status) ||
+          (liveStatus.resultUrl != null && typeof liveStatus.resultUrl !== 'string')
+        ) {
+          return lookupFailure(liveFailure, liveHttp);
+        }
 
         if (liveStatus) {
           // Completion can race the initial lookup while the worker stores the result.
@@ -805,11 +854,16 @@ export function registerContentTools(server: McpServer): void {
             liveStatus.status === 'completed' &&
             (!job.result_url || job.result_url.startsWith('http'))
           ) {
-            const { data: refreshed, error: refreshError } = await callEdgeFunction<{
+            const { data: refreshed, error: refreshError } = await statusRead<{
               success: boolean;
               job?: AsyncJob;
             }>('mcp-data', { action: 'job-status', jobId: job_id });
-            if (!refreshError && refreshed?.success && refreshed.job?.id === job.id) {
+            if (
+              !refreshError &&
+              refreshed?.success &&
+              validStatusRow(refreshed.job) &&
+              refreshed.job.id === job.id
+            ) {
               job = refreshed.job;
             }
           }
@@ -821,6 +875,8 @@ export function registerContentTools(server: McpServer): void {
             `Status: ${livePayload.status}`,
             `Progress: ${livePayload.progress}%`,
           ];
+          const poll = pollGuidance(livePayload.status, job.job_type);
+          if (poll) lines.push(poll.guidance);
           if (livePayload.r2_key) {
             const filename = livePayload.r2_key.split('/').pop() || 'media';
             lines.push(`Media ready: ${filename}`);
@@ -870,6 +926,7 @@ export function registerContentTools(server: McpServer): void {
                     asEnvelope({
                       ...liveStatus,
                       ...livePayload,
+                      ...poll,
                       // Do not retain provider URLs in the legacy multi-image alias.
                       ...(livePayload.r2_key ? { allImageUrls: livePayload.all_urls } : {}),
                       ...(projectsDisclosure ? { projects: projectsDisclosure } : {}),
@@ -894,6 +951,9 @@ export function registerContentTools(server: McpServer): void {
         `Model: ${job.model}`,
         `Status: ${job.status}`,
       ];
+      const storedPayload = buildCheckStatusPayload(job);
+      const poll = pollGuidance(storedPayload.status, job.job_type);
+      if (poll) lines.push(poll.guidance);
       if (job.result_url) {
         const isR2Key = !job.result_url.startsWith('http');
         if (isR2Key) {
@@ -951,7 +1011,8 @@ export function registerContentTools(server: McpServer): void {
         // lib/checkStatusShape.ts is the single stable shape.
         const enriched = {
           ...job,
-          ...buildCheckStatusPayload(job),
+          ...storedPayload,
+          ...poll,
           ...(projectsDisclosure ? { projects: projectsDisclosure } : {}),
         };
         return {
@@ -1755,6 +1816,8 @@ Return ONLY valid JSON in this exact format:
       project_id,
       response_format,
     }) => {
+      const platformRefusal = carouselPlatformRefusal(platform);
+      if (platformRefusal) return platformRefusal;
       const format = response_format ?? 'json';
       const projectResolution = await resolveProjectStrict(project_id);
       if (!projectResolution.projectId) {

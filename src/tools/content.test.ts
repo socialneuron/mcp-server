@@ -114,19 +114,29 @@ describe('content tools', () => {
       expect(mockCallEdge.mock.lastCall?.[1]).toMatchObject({ model, duration, enableAudio });
     });
 
-    it('dispatches veo3-lite at 8 seconds and 1080p and preserves explicit audio settings', async () => {
-      mockCallEdge.mockResolvedValueOnce({ data: { asyncJobId: 'video-job' }, error: null });
-      await server.getHandler('generate_video')!({
+    it('rejects unsupported veo3-lite resolution overrides before dispatch and dispatches valid 8s/1080p settings', async () => {
+      const rejected = await server.getHandler('generate_video')!({
         prompt: 'test',
         model: 'veo3-lite',
         duration: 15,
         resolution: '480p',
         enable_audio: false,
       });
+      expect(rejected.isError).toBe(true);
+      expect(rejected.structuredContent?.error?.error_type).toBe('validation_error');
+      expect(mockCallEdge).not.toHaveBeenCalled();
+
+      mockCallEdge.mockResolvedValueOnce({ data: { asyncJobId: 'video-job' }, error: null });
+      await server.getHandler('generate_video')!({
+        prompt: 'test',
+        model: 'veo3-lite',
+        resolution: '1080p',
+        enable_audio: true,
+      });
       expect(mockCallEdge.mock.lastCall?.[1]).toMatchObject({
         duration: 8,
         resolution: '1080p',
-        enableAudio: false,
+        enableAudio: true,
       });
     });
 

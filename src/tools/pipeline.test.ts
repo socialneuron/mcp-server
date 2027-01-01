@@ -33,6 +33,44 @@ describe('pipeline tools', () => {
   // check_pipeline_readiness
   // =========================================================================
   describe('check_pipeline_readiness', () => {
+    it('checks timestamps even if the server reports stale or expired insights as fresh', async () => {
+      const generated_at = new Date(Date.now() - 163 * 86400000).toISOString();
+      for (const latest_insight of [
+        { generated_at },
+        { generated_at: new Date().toISOString(), expires_at: generated_at },
+      ]) {
+        mockCallEdgeFunction.mockResolvedValueOnce({
+          data: {
+            success: true,
+            credits: 100,
+            connected_platforms: [],
+            missing_platforms: [],
+            pending_approvals: 0,
+            has_brand: true,
+            latest_insight,
+            insights_fresh: true,
+            insight_age: 0,
+          },
+          error: null,
+        });
+        const data = JSON.parse(
+          (
+            await server.getHandler('check_pipeline_readiness')!({
+              platforms: ['twitter'],
+              estimated_posts: 1,
+              response_format: 'json',
+            })
+          ).content[0].text
+        ).data;
+        expect(data.checks.insights_available).toMatchObject({
+          fresh: false,
+          count: 0,
+          last_generated_at: latest_insight.generated_at,
+        });
+        expect(data.warnings.join(' ')).toContain(latest_insight.generated_at);
+      }
+    });
+
     it('fails closed before readiness lookup when project scope is ambiguous', async () => {
       mockResolveProjectStrict.mockResolvedValueOnce({
         error: 'project_id is required — your account has 2 projects.',

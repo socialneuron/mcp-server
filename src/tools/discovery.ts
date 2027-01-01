@@ -309,9 +309,13 @@ export function registerDiscoveryTools(
             description: t.description,
             ...(hasKnownScopes || scope ? { required_scope: t.scope } : {}),
             ...(hasKnownScopes ? { available: isAvailable(t) } : {}),
-            ...(t.task_intent ? { task_intent: t.task_intent } : {}),
-            ...(t.use_when ? { use_when: t.use_when } : {}),
-            ...(t.avoid_when ? { avoid_when: t.avoid_when } : {}),
+            // Broad inventories stay compact. Targeted searches carry the
+            // selection guidance, and full detail always includes it.
+            ...((query || module || scope) && {
+              ...(t.task_intent ? { task_intent: t.task_intent } : {}),
+              ...(t.use_when ? { use_when: t.use_when } : {}),
+              ...(t.avoid_when ? { avoid_when: t.avoid_when } : {}),
+            }),
           }));
           break;
         case 'full':

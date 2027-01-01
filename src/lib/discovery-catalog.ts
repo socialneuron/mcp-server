@@ -17,11 +17,14 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerAllTools } from './register-tools.js';
 import { publicToolsForProfile, type ToolProfile } from './tool-profile.js';
+import { isCalendarPulseV2Enabled } from '../apps/calendar-pulse-flag.js';
+import type { ToolSecurityScheme } from './tool-annotations.js';
 import { MCP_VERSION } from './version.js';
 
 export type DiscoveryTool = {
   name: string;
   title?: string;
+  securitySchemes?: ToolSecurityScheme[];
   description: string;
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[] };
   /**
@@ -37,7 +40,7 @@ export type DiscoveryTool = {
 
 type ListedToolMetadata = Pick<
   DiscoveryTool,
-  'title' | 'annotations' | '_meta' | 'outputSchema'
+  'title' | 'annotations' | '_meta' | 'outputSchema' | 'securitySchemes'
 > & {
   /** The registered description: what the tool does, its limits and its cost. */
   description?: string;
@@ -45,14 +48,15 @@ type ListedToolMetadata = Pick<
 
 const PUBLIC_SCHEMA_OMIT_PROPERTIES: Record<string, string[]> = {};
 
-const cached = new Map<ToolProfile, Promise<DiscoveryTool[]>>();
+const cached = new Map<string, Promise<DiscoveryTool[]>>();
 
 /** Build (once, memoized) the discovery catalog enriched with real input schemas. */
 export function buildDiscoveryCatalog(profile: ToolProfile = 'full'): Promise<DiscoveryTool[]> {
-  const existing = cached.get(profile);
+  const key = `${profile}:${isCalendarPulseV2Enabled() ? 'v2' : 'v1'}:${process.env.MCP_MEDIA_PREVIEW_APP_ENABLED === 'true' ? 'mp1' : 'mp0'}`;
+  const existing = cached.get(key);
   if (existing) return existing;
   const catalog = computeDiscoveryCatalog(profile);
-  cached.set(profile, catalog);
+  cached.set(key, catalog);
   return catalog;
 }
 
@@ -81,6 +85,7 @@ async function computeDiscoveryCatalog(profile: ToolProfile): Promise<DiscoveryT
               tools: Array<{
                 name: string;
                 title?: string;
+                securitySchemes?: ToolSecurityScheme[];
                 description?: string;
                 outputSchema?: DiscoveryTool['outputSchema'];
                 annotations?: DiscoveryTool['annotations'];
@@ -105,6 +110,7 @@ async function computeDiscoveryCatalog(profile: ToolProfile): Promise<DiscoveryT
           ...(t.description?.trim() ? { description: t.description } : {}),
           ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
           ...(t.annotations ? { annotations: t.annotations } : {}),
+          ...(t.securitySchemes ? { securitySchemes: t.securitySchemes } : {}),
           ...(t._meta ? { _meta: t._meta } : {}),
         });
         const props = t.inputSchema?.properties;
@@ -145,6 +151,7 @@ async function computeDiscoveryCatalog(profile: ToolProfile): Promise<DiscoveryT
       ),
       ...(meta?.outputSchema ? { outputSchema: meta.outputSchema } : {}),
       ...(meta?.annotations ? { annotations: meta.annotations } : {}),
+      ...(meta?.securitySchemes ? { securitySchemes: meta.securitySchemes } : {}),
       ...(meta?._meta ? { _meta: meta._meta } : {}),
     };
   });

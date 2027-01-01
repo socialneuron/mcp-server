@@ -28,7 +28,7 @@ describe('generation request_id wiring', () => {
       const args = {
         request_id: '11111111-1111-4111-8111-111111111111',
         project_id: 'p',
-        prompt: 'test',
+        ...(name === 'create_carousel' ? { topic: 'test' } : { prompt: 'test' }),
       };
       expect(await server.getHandler(name)!(args)).toEqual({
         content: [{ type: 'text', text: 'cached-result' }],

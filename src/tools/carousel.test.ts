@@ -10,7 +10,8 @@ import {
 } from './carousel.js';
 import { registerContentTools } from './content.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
-import { isNoStore } from '../lib/idempotency.js';
+import { IdempotencyCache, isNoStore, shouldStoreIdempotencyResult } from '../lib/idempotency.js';
+import { httpStatusForResult } from '../lib/rest-invoke.js';
 import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
 
 const mockCallEdge = vi.mocked(callEdgeFunction);
@@ -95,6 +96,7 @@ function makeImageResponse(jobId: string) {
     data: {
       taskId: jobId,
       asyncJobId: jobId,
+      status: 'processing',
       model: 'flux-pro',
     },
     error: null,
@@ -120,6 +122,18 @@ describe('carousel tools', () => {
   });
 
   describe('create_carousel', () => {
+    it('refuses a blank topic before any project lookup or generation', async () => {
+      mockCallEdge.mockResolvedValue({ data: null, error: null });
+      const result = await server.getHandler('create_carousel')!({
+        topic: '  \t ',
+        image_model: 'flux-pro',
+        slide_count: 3,
+      });
+      expect(result.structuredContent?.error?.error_type).toBe('validation_error');
+      expect(mockResolveProjectStrict).not.toHaveBeenCalled();
+      expect(mockCallEdge).not.toHaveBeenCalled();
+    });
+
     it('generates text + kicks off image jobs for each slide', async () => {
       mockCallEdge.mockResolvedValueOnce({ data: null, error: null });
       // Phase 1: carousel text
@@ -302,7 +316,7 @@ describe('carousel tools', () => {
       // Should not be a full error — partial success
       expect(result.isError).toBeUndefined();
       const text = result.content[0].text;
-      expect(text).toContain('2 image jobs');
+      expect(text).toContain('2/3 image jobs');
       expect(text).toContain('WARNING');
       expect(text).toContain('1/3 image generations failed');
       // Partial success is a real result and stays replayable.
@@ -335,7 +349,7 @@ describe('carousel tools', () => {
       const handler = server.getHandler('create_carousel')!;
       await handler({
         topic: 'test',
-        image_model: 'muse-image-2',
+        image_model: 'imagen4',
         image_style_suffix: 'dark moody cinematic',
       });
 
@@ -422,7 +436,7 @@ describe('carousel tools', () => {
       { imageModel: 'seedream-5.5' as const, requestedRatio: undefined },
       { imageModel: 'seedream-5.5' as const, requestedRatio: '4:5' as const },
     ])(
-      'uses provider-supported 3:4 portrait art for $imageModel when the deck ratio is 4:5',
+      'uses 3:4 art by default for $imageModel and refuses an explicit unsupported ratio ($requestedRatio)',
       async ({ imageModel, requestedRatio }) => {
         mockCallEdge.mockResolvedValueOnce({ data: null, error: null });
         mockCallEdge.mockResolvedValueOnce(makeCarouselResponse(2));
@@ -430,11 +444,17 @@ describe('carousel tools', () => {
         mockCallEdge.mockResolvedValueOnce(makeImageResponse('j2'));
 
         const handler = server.getHandler('create_carousel')!;
-        await handler({
+        const result = await handler({
           topic: 'provider-safe portrait ratio',
           image_model: imageModel,
           ...(requestedRatio && { aspect_ratio: requestedRatio }),
         });
+        if (requestedRatio) {
+          expect(result.isError).toBe(true);
+          expect(mockCallEdge).not.toHaveBeenCalled();
+          return;
+        }
+        expect(result.content[0].text).toContain('3:4');
 
         expect(mockCallEdge).toHaveBeenCalledWith(
           'generate-carousel',
@@ -449,6 +469,200 @@ describe('carousel tools', () => {
         }
       }
     );
+
+    it.each(['refunded', 'failed_no_charge'])(
+      'excludes a queued slide with a valid job ID when billing is %s',
+      async billing_status => {
+        mockCallEdge
+          .mockResolvedValueOnce({ data: null, error: null })
+          .mockResolvedValueOnce(makeCarouselResponse(2))
+          .mockResolvedValueOnce({
+            data: { asyncJobId: 'rejected-job', status: 'queued', billing_status },
+            error: null,
+          })
+          .mockResolvedValueOnce(makeImageResponse('accepted-job'));
+        const result = await server.getHandler('create_carousel')!({
+          topic: 'brief',
+          image_model: 'flux-pro',
+          response_format: 'json',
+        });
+        const { data } = JSON.parse(result.content[0].text);
+        expect(data).toMatchObject({
+          status: 'partial',
+          imagesStarted: 1,
+          jobIds: ['accepted-job'],
+          failedSlides: [{ jobId: 'rejected-job', status: 'queued', billing_status }],
+        });
+        expect(data.slides[0].imageJobId).toBeNull();
+      }
+    );
+
+    it.each([0, 1])(
+      'reports %i/3 confirmed jobs without a scheduling or automatic retry instruction',
+      async started => {
+        for (const response_format of ['text', 'json']) {
+          mockCallEdge
+            .mockResolvedValueOnce({ data: null, error: null })
+            .mockResolvedValueOnce(makeCarouselResponse())
+            .mockResolvedValueOnce({
+              data: {
+                asyncJobId: 'failed-id',
+                status: 'failed',
+                creditsDeducted: 30,
+                credits_charged: 0,
+                credits_refunded: 30,
+                billing_status: 'refunded',
+                failure_reason: 'unavailable',
+              },
+              error: null,
+            })
+            .mockResolvedValueOnce(makeImageResponse('bad id!'))
+            .mockResolvedValueOnce(
+              started
+                ? {
+                    data: {
+                      taskId: 'ok',
+                      status: 'processing',
+                      billing_status: 'reserved',
+                      credits_reserved: 20,
+                      credits_charged: 0,
+                    },
+                    error: null,
+                  }
+                : { data: null, error: 'timeout', failure: { kind: 'timeout' } }
+            );
+          const result = await server.getHandler('create_carousel')!({
+            topic: 'brief',
+            image_model: 'flux-pro',
+            response_format,
+          });
+          const text = result.content[0].text;
+          expect(text).not.toMatch(/schedule_post|generate_image manually|pending/i);
+          expect(text).toContain('refunded');
+          expect(
+            shouldStoreIdempotencyResult(result, {
+              kind: 'project-scoped',
+              projectIds: ['test-project-id'],
+            })
+          ).toBe(true);
+          if (response_format === 'text') {
+            expect(text).toContain(started + '/3');
+            expect(text.includes('check_status')).toBe(Boolean(started));
+          } else {
+            const { data } = JSON.parse(text);
+            expect(data.jobIds).toEqual(started ? ['ok'] : []);
+            expect(data.status).toBe(started ? 'partial' : 'failed');
+            expect(data.failedSlides[0]).toMatchObject({
+              jobId: 'failed-id',
+              billing_status: 'refunded',
+              credits_refunded: 30,
+              credits_charged: 0,
+              failure_reason: 'unavailable',
+            });
+            expect(data.credits).toMatchObject({ imagesCharged: 0, imagesRefunded: 30 });
+            if (started)
+              expect(data.slides[2]).toMatchObject({
+                imageBillingStatus: 'reserved',
+                credits_reserved: 20,
+                credits_charged: 0,
+              });
+          }
+        }
+      }
+    );
+
+    it.each(['json', 'text'])(
+      'retains replay protection after all slide timeouts in %s',
+      async response_format => {
+        mockCallEdge
+          .mockResolvedValueOnce({ data: null, error: null })
+          .mockResolvedValueOnce(makeCarouselResponse())
+          .mockResolvedValue({ data: null, error: 'timeout', failure: { kind: 'timeout' } });
+        const args = { topic: 'brief', image_model: 'flux-pro', response_format };
+        const cache = new IdempotencyCache();
+        const run = () =>
+          cache.run(
+            'test-user',
+            'create_carousel',
+            'key',
+            args,
+            () => server.getHandler('create_carousel')!(args),
+            {
+              expectedWrapperProjectId: 'test-project-id',
+              projectScope: 'test-project-id',
+              authorizeReplay: async () => 'ok' as const,
+            }
+          );
+        vi.stubEnv('MCP_IDEMPOTENT_REPLAY', '1');
+        try {
+          const result = await run();
+          expect(await run()).toEqual(result);
+          expect(mockCallEdge.mock.calls.filter(c => c[0] === 'kie-image-generate')).toHaveLength(
+            3
+          );
+          expect(
+            shouldStoreIdempotencyResult(result, {
+              kind: 'project-scoped',
+              projectIds: ['test-project-id'],
+            })
+          ).toBe(true);
+          expect(result.content[0].text).not.toContain('schedule_post');
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
+
+    it('does not count duplicate IDs as separate confirmed starts', async () => {
+      mockCallEdge
+        .mockResolvedValueOnce({ data: null, error: null })
+        .mockResolvedValueOnce(makeCarouselResponse())
+        .mockResolvedValue(makeImageResponse('repeated'));
+      const result = await server.getHandler('create_carousel')!({
+        topic: 'brief',
+        image_model: 'flux-pro',
+      });
+      expect(result.content[0].text).not.toContain('schedule_post');
+      expect(result.content[0].text).toContain('1/3');
+    });
+
+    it('only permits uncached retry for proven pre-dispatch refusals', async () => {
+      const deck = makeCarouselResponse();
+      deck.data.carousel.credits.used = 0;
+      const now = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+      try {
+        for (const code of ['tool_rate_limit', 'other']) {
+          mockCallEdge
+            .mockResolvedValueOnce({ data: null, error: null })
+            .mockResolvedValueOnce(deck)
+            .mockResolvedValue({
+              data: null,
+              error: 'limited',
+              failure: { kind: 'http', status: 429, code },
+            });
+          now.mockReturnValueOnce(0);
+          const result = await server.getHandler('create_carousel')!({
+            topic: 'brief',
+            image_model: 'flux-pro',
+          });
+          expect(isNoStore(result)).toBe(code === 'tool_rate_limit');
+        }
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it('rejects a different visual brand before fetching the profile or creating anything', async () => {
+      mockCallEdge.mockResolvedValue({ data: null, error: 'unreachable' });
+      const result = await server.getHandler('create_carousel')!({
+        topic: 'brief',
+        image_model: 'flux-pro',
+        project_id: 'A',
+        brand_id: 'B',
+      });
+      expect(mockCallEdge).not.toHaveBeenCalled();
+      expect(result.structuredContent.error.error_type).toBe('validation_error');
+    });
 
     it('handles all image failures as error status in log', async () => {
       mockCallEdge.mockResolvedValueOnce({ data: null, error: null });
@@ -466,8 +680,8 @@ describe('carousel tools', () => {
       const parsed = JSON.parse(result.content[0].text);
       expect(parsed.data.jobIds).toHaveLength(0);
       expect(parsed.data.failedSlides).toHaveLength(2);
-      // A request_id retry must run again rather than replay this failure.
-      expect(isNoStore(result)).toBe(true);
+      // A generic error gives no evidence that dispatch never happened.
+      expect(isNoStore(result)).toBe(false);
     });
 
     it('includes credit breakdown in json response', async () => {
@@ -511,6 +725,7 @@ describe('carousel tools', () => {
       const result = await handler({
         topic: 'brand test',
         image_model: 'flux-pro',
+        project_id: 'proj_abc',
         brand_id: 'proj_abc',
       });
 
@@ -556,7 +771,12 @@ describe('carousel tools', () => {
       mockCallEdge.mockResolvedValueOnce(makeImageResponse('logo_j2'));
 
       const handler = server.getHandler('create_carousel')!;
-      await handler({ topic: 'logo test', image_model: 'flux-pro', brand_id: 'proj_abc' });
+      await handler({
+        topic: 'logo test',
+        image_model: 'flux-pro',
+        project_id: 'proj_abc',
+        brand_id: 'proj_abc',
+      });
 
       const imageCalls = mockCallEdge.mock.calls.filter(c => c[0] === 'kie-image-generate');
       expect(imageCalls).toHaveLength(2);
@@ -601,6 +821,7 @@ describe('carousel tools', () => {
       await handler({
         topic: 'the moon landing conspiracy debunked',
         image_model: 'flux-pro',
+        project_id: 'proj_solstice',
         brand_id: 'proj_solstice',
       });
 
@@ -626,6 +847,7 @@ describe('carousel tools', () => {
       const result = await handler({
         topic: 'logo test',
         image_model: 'imagen4',
+        project_id: 'proj_logo',
         brand_id: 'proj_logo',
         response_format: 'json',
       });
@@ -658,6 +880,7 @@ describe('carousel tools', () => {
       const result = await handler({
         topic: 'logo only test',
         image_model: 'flux-pro',
+        project_id: 'proj_logo_only',
         brand_id: 'proj_logo_only',
         response_format: 'json',
       });
@@ -684,6 +907,7 @@ describe('carousel tools', () => {
       const result = await handler({
         topic: 'fallback test',
         image_model: 'flux-pro',
+        project_id: 'proj_missing',
         brand_id: 'proj_missing',
         response_format: 'json',
       });
@@ -1113,6 +1337,28 @@ describe('carousel tools', () => {
   });
 });
 
+describe('models our supplier stopped serving are not offered', () => {
+  const server = createMockServer();
+  registerCarouselTools(server as any);
+  registerContentTools(server as any);
+  // Preserve the registered schemas when another suite clears mock history.
+  const registrations = [...server.tool.mock.calls];
+  const field = (tool: string, name: string) =>
+    registrations.find(call => call[0] === tool)![2][name];
+
+  it('Midjourney, for a carousel or a picture', () => {
+    expect(field('create_carousel', 'image_model').safeParse('midjourney').success).toBe(false);
+    expect(field('generate_image', 'model').safeParse('midjourney').success).toBe(false);
+    expect(field('generate_image', 'model').safeParse('nano-banana').success).toBe(true);
+  });
+
+  it('Veo Fast and Veo Quality', () => {
+    expect(field('generate_video', 'model').safeParse('veo3-fast').success).toBe(false);
+    expect(field('generate_video', 'model').safeParse('veo3-quality').success).toBe(false);
+    expect(field('generate_video', 'model').safeParse('grok-imagine').success).toBe(true);
+  });
+});
+
 /**
  * 2026-11-10: every other tool names this platform 'twitter'; the two carousel
  * tools alone used 'x', so a client that carried 'twitter' over was rejected
@@ -1141,6 +1387,50 @@ describe.each([
   it('stays optional and still rejects unknown platforms', () => {
     expect(platform.safeParse(undefined).success).toBe(true);
     expect(platform.safeParse('facebook').success).toBe(false);
+  });
+});
+
+describe.each([
+  ['create_carousel', registerCarouselTools, { image_model: 'flux-pro' }],
+  ['generate_carousel', registerContentTools, {}],
+] as const)('%s for a platform that cannot publish carousels', (toolName, register, extra) => {
+  const args = { topic: 'Five onboarding mistakes', slide_count: 3, ...extra };
+  let handler: (input: Record<string, unknown>) => Promise<{
+    isError?: boolean;
+    content: Array<{ text: string }>;
+  }>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    const server = createMockServer();
+    register(server as any);
+    handler = server.getHandler(toolName)! as typeof handler;
+    mockCallEdge.mockResolvedValue(makeCarouselResponse() as any);
+  });
+
+  it.each([
+    ['linkedin', 'LinkedIn'],
+    ['tiktok', 'TikTok'],
+    ['x', 'X'],
+  ])('refuses %s before any paid call', async (platform, name) => {
+    const result = await handler({ ...args, platform });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(`can't publish a multi-slide post to ${name}`);
+    expect(result.content[0].text).toContain('no credits were used');
+    expect(mockCallEdge).not.toHaveBeenCalled();
+  });
+
+  it('answers 400 over REST, without looking up the project', async () => {
+    const result = await handler({ ...args, platform: 'linkedin', request_id: 'req-carousel-1' });
+    // The SDK drops structuredContent for these tools, so check the text on its own too.
+    expect(httpStatusForResult(result as never)).toBe(400);
+    expect(httpStatusForResult({ isError: true, content: result.content } as never)).toBe(400);
+    expect(mockResolveProjectStrict).not.toHaveBeenCalled();
+  });
+
+  it.each(['instagram', undefined])('still generates for platform %s', async platform => {
+    await handler({ ...args, platform });
+    expect(mockCallEdge.mock.calls.some(call => call[0] === 'generate-carousel')).toBe(true);
   });
 });
 
@@ -1180,7 +1470,11 @@ describe('create_carousel: a constraint failure names the rules', () => {
       },
     });
     const handler = server.getHandler('create_carousel')!;
-    const result = await handler({ topic: 'Reuse your best post idea', slide_count: 3 });
+    const result = await handler({
+      topic: 'Reuse your best post idea',
+      slide_count: 3,
+      image_model: 'nano-banana',
+    });
     expect(result.isError).toBe(true);
     const text = result.content[0].text as string;
     expect(text).toContain('Carousel text generation failed: carousel_text_violates_constraints');
@@ -1221,7 +1515,7 @@ describe('create_carousel: relays the server text check', () => {
 
 describe('create_carousel: a rate-limited slide waits and retries', () => {
   const ok = (jobId: string) => ({
-    data: { taskId: jobId, asyncJobId: jobId, creditsDeducted: 15 },
+    data: { taskId: jobId, asyncJobId: jobId, status: 'processing', creditsDeducted: 15 },
     error: null,
   });
   const limited = (retryAfterMs?: number) => ({
@@ -1316,6 +1610,7 @@ describe('create_carousel: a rate-limited slide waits and retries', () => {
     vi.clearAllMocks();
     const server = createMockServer();
     registerCarouselTools(server as any);
+    mockResolveProjectStrict.mockResolvedValueOnce({ projectId: 'brand-1' });
     // The lookup before the text call takes 46 s: past the 45 s deadline before any slide is sent.
     mockCallEdge.mockImplementationOnce(
       () =>

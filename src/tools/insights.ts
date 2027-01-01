@@ -34,9 +34,7 @@ export function registerInsightsTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'get_performance_insights',
-    'Query project-scoped performance insights derived from post analytics. Returns metrics ' +
-      'like engagement rate, view velocity, and click rate aggregated over time. ' +
-      'Use this to understand what content is performing well.',
+    'Get project performance insights. Cached insights must be unexpired and generated within the last 30 days or the shorter requested period.',
     {
       insight_type: z
         .enum(['top_hooks', 'optimal_timing', 'best_models', 'competitor_patterns'])
@@ -47,21 +45,10 @@ export function registerInsightsTools(server: McpServer): void {
         .min(1)
         .max(90)
         .optional()
-        .describe('Number of days to look back. Defaults to 30. Max 90.'),
-      limit: z
-        .number()
-        .min(1)
-        .max(50)
-        .optional()
-        .describe('Maximum number of insights to return. Defaults to 10.'),
-      project_id: z
-        .string()
-        .optional()
-        .describe('Project ID. Defaults to the active project context.'),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Optional response format. Defaults to text.'),
+        .describe('Measurement days (default 30). Cached insights have a 30-day freshness cap.'),
+      limit: z.number().min(1).max(50).optional().describe('Default 10.'),
+      project_id: z.string().optional().describe('Defaults to active project.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({ insight_type, days, limit, project_id, response_format }) => {
       const format = response_format ?? 'text';
@@ -142,7 +129,7 @@ export function registerInsightsTools(server: McpServer): void {
           content: [
             {
               type: 'text' as const,
-              text: `No performance insights found for the last ${lookbackDays} days${insight_type ? ` (type: ${insight_type})` : ''}.`,
+              text: `No performance insights found for the last ${Math.min(lookbackDays, 30)} days${insight_type ? ` (type: ${insight_type})` : ''}. Cached insights must be unexpired and meet the 30-day freshness limit${lookbackDays > 30 ? `, even for a ${lookbackDays}-day measurement period` : ''}.`,
             },
           ],
         };
@@ -201,25 +188,12 @@ export function registerInsightsTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'get_best_posting_times',
-    'Analyze project-scoped post analytics data to find the best times to post for maximum ' +
-      'engagement. Returns the top 5 time slots (day of week + hour) ranked ' +
-      'by average engagement.',
+    'Rank the top five project posting slots by average engagement, weekday and hour.',
     {
       platform: z.enum(PLATFORM_ENUM).optional().describe('Filter to a specific platform.'),
-      days: z
-        .number()
-        .min(1)
-        .max(90)
-        .optional()
-        .describe('Number of days to analyze. Defaults to 30. Max 90.'),
-      project_id: z
-        .string()
-        .optional()
-        .describe('Project ID. Defaults to the active project context.'),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Optional response format. Defaults to text.'),
+      days: z.number().min(1).max(90).optional().describe('Default 30.'),
+      project_id: z.string().optional().describe('Defaults to active project.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({ platform, days, project_id, response_format }) => {
       const format = response_format ?? 'text';

@@ -27,7 +27,9 @@ describe('hosted performance insights', () => {
       if (response_format === 'json') {
         expect(JSON.parse(result.content[0].text).data.days).toBe(90);
       } else {
-        expect(result.content[0].text).toBe('No performance insights found for the last 90 days.');
+        expect(result.content[0].text).toBe(
+          'No performance insights found for the last 30 days. Cached insights must be unexpired and meet the 30-day freshness limit, even for a 90-day measurement period.'
+        );
       }
     }
   });

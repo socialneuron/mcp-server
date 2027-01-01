@@ -1,10 +1,14 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const apps = ['content-calendar', 'analytics-pulse'];
-const standaloneApps = ['upload-session', 'media-preview'];
+const versions = [
+  { version: 'v1', source: 'mcp-app.v1.html' },
+  { version: 'v2', source: 'mcp-app.html' },
+];
+const standaloneApps = ['upload-session', 'media-preview', 'studio'];
 const requiredPackages = ['@modelcontextprotocol/client', '@modelcontextprotocol/core'];
 const separator = '\n-----\n';
 const closingHead = Buffer.from('</head>');
@@ -56,6 +60,20 @@ function licenseBundle(records) {
   return Buffer.concat(chunks);
 }
 
+async function prepareAppVersion(app, version, sourceFile, licenses) {
+  const source = await readFile(path.join(root, 'apps', app, 'dist', version, sourceFile));
+  const sourceText = decodeUtf8(source);
+  const index = source.indexOf(closingHead);
+  if (index < 0 || source.indexOf(closingHead, index + closingHead.length) !== -1 ||
+      sourceText.includes('sn-third-party-licenses')) {
+    throw new Error(app + '/' + version + ': expected one exact closing head and no existing attribution marker');
+  }
+  const escaped = decodeUtf8(licenses).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  const block = Buffer.from('<template id="sn-third-party-licenses"><pre>' + escaped + '</pre></template>');
+  const html = Buffer.concat([source.subarray(0, index), block, source.subarray(index)]);
+  return { directory: path.join(root, 'dist', 'apps', app, version), html, licenses };
+}
+
 async function prepareApp(app) {
   const lock = JSON.parse(await readFile(path.join(root, 'apps', app, 'package-lock.json'), 'utf8'));
   if (![2, 3].includes(lock.lockfileVersion) || !lock.packages ||
@@ -65,22 +83,23 @@ async function prepareApp(app) {
   const records = [];
   for (const name of requiredPackages) records.push(await readLicenseRecord(app, name, lock));
   const licenses = licenseBundle(records);
-  const source = await readFile(path.join(root, 'apps', app, 'dist', 'mcp-app.html'));
-  const sourceText = decodeUtf8(source);
-  const index = source.indexOf(closingHead);
-  if (index < 0 || source.indexOf(closingHead, index + closingHead.length) !== -1 ||
-      sourceText.includes('sn-third-party-licenses')) {
-    throw new Error(app + ': expected one exact closing head and no existing attribution marker');
+  const outputs = [];
+  for (const { version, source } of versions) {
+    outputs.push(await prepareAppVersion(app, version, source, licenses));
   }
-  const escaped = decodeUtf8(licenses).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-  const block = Buffer.from('<template id="sn-third-party-licenses"><pre>' + escaped + '</pre></template>');
-  const html = Buffer.concat([source.subarray(0, index), block, source.subarray(index)]);
-  return { directory: path.join(root, 'dist', 'apps', app), html, licenses };
+  return outputs;
 }
 
-// Validate every app before changing any published output.
+// Validate every app version before changing any published output.
 const prepared = [];
-for (const app of apps) prepared.push(await prepareApp(app));
+for (const app of apps) prepared.push(...(await prepareApp(app)));
+
+// Remove any stale unversioned Calendar/Pulse copies from earlier builds so
+// versioned resource handlers can never confuse v1 and v2 artifacts.
+for (const app of apps) {
+  await rm(path.join(root, 'dist', 'apps', app, 'mcp-app.html'), { force: true });
+}
+
 for (const output of prepared) {
   await mkdir(output.directory, { recursive: true });
   await writeFile(path.join(output.directory, 'mcp-app.html'), output.html);
@@ -94,6 +113,6 @@ for (const app of standaloneApps) {
 }
 console.log(
   'Copied ' +
-    (apps.length + standaloneApps.length) +
+    (prepared.length + standaloneApps.length) +
     ' MCP App bundles into the publishable dist artifact.'
 );

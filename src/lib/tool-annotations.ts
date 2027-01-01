@@ -249,7 +249,11 @@ export function applyAnnotations(server: McpServer, profile: ToolProfile = 'full
   // Access the internal tool registry (plain object since MCP SDK 1.27+)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const registeredTools = (server as any)._registeredTools as
-    Record<string, { update: (updates: Record<string, unknown>) => void }> | undefined;
+    | Record<
+        string,
+        { _meta?: Record<string, unknown>; update: (updates: Record<string, unknown>) => void }
+      >
+    | undefined;
 
   if (!registeredTools || typeof registeredTools !== 'object') {
     console.warn('[annotations] Could not access _registeredTools — annotations not applied');
@@ -262,6 +266,9 @@ export function applyAnnotations(server: McpServer, profile: ToolProfile = 'full
     const ann = annotations.get(toolName);
     if (ann && typeof tool.update === 'function') {
       tool.update({
+        ...(profile === 'openai-review' && {
+          _meta: { ...tool._meta, securitySchemes: buildToolSecuritySchemes(toolName) },
+        }),
         annotations: {
           title: ann.title,
           readOnlyHint: ann.readOnlyHint,

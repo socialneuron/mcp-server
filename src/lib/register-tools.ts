@@ -3,7 +3,11 @@
  * Used by both stdio (index.ts) and HTTP (http.ts) entry points.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  type ListToolsResult,
+} from '@modelcontextprotocol/sdk/types.js';
 import { TOOL_SCOPES, hasScope, SCOPE_EXEMPT_TOOLS } from '../auth/scopes.js';
 import { applyAnnotations } from './tool-annotations.js';
 import { applyOutputSchemas } from './tool-output-schemas.js';
@@ -33,6 +37,8 @@ import { scanStructuredText } from './agent-harness/scanner.js';
 import { CONSTANTS } from './agent-harness/constants.js';
 import { getVerifiedMediaReferences } from './verified-media-reference.js';
 import { registerMediaPreviewApp } from '../apps/media-preview.js';
+import { applyStudioVisibility } from '../apps/ui-metadata.js';
+import { studioViewsEnabled } from '../apps/studio.js';
 
 import { registerAccountStatusTools } from '../tools/account-status.js';
 import { registerIdeationTools } from '../tools/ideation.js';
@@ -529,10 +535,12 @@ export function registerAllTools(
     skipScreenshots?: boolean;
     skipApps?: boolean;
     toolProfile?: ToolProfile;
+    uiDomain?: boolean;
   }
 ): void {
   const profile = options?.toolProfile ?? 'full';
   const isHttpMode = options?.skipScreenshots === true || process.env.MCP_TRANSPORT === 'http';
+  const studio = isHttpMode && !options?.skipApps && studioViewsEnabled();
   applyToolProfile(server, profile, isHttpMode);
   registerIdeationTools(server, options?.toolProfile ?? 'full');
   registerContentTools(server);
@@ -551,7 +559,7 @@ export function registerAllTools(
   registerIdeationContextTools(server);
   registerCreditsTools(server);
   registerGenerationOptionsTools(server);
-  registerAccountStatusTools(server);
+  registerAccountStatusTools(server, profile);
   registerLoopSummaryTools(server);
   registerUsageTools(server);
   registerAutopilotTools(server);
@@ -579,11 +587,11 @@ export function registerAllTools(
   // Custom Connectors and other Apps-capable HTTP hosts. The npm package ships
   // the HTML for deployment completeness, but stdio skips app registration.
   if (!options?.skipApps) {
-    registerContentCalendarApp(server);
-    registerAnalyticsPulseApp(server);
+    registerContentCalendarApp(server, { uiDomain: options?.uiDomain });
+    registerAnalyticsPulseApp(server, { uiDomain: options?.uiDomain });
     registerUploadSessionApp(server);
     if (process.env.MCP_MEDIA_PREVIEW_APP_ENABLED === 'true') {
-      registerMediaPreviewApp(server);
+      registerMediaPreviewApp(server, { uiDomain: options?.uiDomain });
     }
   }
 
@@ -595,12 +603,32 @@ export function registerAllTools(
   // from the result entirely.
   applyOutputSchemas(server);
 
+  if (studio) {
+    applyStudioVisibility(server);
+  }
+
   // Admission must also protect calls for names omitted from the SDK registry.
   const sdk = server.server as unknown as {
     _requestHandlers?: Map<string, ToolHandler>;
   };
   const realSdkServer = typeof server.server?.setRequestHandler === 'function';
   if (!realSdkServer) return; // test doubles without an SDK Server
+  if (profile === 'openai-review') {
+    const listTools = sdk?._requestHandlers?.get('tools/list');
+    if (!listTools) {
+      throw new Error('OpenAI securitySchemes could not attach: SDK tools/list handler not found.');
+    }
+    server.server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
+      const result = (await listTools(request, extra)) as ListToolsResult;
+      return {
+        ...result,
+        tools: result.tools.map(tool => ({
+          ...tool,
+          ...(tool._meta?.securitySchemes ? { securitySchemes: tool._meta.securitySchemes } : {}),
+        })),
+      };
+    });
+  }
   const dispatch = sdk?._requestHandlers?.get('tools/call');
   if (!dispatch) {
     // Fail closed: a real SDK Server whose tools/call handler cannot be found

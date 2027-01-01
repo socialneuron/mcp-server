@@ -518,7 +518,7 @@ describe('analytics tools', () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
           success: true,
-          postsProcessed: 5,
+          postsProcessed: 3,
           results: [
             { postId: 'p1', status: 'queued' },
             { postId: 'p2', status: 'queued' },
@@ -538,7 +538,7 @@ describe('analytics tools', () => {
       });
       const text = result.content[0].text;
       expect(text).toContain('Analytics refresh triggered successfully');
-      expect(text).toContain('Posts processed: 5');
+      expect(text).toContain('Posts processed: 3');
       expect(text).toContain('Jobs queued: 3');
       expect(text).not.toContain('Errors');
     });
@@ -590,11 +590,10 @@ describe('analytics tools', () => {
       const result = await handler({});
 
       expect(result.isError).toBe(true);
-      expect(result.structuredContent).toEqual({
+      expect(result._meta).toEqual({
         error: {
           error_type: 'upstream_error',
-          message:
-            'Analytics refresh response was incomplete (missing postsProcessed count or invalid results list).',
+          message: 'Error refreshing analytics. The queue receipt could not be verified.',
         },
       });
       expect(result.content[0].text).toContain('upstream_error');
@@ -606,7 +605,7 @@ describe('analytics tools', () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
           success: true,
-          postsProcessed: 3,
+          postsProcessed: 2,
           results: [
             { postId: 'p1', status: 'queued' },
             { postId: 'p2', status: 'queued' },
@@ -621,7 +620,7 @@ describe('analytics tools', () => {
       const parsed = JSON.parse(result.content[0].text);
       expect(parsed._meta.version).toBe(MCP_VERSION);
       expect(parsed.data.success).toBe(true);
-      expect(parsed.data.postsProcessed).toBe(3);
+      expect(parsed.data.postsProcessed).toBe(2);
       expect(parsed.data.queued).toBe(2);
       expect(parsed.data.projectId).toBe('test-project-id');
     });

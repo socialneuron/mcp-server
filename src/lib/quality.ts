@@ -29,6 +29,7 @@ export interface QualityResult {
   maxTotal: number;
   categories: QualityCategory[];
   blockers: string[];
+  evidenceNeeded?: string;
   passed: boolean;
 }
 
@@ -70,6 +71,35 @@ function countHashtags(text: string): number {
   const matches = text.match(/(^|\s)#[A-Za-z0-9_]+/g);
   return matches ? matches.length : 0;
 }
+
+// Compile once from fixed vocabulary. A multiplier needs either a nearby
+// result cue or an outcome after it. Frequency and dimensions are not results.
+const OUTCOME_METRIC =
+  '(?:revenue|profits?|sales|retention|engagement|reach|conversions?|churn|income|traffic|followers?|leads?|subscribers?|costs?|roi|mrr)';
+const guarantee =
+  /\b(?:guarantee[ds]?|(?:zero|no) risk|risk[- ]free|always works|never fails)\b|\b100\s?(?:%|percent\b)\s*(?:safe|results?|proven|effective|works|money[- ]back|satisfaction|cures?)\b/i;
+const percentageResult =
+  /\b(?:cut|reduc(?:e[ds]?|ing)|lower(?:ed)?|rais(?:e[ds]?|ing)|increas(?:e[ds]?|ing)|decreas(?:e[ds]?|ing)|improv(?:e[ds]?|ing)|boost(?:ed)?|grew|grow(?:n|th)?|gain(?:ed)?|sav(?:e[ds]?|ing)|rose)\b[^.!?\n]{0,60}?\b\d+(?:\.\d+)?\s?(?:%|percent\b|(?:x\b|×)(?!\s*(?:\d|(?:a|per)\s+(?:day|week|month|year)\b)))|\b(?:revenue|profits?|sales|retention|engagement|reach|conversions?|income|traffic|followers?|leads?|subscribers?|roi|mrr)\s+(?:(?:is|are|was|were|has|have)\s+)?(?:up|rose|increas(?:e[ds]?|ing)|grew|grow(?:n|th)?)\b[^.!?\n]{0,60}?\b\d+(?:\.\d+)?\s?(?:%|percent\b|(?:x\b|×)(?!\s*(?:\d|(?:a|per)\s+(?:day|week|month|year)\b)))|\b(?:churn|costs?)\s+(?:(?:is|are|was|were|has|have)\s+)?(?:down|fell|fallen|dropped|decreas(?:e[ds]?|ing)|lower(?:ed)?)\b[^.!?\n]{0,60}?\b\d+(?:\.\d+)?\s?(?:%|percent\b|(?:x\b|×)(?!\s*(?:\d|(?:a|per)\s+(?:day|week|month|year)\b)))/i;
+const quantifiedBenefit = new RegExp(
+  String.raw`\b\d+(?:\.\d+)?\s?(?:%|percent\b|[x×])\s*(?:(?:your|our|their|the)\s+)?(?:more|less|fewer|higher|lower|faster|better|increase|lift|growth|reduction|decrease|improvement|boost|savings|success|returns?|${OUTCOME_METRIC})\b`,
+  'i'
+);
+const measuredGain =
+  /\b(?:gained|saved?|earned|generated|added|won|attracted|grew to|grow to|brought in)\s+(?:over\s+)?(?:[£$€]\d|\d[\d,.]*[km]?\s+(?:new\s+)?(?:customers?|followers?|leads?|users?|subscribers?|orders?|hours?|sales|signups?)\b)/i;
+const monetaryResult =
+  /\b(?:made|hit|(?:revenue|profits?|sales|income|costs?|mrr)\s+(?:up|down|rose|fell)|(?:increased|raised|grew|boosted|cut|reduced|lowered)\s+(?:(?:our|your|their)\s+)?(?:revenue|profits?|sales|income|costs?|mrr)\s+by)\s+(?:over\s+)?[£$€]\d/i;
+const multipliedResult = new RegExp(
+  String.raw`\b${OUTCOME_METRIC}\s+(?:has\s+)?(?:doubled|tripled|halved)\b|\b(?:double[ds]?|triple[ds]?|halved?)\s+(?:(?:our|your|their)\s+)?${OUTCOME_METRIC}\b|\bcut\s+(?:(?:our|your|their)\s+)?${OUTCOME_METRIC}\s+in\s+half\b`,
+  'i'
+);
+const CLAIM_PATTERNS = [
+  guarantee,
+  percentageResult,
+  quantifiedBenefit,
+  measuredGain,
+  monetaryResult,
+  multipliedResult,
+];
 
 // Env-list aliases → the platform ids callers actually send. Callers send
 // `youtube` (MCP schema, recipe steps), never `youtube_shorts`, so naming
@@ -291,10 +321,12 @@ export function evaluateQuality(input: QualityInput): QualityResult {
   });
 
   // 7. Safety/Claims
-  let safetyScore = 5;
-  if (/\b(guarantee|guaranteed|no risk|risk-free|always works|100%)\b/i.test(caption))
-    safetyScore -= 2;
-  if (/\b(cure|diagnose|treat)\b/i.test(caption)) safetyScore -= 2;
+  // A high total cannot verify a result. Keep dates, times and counts eligible
+  // by requiring an outcome cue near a measurement, within the same sentence.
+  const copy = [title, caption];
+  const needsEvidence = copy.some(text => CLAIM_PATTERNS.some(pattern => pattern.test(text)));
+  let safetyScore = needsEvidence ? 3 : 5;
+  if (copy.some(text => /\b(cure|diagnose|treat)\b/i.test(text))) safetyScore -= 2;
   categories.push({
     name: 'Safety/Claims',
     score: Math.max(0, Math.min(5, safetyScore)),
@@ -306,6 +338,11 @@ export function evaluateQuality(input: QualityInput): QualityResult {
   const blockers = categories
     .filter(c => c.score < 3)
     .map(c => c.name + ' below threshold (' + c.score + '/5)');
+
+  const evidenceNeeded = needsEvidence
+    ? 'Human review required. Verify the claim or guarantee against evidence before publishing.'
+    : undefined;
+  if (evidenceNeeded) blockers.push(evidenceNeeded);
 
   if (blockedTerms.length > 0) {
     const lowerCombined = `${title} ${caption}`.toLowerCase();
@@ -320,6 +357,7 @@ export function evaluateQuality(input: QualityInput): QualityResult {
     maxTotal: 35,
     categories,
     blockers,
+    ...(evidenceNeeded ? { evidenceNeeded } : {}),
     passed: total >= threshold && blockers.length === 0,
   };
 }

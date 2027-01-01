@@ -126,25 +126,11 @@ export function registerSkillsTools(server: McpServer, profile: ToolProfile = 'f
   // ---------------------------------------------------------------------------
   server.tool(
     'list_skills',
-    'List Social Neuron content workflow skills available to the authenticated user. ' +
-      'A skill is a brand-locked multi-step pipeline (research → hook → script → visuals → ' +
-      'voice → captions → assembly → quality gate → schedule) inspired by documented viral ' +
-      'patterns (MrBeast 3-second hook, Hormozi pattern interrupt, etc.). Use this tool when ' +
-      'the user asks "what can SN do", "what skills are available", "show me viral templates", ' +
-      `or before calling ${previewTool} so you can pick the right one.`,
+    `Browse available content workflows and playbooks. Use workflow IDs with ${previewTool} and guide slugs with get_skill.`,
     {
-      studio: z
-        .enum(STUDIO_VALUES)
-        .optional()
-        .describe('Filter to one studio (video, avatar, carousel, voice, caption, edit).'),
-      featured_only: z
-        .boolean()
-        .optional()
-        .describe('Return only featured (recommended) skills. Defaults to false.'),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Response format. Defaults to text — human-readable summary.'),
+      studio: z.enum(STUDIO_VALUES).optional().describe('Studio filter.'),
+      featured_only: z.boolean().optional().describe('Default false.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({ studio, featured_only, response_format }) => {
       const format = response_format ?? 'text';
@@ -252,38 +238,14 @@ export function registerSkillsTools(server: McpServer, profile: ToolProfile = 'f
   for (const previewName of ['run_skill', 'preview_skill'] as const) {
     server.tool(
       previewName,
-      'Preview only: returns a structured run preview, estimated credits, and a dashboard deep link — it does not execute the skill. ' +
-        'Reads the local workflow manifest and echoes supplied inputs. Estimates are not a quote. ' +
-        'Open the dashboard link to configure and launch a workflow separately. No brand lookup, generation, or scheduling occurs. Call list_skills first to discover available skill ids.',
+      'Preview workflow inputs, estimated credits and dashboard link. No binding quote, brand lookup, generation or scheduling.',
       {
-        skill_id: z
-          .string()
-          .describe(
-            'The id of the skill to preview (e.g. "skill-brand-locked-viral-hook-reel"). ' +
-              'Use list_skills to discover available ids.'
-          ),
-        topic: z
-          .string()
-          .min(1)
-          .describe('What the content is about (e.g. "why we built Social Neuron").'),
-        audience: z
-          .string()
-          .optional()
-          .describe(
-            'Who the content is for (e.g. "first-time founders"). Omitted values remain unset; no brand profile is loaded.'
-          ),
-        hook: z
-          .string()
-          .optional()
-          .describe('Optional explicit hook. This preview does not draft or score hooks.'),
-        cta: z
-          .string()
-          .optional()
-          .describe('Optional call-to-action override. Omitted values remain unset.'),
-        response_format: z
-          .enum(['text', 'json'])
-          .optional()
-          .describe('Response format. Defaults to text.'),
+        skill_id: z.string().describe('ID from list_skills.'),
+        topic: z.string().min(1).describe('Content subject.'),
+        audience: z.string().optional().describe('Optional. No profile lookup.'),
+        hook: z.string().optional().describe('No drafting or scoring.'),
+        cta: z.string().optional().describe('Optional override.'),
+        response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
       },
       async ({ skill_id, topic, audience, hook, cta, response_format }) => {
         const skill = getSkill(skill_id);
@@ -366,19 +328,10 @@ export function registerSkillsTools(server: McpServer, profile: ToolProfile = 'f
   // ---------------------------------------------------------------------------
   server.tool(
     'get_skill',
-    'Fetch the full body of a single Social Neuron skill by slug — the hand-maintained ' +
-      'strategy/specs plus the machine-maintained "what\'s working now" compiled section. ' +
-      'For when the user wants the actual playbook for a platform (e.g. "show me the TikTok ' +
-      'skill"); slugs come from list_skills. Returns the skill body, compiled section, tier, ' +
-      'and linked recipe slug (if any).',
+    'Read a playbook and current lessons by guide slug from list_skills.',
     {
-      slug: z
-        .string()
-        .describe('The skill slug (e.g. "tiktok-content"). Use list_skills to discover slugs.'),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Response format. Defaults to text.'),
+      slug: z.string().describe('Slug from list_skills.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({ slug, response_format }) => {
       const format = response_format ?? 'text';

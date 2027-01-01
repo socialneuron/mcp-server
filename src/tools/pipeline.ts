@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { isFreshInsight } from './suggest.js';
 import { randomUUID } from 'node:crypto';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { toolError } from '../lib/tool-error.js';
@@ -42,15 +43,13 @@ export function registerPipelineTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'check_pipeline_readiness',
-    'Pre-flight check before a content pipeline run. Verifies: sufficient credits for estimated_posts, active OAuth on target platforms, brand profile exists, no stale insights. Returns pass/fail with specific issues to fix before running the pipeline.',
+    'Check credits, platform access, brand profile and recent insights before a run.',
     {
       project_id: z
         .string()
         .uuid()
         .optional()
-        .describe(
-          'Project ID for the readiness check. Required when more than one project is accessible; omitted values auto-resolve only for a sole project.'
-        ),
+        .describe('Required unless only one project is accessible.'),
       platforms: z.array(PLATFORM_ENUM).min(1).describe('Target platforms to check'),
       estimated_posts: z.number().min(1).max(50).default(5).describe('Estimated posts to generate'),
       response_format: z.enum(['text', 'json']).optional().describe('Response format'),
@@ -85,7 +84,8 @@ export function registerPipelineTools(server: McpServer): void {
           missing_platforms: string[];
           has_brand: boolean;
           pending_approvals: number;
-          latest_insight: { id: string; generated_at: string } | null;
+          latest_insight: { id: string; generated_at: string; expires_at?: string | null } | null;
+          last_analysis_at?: string | null;
           insight_age: number | null;
           insights_fresh: boolean;
         }>(
@@ -110,8 +110,12 @@ export function registerPipelineTools(server: McpServer): void {
         const missingPlatforms = readiness.missing_platforms;
         const hasBrand = readiness.has_brand;
         const pendingApprovals = readiness.pending_approvals;
-        const insightAge = readiness.insight_age;
-        const insightsFresh = readiness.insights_fresh;
+        const timestamp =
+          readiness.latest_insight?.generated_at ?? readiness.last_analysis_at ?? null;
+        const insightsFresh =
+          readiness.insights_fresh === true &&
+          !!readiness.latest_insight &&
+          isFreshInsight(readiness.latest_insight);
 
         const blockers: string[] = [];
         const warnings: string[] = [];
@@ -132,9 +136,9 @@ export function registerPipelineTools(server: McpServer): void {
         }
         if (!insightsFresh) {
           warnings.push(
-            insightAge === null
+            !timestamp
               ? 'No performance insights available. Pipeline will skip optimization.'
-              : `Insights are ${insightAge} days old. Consider refreshing analytics.`
+              : `Stale or expired insights (${timestamp}). Gather fresh evidence before optimization.`
           );
         }
 
@@ -150,9 +154,9 @@ export function registerPipelineTools(server: McpServer): void {
             brand_profile: { exists: hasBrand },
             pending_approvals: { count: pendingApprovals },
             insights_available: {
-              count: readiness.latest_insight ? 1 : 0,
+              count: insightsFresh ? 1 : 0,
               fresh: insightsFresh,
-              last_generated_at: readiness.latest_insight?.generated_at ?? null,
+              last_generated_at: timestamp,
             },
           },
           blockers,
@@ -178,7 +182,7 @@ export function registerPipelineTools(server: McpServer): void {
         lines.push(`Brand: ${hasBrand ? 'OK' : 'Missing (will use generic voice)'}`);
         lines.push(`Pending Approvals: ${pendingApprovals}`);
         lines.push(
-          `Insights: ${insightsFresh ? 'Fresh' : insightAge === null ? 'None available' : `${insightAge} days old`}`
+          `Insights: ${insightsFresh ? 'Fresh' : timestamp ? 'Stale or expired' : 'None available'}`
         );
         if (blockers.length > 0) {
           lines.push('');
@@ -1028,8 +1032,7 @@ export function registerPipelineTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'auto_approve_plan',
-    'Batch auto-approve posts in a content plan that meet quality thresholds. ' +
-      'Posts below the threshold are flagged for manual review.',
+    'Approve qualifying posts automatically. Route others to human review.',
     {
       plan_id: z.string().uuid().describe('Content plan ID'),
       quality_threshold: z

@@ -7,6 +7,7 @@ import { getAuthenticatedScopes } from '../lib/supabase.js';
 import { getRequestScopes } from '../lib/request-context.js';
 import { recipePreviewFingerprint } from '../lib/recipe-preview.js';
 import { toolError } from '../lib/tool-error.js';
+import { SONG_RIGHTS_NOTE } from './music.js';
 import type { ResponseEnvelope } from '../types/index.js';
 
 /**
@@ -435,6 +436,7 @@ export function registerRecipeTools(server: McpServer): void {
       }
 
       const distributionSteps = steps.filter(step => DISTRIBUTION_STEP_TYPES.has(step.type.trim()));
+      const makesSong = steps.some(step => step.type.trim() === 'generate_music');
       let fingerprint: string;
       try {
         fingerprint = recipePreviewFingerprint(recipe, project_id, inputs);
@@ -479,6 +481,7 @@ export function registerRecipeTools(server: McpServer): void {
             distribution_steps: distributionSteps,
             approval_steps: steps.filter(step => step.type.trim() === 'approval_gate'),
             requires_distribution_scope: distributionSteps.length > 0,
+            ...(makesSong ? { song_rights_note: SONG_RIGHTS_NOTE } : {}),
           },
           execution_requirements: {
             dry_run: false,
@@ -524,6 +527,7 @@ export function registerRecipeTools(server: McpServer): void {
                       distributionSteps.length
                         ? 'Publishing or webhook effects require mcp:distribute.'
                         : 'No publishing or webhook steps in this recipe.',
+                      makesSong ? `This recipe makes a song. ${SONG_RIGHTS_NOTE}` : '',
                       `**Inputs:** ${JSON.stringify(inputs)}`,
                       `**Recipe defaults:** ${JSON.stringify(recipe.default_inputs)}`,
                       'Generated content remains subject to recipe approval gates.',

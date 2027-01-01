@@ -23,6 +23,19 @@ export const DEGENERATE_HOOK_VALUES = new Set([
   '',
 ]);
 
+/** Same inclusive generation window and exclusive expiry as mcp-data insightWindow. */
+export function isFreshInsight(
+  insight: { generated_at: string; expires_at?: string | null },
+  now = Date.now()
+): boolean {
+  const generated = Date.parse(insight.generated_at);
+  return (
+    generated >= now - 30 * 86400000 &&
+    generated <= now &&
+    (insight.expires_at == null || Date.parse(insight.expires_at) > now)
+  );
+}
+
 function normalizeUsableHook(hook: unknown): string | null {
   if (hook == null) return null;
 
@@ -55,11 +68,13 @@ export function registerSuggestTools(server: McpServer): void {
       try {
         const { data: result, error: efError } = await callEdgeFunction<{
           success: boolean;
+          last_analysis_at?: string | null;
           insights: Array<{
             insight_type: string;
             insight_data: Record<string, unknown>;
             confidence_score: number;
             generated_at: string;
+            expires_at?: string | null;
           }>;
           recentContent: Array<{
             topic?: string;
@@ -81,7 +96,15 @@ export function registerSuggestTools(server: McpServer): void {
 
         if (efError) throw new Error(efError);
 
-        const insights = result?.insights ?? [];
+        const now = Date.now();
+        const history = result?.insights ?? [];
+        const insights = history.filter(row => isFreshInsight(row, now));
+        const previous =
+          history.find(row => !isFreshInsight(row, now))?.generated_at ?? result?.last_analysis_at;
+        const evidenceNote =
+          !insights.length && previous
+            ? `Stale or expired analysis (${previous}) excluded. Gather fresh evidence from recent measured posts before choosing a winning pattern.`
+            : null;
         const recentContent = result?.recentContent ?? [];
         const swipeItems = result?.swipeItems ?? [];
 
@@ -99,7 +122,7 @@ export function registerSuggestTools(server: McpServer): void {
         const dataQuality: 'strong' | 'moderate' | 'weak' =
           insights.length >= 10 ? 'strong' : insights.length >= 3 ? 'moderate' : 'weak';
 
-        const latestInsightDate = insights[0]?.generated_at ?? null;
+        const latestInsightDate = insights[0]?.generated_at ?? previous ?? null;
 
         // Generate suggestions
         const suggestions: ContentSuggestion[] = [];
@@ -188,13 +211,13 @@ export function registerSuggestTools(server: McpServer): void {
           }
         }
 
-        // Pad with generic suggestion if needed
-        if (suggestions.length < count) {
+        // Stale history warrants a request for evidence, without a confidence estimate.
+        if (!evidenceNote && suggestions.length < count) {
           suggestions.push({
             topic: 'Share a behind-the-scenes look at your process',
             platform: 'instagram',
             content_type: 'caption',
-            rationale: 'Behind-the-scenes content consistently drives engagement across platforms.',
+            rationale: 'A general format to test. No performance prediction is available.',
             confidence: 0.4,
             based_on: ['general_best_practices'],
             suggested_hook: "Here's what it actually takes to...",
@@ -206,6 +229,7 @@ export function registerSuggestTools(server: McpServer): void {
           suggestions: suggestions.slice(0, count),
           data_quality: dataQuality,
           last_analysis_at: latestInsightDate,
+          ...(evidenceNote ? { evidence_note: evidenceNote } : {}),
         };
 
         if (format === 'json') {
@@ -220,6 +244,7 @@ export function registerSuggestTools(server: McpServer): void {
         const lines: string[] = [];
         lines.push(`Content Suggestions (${suggestions.length})`);
         lines.push(`Data Quality: ${dataQuality} | Last analysis: ${latestInsightDate ?? 'never'}`);
+        if (evidenceNote) lines.push(evidenceNote);
         lines.push('='.repeat(40));
         for (let i = 0; i < suggestions.length; i++) {
           const s = suggestions[i];
