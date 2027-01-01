@@ -2,6 +2,25 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 4.1.1 - 2027-01-01
+
+> Note: `4.1.0` was tagged on GitHub without publishing to npm because a hardcoded `2027-01-01T00:00:00Z` fixture in `token-verifier.test.ts` expired at UTC midnight. `4.1.1` is the first npm release carrying the `4.1.0` model additions together with the fixes and changes below.
+
+### Fixed
+
+- Bounded in-memory rate-limiter buckets with LRU eviction and head-of-line rotation so idle buckets evict cleanly even behind retained active limiters.
+- Filtered `search_tools` candidates by visibility, module, scope, and `available_only` before ranking and capping, ranked exact tool names above substring matches, and routed bare capability questions within eligible candidates.
+- Gated the `search_tools` recovery hint in `scopeDeniedResult` on the caller having the `search_tools` scope.
+- Returned empty OAuth scopes for `SCOPE_EXEMPT_TOOLS` in `buildToolSecuritySchemes` and stopped passing ignored `securitySchemes` into `tool.update()` inside `applyAnnotations`.
+- Updated `check_status` invalid `job_id` and missing-job responses to return structured `toolError` payloads (`validation_error` / `not_found`, HTTP `400` / `404` on REST) without echoing raw `job_id` or suggesting blind re-generation.
+- Tightened async-media polling guidance in server instructions to poll `check_status` only for a returned job ID.
+- Replaced hardcoded `2027-*` `expiresAt` test fixtures in `token-verifier.test.ts` with relative future ISO timestamps.
+
+### Changed
+
+- Returned compact JSON from `search_tools` (`detail: "full"`) and `socialneuron://docs/capabilities`.
+- Added `music` models from `MUSIC_CREDIT_ESTIMATES` to `socialneuron://docs/capabilities`.
+
 ## 4.1.0 - 2026-12-31
 
 ### Added

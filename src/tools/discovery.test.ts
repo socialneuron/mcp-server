@@ -97,11 +97,36 @@ describe('search_tools', () => {
     expect(typeof parsed.tools[0]).toBe('string');
   });
 
-  it('returns full info at full detail level', async () => {
+  it('returns full info at full detail level as compact JSON', async () => {
     const result = await server.getHandler('search_tools')!({ detail: 'full', module: 'credits' });
+    expect(result.content[0].text).not.toContain('\n  ');
     const parsed = JSON.parse(result.content[0].text);
     expect(parsed.tools[0]).toHaveProperty('scope');
     expect(parsed.tools[0]).toHaveProperty('module');
+  });
+
+  it('applies module, scope, and available_only filters before the 25-result cap', async () => {
+    const result = await requestContext.run(
+      {
+        userId: 'user-1',
+        scopes: ['mcp:read', 'mcp:comments'],
+        token: 'test-token',
+        creditsUsed: 0,
+        assetsGenerated: 0,
+      },
+      () =>
+        server.getHandler('search_tools')!({
+          query: 'post content comment create generate list delete',
+          module: 'comments',
+          scope: 'mcp:comments',
+          available_only: true,
+          detail: 'name',
+        })
+    );
+    const parsed = JSON.parse(result.content[0].text);
+    expect(parsed.toolCount).toBe(5);
+    expect(parsed.tools).toContain('list_comments');
+    expect(parsed.tools).toContain('reply_to_comment');
   });
 
   it('combines module and scope filters', async () => {

@@ -217,6 +217,12 @@ describe('buildToolSecuritySchemes', () => {
     ]);
   });
 
+  it('uses an empty scope list for SCOPE_EXEMPT_TOOLS', () => {
+    expect(buildToolSecuritySchemes('get_account_status')).toEqual([
+      { type: 'oauth2', scopes: [] },
+    ]);
+  });
+
   it('returns no schemes for unknown tools', () => {
     expect(buildToolSecuritySchemes('not_a_real_tool')).toEqual([]);
   });

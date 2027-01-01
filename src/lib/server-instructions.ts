@@ -38,7 +38,7 @@ export function buildServerInstructions({ appsAvailable }: ServerInstructionsOpt
     '',
     'Core workflows:',
     '- Create & publish: generate_content → quality_check (scored out of 35; passing is 26+) → list_connected_accounts → schedule_post.',
-    '- Async media: generate_image / generate_video / create_carousel return job ids — poll check_status. Call get_generation_options for model options.',
+    '- Async media: generate_image, generate_video and create_carousel return job ids — poll check_status only for a returned job id. Call get_generation_options for model options.',
     '- Weekly planning: plan_content_week → save_content_plan → schedule_content_plan (or use the create_weekly_content_plan prompt).',
     '- Performance: fetch_analytics → get_performance_insights → get_best_posting_times.',
   ];

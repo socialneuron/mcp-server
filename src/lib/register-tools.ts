@@ -440,7 +440,9 @@ function scopeDeniedResult(name: string, requiredScope: string | undefined, user
       recover_with: [
         tierAdvice,
         "Call get_account_status to see this connection's capabilities and granted scopes.",
-        'Call search_tools with available_only=true to find tools this key can use.',
+        ...(hasScope(userScopes, TOOL_SCOPES.search_tools)
+          ? ['Call search_tools with available_only=true to find tools this key can use.']
+          : []),
       ],
       ...(challenge ? { meta: { 'mcp/www_authenticate': [challenge] } } : {}),
     });

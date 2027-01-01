@@ -4,6 +4,8 @@ import { registerAllTools, applyScopeEnforcement } from '../lib/register-tools.j
 import { searchTools } from '../lib/tool-catalog.js';
 import { TOOL_SCOPES } from '../auth/scopes.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
+import { registerResources } from '../resources.js';
+import { MUSIC_CREDIT_ESTIMATES } from '../lib/creditEstimates.js';
 
 describe('hosted music discovery', () => {
   it.each(['full', 'openai-review'] as const)(
@@ -42,5 +44,19 @@ describe('hosted music discovery', () => {
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0].text).required_scope).toBe('mcp:write');
     expect(callEdgeFunction).not.toHaveBeenCalled();
+  });
+
+  it('lists music models in compact capabilities JSON matching MUSIC_CREDIT_ESTIMATES', async () => {
+    const server = new McpServer({ name: 'capabilities-music', version: 'test' });
+    registerResources(server);
+    const handler = (server as any).server._requestHandlers.get('resources/read');
+    const result = await handler(
+      { method: 'resources/read', params: { uri: 'socialneuron://docs/capabilities' } },
+      {}
+    );
+    const text = result.contents[0].text as string;
+    expect(text).not.toContain('\n  ');
+    const capabilities = JSON.parse(text);
+    expect(capabilities.ai_models.music).toEqual(Object.keys(MUSIC_CREDIT_ESTIMATES));
   });
 });

@@ -1187,6 +1187,12 @@ describe('content tools', () => {
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('No job found');
+      expect(result.content[0].text).not.toMatch(/start the generation again|nonexistent-id/i);
+      expect(result.structuredContent.error).toMatchObject({
+        error_type: 'not_found',
+        recover_with: [expect.stringMatching(/job_id/)],
+      });
+      expect(mockCallEdge).toHaveBeenCalledTimes(1);
     });
 
     it('rejects invalid job_id format (special chars)', async () => {
@@ -1195,6 +1201,11 @@ describe('content tools', () => {
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('Invalid job_id format');
+      expect(result.structuredContent.error).toMatchObject({
+        error_type: 'validation_error',
+        recover_with: [expect.stringMatching(/job_id/)],
+      });
+      expect(mockCallEdge).not.toHaveBeenCalled();
     });
 
     it('looks up by external_id when UUID lookup returns null', async () => {

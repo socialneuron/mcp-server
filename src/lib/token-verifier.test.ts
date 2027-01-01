@@ -21,6 +21,9 @@ vi.mock('jose', () => ({
 
 import { createTokenVerifier, verifyAccessTokenUncached } from './token-verifier.js';
 
+const futureIso = (days = 365) =>
+  new Date(Math.floor(Date.now() / 1000) * 1000 + days * 86_400_000).toISOString();
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -128,7 +131,7 @@ describe('createTokenVerifier', () => {
         valid: true,
         userId: 'user-api-1',
         scopes: ['mcp:read'],
-        expiresAt: '2027-01-01T00:00:00Z',
+        expiresAt: futureIso(),
       });
 
       const result = await verifier.verifyAccessToken('snk_live_abc123');
@@ -328,12 +331,13 @@ describe('createTokenVerifier', () => {
     });
 
     it('returns AuthInfo for a valid API key with all fields', async () => {
+      const futureExpiry = futureIso();
       mockFetchResponse(200, {
         valid: true,
         userId: 'user-full',
         scopes: ['mcp:read', 'mcp:write'],
         email: 'admin@socialneuron.ai',
-        expiresAt: '2027-06-15T00:00:00Z',
+        expiresAt: futureExpiry,
       });
 
       const result = await verifier.verifyAccessToken('snk_live_full');
@@ -344,7 +348,7 @@ describe('createTokenVerifier', () => {
       expect(result.scopes).toEqual(['mcp:read', 'mcp:write']);
       expect(result.extra).toEqual({ userId: 'user-full', authMode: 'api-key' });
       // expiresAt should be epoch seconds
-      const expectedExp = Math.floor(new Date('2027-06-15T00:00:00Z').getTime() / 1000);
+      const expectedExp = Math.floor(new Date(futureExpiry).getTime() / 1000);
       expect(result.expiresAt).toBe(expectedExp);
     });
 
@@ -624,13 +628,14 @@ describe('createTokenVerifier', () => {
     });
 
     it('returns AuthInfo for a valid connector token', async () => {
+      const futureExpiry = futureIso();
       mockFetchResponse(200, {
         valid: true,
         userId: 'user-connector-full',
         clientId: 'chatgpt',
         scopes: ['mcp:read', 'mcp:analytics'],
         email: 'connector@socialneuron.ai',
-        expiresAt: '2027-06-15T00:00:00Z',
+        expiresAt: futureExpiry,
         audience: ['https://mcp.socialneuron.com'],
       });
 
@@ -644,7 +649,7 @@ describe('createTokenVerifier', () => {
         authMode: 'oauth',
         resource: 'https://mcp.socialneuron.com',
       });
-      expect(result.expiresAt).toBe(Math.floor(new Date('2027-06-15T00:00:00Z').getTime() / 1000));
+      expect(result.expiresAt).toBe(Math.floor(new Date(futureExpiry).getTime() / 1000));
     });
 
     it.each(['projectId', 'project_id'])(

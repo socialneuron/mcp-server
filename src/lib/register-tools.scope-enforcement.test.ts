@@ -38,7 +38,8 @@ describe('applyScopeEnforcement', () => {
       required_scope: 'mcp:read',
       available_scopes: ['mcp:distribute'],
     });
-    expect(error.recover_with.join(' ')).toContain('available_only=true');
+    expect(error.recover_with.join(' ')).not.toContain('search_tools');
+    expect(error.recover_with.join(' ')).not.toContain('available_only=true');
 
     const challenge = (toolResult as any)._meta['mcp/www_authenticate'][0] as string;
     expect(challenge).toContain('resource_metadata="');

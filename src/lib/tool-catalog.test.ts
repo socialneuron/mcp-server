@@ -112,6 +112,29 @@ describe('tool-catalog', () => {
     expect(firstNameMatch).toBe(0);
   });
 
+  it('searchTools ranks an exact tool name above substring matches', () => {
+    const results = searchTools('schedule_post');
+    expect(results[0]?.name).toBe('schedule_post');
+    const exactIdx = results.findIndex(t => t.name === 'schedule_post');
+    const subIdx = results.findIndex(t => t.name === 'reschedule_post');
+    expect(exactIdx).toBeGreaterThanOrEqual(0);
+    if (subIdx >= 0) expect(exactIdx).toBeLessThan(subIdx);
+  });
+
+  it('searchTools routes bare capability questions to account status and search_tools within candidates', () => {
+    const full = searchTools('What can you do?').map(t => t.name);
+    expect(full).toEqual(['get_account_status', 'search_tools']);
+    const subset = TOOL_CATALOG.filter(t => t.name === 'get_account_status');
+    expect(searchTools('what can i do', subset).map(t => t.name)).toEqual(['get_account_status']);
+  });
+
+  it('searchTools filters candidates before capping', () => {
+    const writeOnly = TOOL_CATALOG.filter(t => t.scope === 'mcp:write');
+    const results = searchTools('post content schedule create generate', writeOnly);
+    expect(results.length).toBeGreaterThan(0);
+    expect(results.every(t => t.scope === 'mcp:write')).toBe(true);
+  });
+
   it('getModules returns unique module names', () => {
     const modules = getModules();
     expect(modules.length).toBeGreaterThanOrEqual(15);

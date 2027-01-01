@@ -10,6 +10,7 @@ import { MCP_VERSION } from './lib/version.js';
 import {
   VIDEO_CREDIT_ESTIMATES,
   IMAGE_CREDIT_ESTIMATES,
+  MUSIC_CREDIT_ESTIMATES,
   formatCreditRange,
 } from './lib/creditEstimates.js';
 
@@ -180,6 +181,7 @@ export function registerResources(server: McpServer): void {
           text: ['Gemini 2.5 Flash', 'Gemini 2.5 Pro'],
           image: Object.keys(IMAGE_CREDIT_ESTIMATES),
           video: Object.keys(VIDEO_CREDIT_ESTIMATES),
+          music: Object.keys(MUSIC_CREDIT_ESTIMATES),
         },
         credit_costs: {
           text_generation: '1-3 credits',
@@ -195,7 +197,7 @@ export function registerResources(server: McpServer): void {
           {
             uri: 'socialneuron://docs/capabilities',
             mimeType: 'application/json',
-            text: JSON.stringify(capabilities, null, 2),
+            text: JSON.stringify(capabilities),
           },
         ],
       };

@@ -891,32 +891,41 @@ function tokenizeQuery(query: string): string[] {
  * literal whole-string substring match, which returned 0 tools for any phrase
  * longer than a tool name/description contained verbatim (#2608).
  */
-export function searchTools(query: string): ToolEntry[] {
+export function searchTools(
+  query: string,
+  candidates: readonly ToolEntry[] = TOOL_CATALOG
+): ToolEntry[] {
   const q = query.toLowerCase().trim();
   if (!q) return [];
 
   const tokens = [...new Set(tokenizeQuery(query))];
   if (tokens.length === 0) {
+    // Bare capability questions have no ranking terms. Respect the caller's filters.
+    if (/^what\s+can\s+(i|you|we)\s+do[?.!]*$/.test(q)) {
+      return candidates.filter(t => t.name === 'get_account_status' || t.name === 'search_tools');
+    }
     // Query was only stopwords/punctuation — fall back to whole-string
     // containment so a deliberate exact substring query still works.
-    return TOOL_CATALOG.filter(
+    return candidates.filter(
       t => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)
     );
   }
 
-  const scored = TOOL_CATALOG.map(t => {
-    const name = t.name.toLowerCase();
-    const description = t.description.toLowerCase();
-    let score = 0;
-    for (const token of tokens) {
-      if (name.includes(token)) score += 3;
-      else if (description.includes(token)) score += 1;
-    }
-    // Exact whole-query phrase in the tool name is the strongest signal, keeps
-    // single-word queries (e.g. "schedule") ranked the same as before.
-    if (name.includes(q)) score += 4;
-    return { tool: t, score };
-  }).filter(entry => entry.score > 0);
+  const scored = candidates
+    .map(t => {
+      const name = t.name.toLowerCase();
+      const description = t.description.toLowerCase();
+      let score = 0;
+      for (const token of tokens) {
+        if (name.includes(token)) score += 3;
+        else if (description.includes(token)) score += 1;
+      }
+      // A complete name must beat a substring (schedule_post vs reschedule_post).
+      if (name === q) score += 5;
+      else if (name.includes(q)) score += 4;
+      return { tool: t, score };
+    })
+    .filter(entry => entry.score > 0);
 
   scored.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
   // Cap the tokenized path. This is the tool agents call first, and an
