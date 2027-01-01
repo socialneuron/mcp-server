@@ -107,13 +107,13 @@ describe('media preview App lifecycle without network image requests', () => {
     const bucketUrl = url.replace('https://', 'https://review-media.');
     controller.acceptResult(result({ signed_url: bucketUrl }));
     expect(image.assignments).toEqual([bucketUrl]);
-    expect(elements.status.textContent).toBe('Loading existing image…');
+    expect(elements.status.textContent).toBe('Loading image…');
     expect(bridge.callServerTool).not.toHaveBeenCalled();
     image.naturalWidth = 10;
     image.naturalHeight = 10;
     image.onload?.();
     expect(image.hidden).toBe(false);
-    expect(elements.status.textContent).toBe('Image loaded in this preview.');
+    expect(elements.status.textContent).toBe('Image ready.');
     controller.dispose();
   });
 
@@ -121,12 +121,12 @@ describe('media preview App lifecycle without network image requests', () => {
     const { controller, image, bridge, elements } = fixture();
     controller.acceptResult(result());
     expect(image.assignments).toEqual([url]);
-    expect(elements.status.textContent).toBe('Loading existing image…');
+    expect(elements.status.textContent).toBe('Loading image…');
     expect(elements.expiry.textContent).toContain('does not delete the stored image');
     image.naturalWidth = 10;
     image.naturalHeight = 10;
     image.onload?.();
-    expect(elements.status.textContent).toBe('Image loaded in this preview.');
+    expect(elements.status.textContent).toBe('Image ready.');
     expect(image.hidden).toBe(false);
     await elements.open.click();
     expect(bridge.openLink).toHaveBeenCalledWith({ url });

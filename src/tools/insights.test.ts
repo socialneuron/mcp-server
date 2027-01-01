@@ -65,6 +65,13 @@ describe('insights tools', () => {
       expect(result.content[0].text).toContain('No performance insights');
     });
 
+    it('distinguishes a long measurement period from cached insight freshness', async () => {
+      mockCallEdge.mockResolvedValueOnce({ data: { success: true, insights: [] }, error: null });
+      const result = await server.getHandler('get_performance_insights')!({ days: 90 });
+      expect(result.content[0].text).toContain('30-day freshness');
+      expect(result.structuredContent.data.days).toBe(90);
+    });
+
     it('filters by insight_type when provided', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: { success: true, insights: [] },

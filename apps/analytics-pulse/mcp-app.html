@@ -54,50 +54,53 @@
         --sn-destructive: hsl(0 72% 55%);
       }
       * { box-sizing: border-box; }
-      body { margin: 0; padding: 18px; background: var(--canvas); color: var(--ink); }
-      header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
-      h1 { margin: 0; font-size: 19px; letter-spacing: -.02em; }
-      #subtitle { margin: 4px 0 16px; color: var(--muted); font-size: 12px; }
-      .filters { display: flex; gap: 6px; flex-wrap: wrap; }
-      button, select { min-height: 44px; border: 1px solid var(--line); background: var(--canvas); color: inherit; border-radius: var(--sn-radius); padding: 8px 14px; font: inherit; font-size: 13px; }
+      /* Inline frame: the host sizes the height to the content; every row wraps, nothing scrolls sideways. */
+      body { margin: 0; padding: 16px; background: var(--canvas); color: var(--ink); font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+      header { display: flex; justify-content: space-between; gap: 8px 12px; align-items: flex-start; flex-wrap: wrap; }
+      h1 { margin: 0; font-size: 18px; letter-spacing: -.02em; }
+      #subtitle { margin: 2px 0 12px; color: var(--muted); font-size: 12px; }
+      .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+      .segmented { display: inline-flex; border: 1px solid var(--line); border-radius: var(--sn-radius); overflow: hidden; }
+      .segmented button { border: 0; border-radius: 0; min-width: 48px; }
+      .segmented button + button { border-left: 1px solid var(--line); }
+      button, select { min-height: 44px; border: 1px solid var(--line); background: var(--canvas); color: inherit; border-radius: var(--sn-radius); padding: 6px 12px; font: inherit; font-size: 13px; }
       button { cursor: pointer; }
-      button.active { background: var(--sn-primary); border-color: var(--sn-primary); color: var(--sn-on-primary); }
-      button:disabled { opacity: .55; cursor: wait; }
-      :focus-visible { outline: 2px solid var(--sn-primary); outline-offset: 3px; }
-      .kpis { display: grid; grid-template-columns: repeat(4, minmax(110px, 1fr)); gap: 9px; margin-bottom: 12px; }
-      .card { background: var(--color-background-primary, var(--sn-card)); border: 1px solid var(--line); border-radius: var(--sn-radius); padding: 12px; }
+      button[aria-pressed='true'], .primary { background: var(--sn-primary); border-color: var(--sn-primary); color: var(--sn-on-primary); }
+      button:disabled, select:disabled { opacity: .55; cursor: wait; }
+      :focus-visible { outline: 2px solid var(--sn-primary); outline-offset: 2px; }
+      main { display: grid; gap: 10px; }
+      .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+      .card { background: var(--color-background-primary, var(--sn-card)); border: 1px solid var(--line); border-radius: var(--sn-radius); padding: 12px; min-width: 0; }
       .label { color: var(--muted); font-size: 12px; font-weight: 600; }
-      .value { font-size: 22px; font-weight: 700; margin-top: 5px; font-variant-numeric: tabular-nums; }
-      .layout { display: grid; grid-template-columns: minmax(210px, .8fr) minmax(380px, 2fr); gap: 10px; }
-      h2 { margin: 0 0 10px; font-size: 13px; }
-      .bar-row { display: grid; grid-template-columns: 78px 1fr auto; align-items: center; gap: 8px; margin: 9px 0; font-size: 12px; }
+      .value { font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+      h2 { margin: 0 0 8px; font-size: 13px; }
+      .bar-row { display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; align-items: center; gap: 8px; margin: 8px 0; font-size: 12px; }
       .bar-track { height: 7px; border-radius: 99px; overflow: hidden; background: var(--sn-track); }
       .bar { height: 100%; border-radius: inherit; background: var(--sn-primary); }
-      table { width: 100%; border-collapse: collapse; font-size: 12px; }
-      th { color: var(--muted); font-size: 12px; font-weight: 600; text-align: right; padding: 0 7px 8px; }
-      th:first-child, td:first-child { text-align: left; }
-      td { text-align: right; padding: 8px 7px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
-      .post-title { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .platform { color: var(--sn-primary); font-size: 12px; font-weight: 600; text-transform: capitalize; display: block; margin-bottom: 2px; }
-      .empty, .error { text-align: center; padding: 28px 16px; color: var(--muted); }
-      .error { color: var(--sn-destructive); }
-      @media (max-width: 680px) {
-        body { padding: 16px; }
-        .filters { margin-bottom: 16px; }
-        .kpis { grid-template-columns: repeat(2, 1fr); }
-        .layout { grid-template-columns: 1fr; }
-        .table-wrap { overflow-x: auto; }
-        table { min-width: 540px; }
+      .num { font-variant-numeric: tabular-nums; }
+      .posts { list-style: none; margin: 0; padding: 0; }
+      .posts li { padding: 8px 0; border-top: 1px solid var(--line); }
+      .posts li:first-child { border-top: 0; padding-top: 0; }
+      .post-title { font-weight: 600; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+      .post-meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+      .empty { text-align: center; padding: 24px 16px; color: var(--muted); }
+      .primary { justify-self: start; }
+      .note { margin: 0; font-size: 12px; }
+      .note:empty { display: none; }
+      @media (max-width: 520px) {
+        .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .primary { justify-self: stretch; }
       }
     </style>
   </head>
   <body>
     <header>
-      <div><h1>Analytics Pulse</h1><div id="subtitle">Loading project performance…</div></div>
+      <div><h1>Analytics Pulse</h1><div id="subtitle" role="status">Loading project performance…</div></div>
       <div class="filters" aria-label="Analytics filters">
         <select id="platform" aria-label="Platform"><option value="">All platforms</option></select>
-        <button data-days="7">7d</button><button data-days="30" class="active">30d</button><button data-days="90">90d</button>
-        <button id="refresh" aria-label="Refresh dashboard">Refresh</button>
+        <div class="segmented" role="group" aria-label="Range">
+          <button type="button" data-days="7" aria-pressed="false">7d</button><button type="button" data-days="30" aria-pressed="true">30d</button><button type="button" data-days="90" aria-pressed="false">90d</button>
+        </div>
       </div>
     </header>
     <main id="root" aria-live="polite"></main>

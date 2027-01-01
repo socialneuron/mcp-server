@@ -95,11 +95,9 @@ export function registerBrandRuntimeTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'get_brand_runtime',
-    "Fetches a project's 4-layer brand runtime: messaging (value props, pillars, proof points), " +
-      'voice (tone, vocabulary, blocked terms), visual identity (palette, typography, composition), ' +
-      'and audience details (archetype, target). Includes extraction confidence scores.',
+    'Read project messaging, voice, visual identity, audience and extraction confidence.',
     {
-      project_id: z.string().optional().describe('Project ID. Defaults to current project.'),
+      project_id: z.string().optional().describe('Defaults to active project.'),
     },
     async ({ project_id }) => {
       const projectResolution = await resolveProjectStrict(project_id);
@@ -209,11 +207,9 @@ export function registerBrandRuntimeTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'explain_brand_system',
-    'Explains what brand data is available vs missing for a project. ' +
-      'Returns a human-readable summary of completeness, confidence levels, ' +
-      'and recommendations for improving the brand profile.',
+    'Explain profile gaps, confidence and recommended improvements.',
     {
-      project_id: z.string().optional().describe('Project ID. Defaults to current project.'),
+      project_id: z.string().optional().describe('Defaults to active project.'),
     },
     async ({ project_id }) => {
       const projectResolution = await resolveProjectStrict(project_id);
@@ -367,13 +363,10 @@ export function registerBrandRuntimeTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'check_brand_consistency',
-    'Check if content text is consistent with the brand voice, vocabulary, ' +
-      'messaging, and factual claims. Returns per-dimension scores (0-100) ' +
-      'and specific issues found. Use this to validate scripts, captions, ' +
-      'or post copy before publishing.',
+    'Compare copy with brand voice, vocabulary, messaging and claims. Returns scores and issues.',
     {
       content: z.string().describe('The content text to check for brand consistency.'),
-      project_id: z.string().optional().describe('Project ID. Defaults to current project.'),
+      project_id: z.string().optional().describe('Defaults to active project.'),
     },
     async ({ content, project_id }) => {
       const projectResolution = await resolveProjectStrict(project_id);
@@ -418,13 +411,10 @@ export function registerBrandRuntimeTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'audit_brand_colors',
-    'Audit content colors against the brand palette using perceptual color distance (Delta E 2000). ' +
-      'Returns per-color compliance scores and identifies the closest brand color for each input.',
+    'Compare colours against the brand palette using Delta E 2000. Returns scores and nearest matches.',
     {
-      content_colors: z
-        .array(z.string())
-        .describe('Hex color strings used in the content (e.g., ["#FF0000", "#00FF00"])'),
-      project_id: z.string().optional().describe('Project ID. Defaults to current project.'),
+      content_colors: z.array(z.string()).describe('Hex colours.'),
+      project_id: z.string().optional().describe('Defaults to active project.'),
       threshold: z
         .number()
         .optional()
@@ -475,15 +465,12 @@ export function registerBrandRuntimeTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'export_design_tokens',
-    'Export brand palette and typography as design tokens. ' +
-      'Supports CSS custom properties, Tailwind config, and Figma Tokens JSON formats.',
+    'Export brand palette and typography for CSS, Tailwind or Figma.',
     {
       format: z
         .enum(['css', 'tailwind', 'figma'])
-        .describe(
-          'Output format: css (CSS variables), tailwind (theme.extend.colors), figma (Figma Tokens JSON)'
-        ),
-      project_id: z.string().optional().describe('Project ID. Defaults to current project.'),
+        .describe('CSS variables, Tailwind colours or Figma Tokens.'),
+      project_id: z.string().optional().describe('Defaults to active project.'),
     },
     async ({ format, project_id }) => {
       const projectResolution = await resolveProjectStrict(project_id);

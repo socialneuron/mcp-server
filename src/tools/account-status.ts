@@ -4,6 +4,7 @@ import { callEdgeFunction } from '../lib/edge-function.js';
 import { toolError } from '../lib/tool-error.js';
 import { MCP_VERSION } from '../lib/version.js';
 import { hasScope } from '../auth/scopes.js';
+import type { ToolProfile } from '../lib/tool-profile.js';
 import {
   getRequestScopes,
   getRequestProjectId,
@@ -50,7 +51,7 @@ interface AccountPlatformStatus {
 /** Cap for the best-effort brand-profile read in get_account_status. */
 const BRAND_CHECK_TIMEOUT_MS = 5_000;
 
-export function registerAccountStatusTools(server: McpServer): void {
+export function registerAccountStatusTools(server: McpServer, profile: ToolProfile = 'full'): void {
   server.tool(
     'get_account_status',
     'One-call readiness check for this Social Neuron connection. Returns granted MCP scopes (and which are missing), connected social platforms with status, credit balance, and concrete next steps. Useful at the start of a session: it reports what is ready and what needs fixing before other tools will succeed.',
@@ -138,16 +139,54 @@ export function registerAccountStatusTools(server: McpServer): void {
         };
       }
 
-      // 2. Authoritative credit balance and usage.
-      const { data: balance, error: balanceError } = await callEdgeFunction<{
-        success: boolean;
-        balance: number;
-        monthlyUsed: number;
-        monthlyLimit: number;
-        plan: string;
-        error?: string;
-      }>('mcp-data', { action: 'credit-balance' });
+      // Resolve the credential boundary once before starting any project reads.
+      const resolution = await resolveProjectForConnectedAccountTool(project_id).catch(() => ({
+        projectId: undefined,
+        error: 'Connected-platform check unavailable: project lookup failed.',
+      }));
+      const resolvedProjectId = resolution.projectId;
+      const allowedProjectIds = getCredentialProjectIds();
+      const [balanceResult, accountResult, brandResult, namesResult] = await Promise.allSettled([
+        callEdgeFunction<{
+          success: boolean;
+          balance: number;
+          monthlyUsed: number;
+          monthlyLimit: number;
+          plan: string;
+          error?: string;
+        }>('mcp-data', { action: 'credit-balance' }),
+        resolvedProjectId
+          ? callEdgeFunction<{ success: boolean; accounts: ConnectedAccount[]; error?: string }>(
+              'mcp-data',
+              {
+                action: 'connected-accounts',
+                includeAll: true,
+                projectId: resolvedProjectId,
+                project_id: resolvedProjectId,
+              }
+            )
+          : null,
+        resolvedProjectId
+          ? callEdgeFunction<{
+              success: boolean;
+              profile: Record<string, unknown> | null;
+              untouched?: boolean;
+            }>(
+              'mcp-data',
+              { action: 'brand-profile', projectId: resolvedProjectId },
+              { timeoutMs: BRAND_CHECK_TIMEOUT_MS }
+            )
+          : null,
+        allowedProjectIds
+          ? getDefaultUserId().then(id => (id ? listAccessibleProjectsWithAccountStatus(id) : []))
+          : null,
+      ]);
 
+      // Only balance is required. Missing optional reads are unknown, never evidence of absence.
+      const { data: balance, error: balanceError } =
+        balanceResult.status === 'fulfilled'
+          ? balanceResult.value
+          : { data: null, error: 'balance unavailable' };
       if (balanceError || !balance?.success) {
         return toolError(
           'upstream_error',
@@ -161,72 +200,56 @@ export function registerAccountStatusTools(server: McpServer): void {
         );
       }
 
-      // 3. Connected platforms — best-effort. A multi-project account without a
-      // project_id degrades to a note rather than failing the whole status.
       let platforms: AccountPlatformStatus[] | null = null;
       let platformsNote: string | null = null;
-      let resolvedProjectId: string | null = null;
-      try {
-        const resolution = await resolveProjectForConnectedAccountTool(project_id);
-        resolvedProjectId = resolution.projectId ?? null;
-        if (!resolution.projectId) {
-          platformsNote =
-            resolution.error ??
-            'Pass project_id to include connected-platform status (this account has multiple projects).';
-        } else {
-          const { data: accounts, error: accountsError } = await callEdgeFunction<{
-            success: boolean;
-            accounts: ConnectedAccount[];
-            error?: string;
-          }>('mcp-data', {
-            action: 'connected-accounts',
-            projectId: resolution.projectId,
-            project_id: resolution.projectId,
-          });
-          if (accountsError || !accounts?.success) {
-            platformsNote = `Connected-platform check unavailable: ${accountsError || accounts?.error || 'unknown error'}`;
-          } else {
-            platforms = (accounts.accounts ?? []).map(account => ({
-              platform: account.platform,
-              username: account.username ?? null,
-              status: account.effective_status || account.status,
-              ...(account.connection_rail ? { connection_rail: account.connection_rail } : {}),
-            }));
+      const accounts = accountResult.status === 'fulfilled' ? accountResult.value : null;
+      if (!resolvedProjectId) {
+        platformsNote =
+          resolution.error ??
+          'Pass project_id to include connected-platform status (this account has multiple projects).';
+      } else if (
+        accounts?.error ||
+        !accounts?.data?.success ||
+        !Array.isArray(accounts.data.accounts)
+      ) {
+        platformsNote = `Connected-platform check unavailable: ${accounts?.error || accounts?.data?.error || 'unknown error'}`;
+      } else {
+        const canonicalPlatform = (value: string) => {
+          const normalized = value.trim().toLowerCase();
+          return normalized === 'x' ? 'twitter' : normalized;
+        };
+        const rawPlatforms = accounts.data.accounts.map(account => ({
+          platform: account.platform,
+          username: account.username ?? null,
+          status: account.effective_status || account.status,
+          ...(account.connection_rail ? { connection_rail: account.connection_rail } : {}),
+        }));
+        const activePlatforms = new Set(
+          rawPlatforms
+            .filter(p => String(p.status).trim().toLowerCase() === 'active')
+            .map(p => canonicalPlatform(p.platform))
+        );
+        // Deliberately disconnected rows and superseded non-active rows must not
+        // tell a ready user to reconnect an already-active platform.
+        platforms = rawPlatforms.filter(p => {
+          const status = String(p.status).trim().toLowerCase();
+          if (status === 'revoked') return false;
+          if (status !== 'active' && activePlatforms.has(canonicalPlatform(p.platform))) {
+            return false;
           }
-        }
-      } catch (err) {
-        platformsNote = `Connected-platform check unavailable: ${err instanceof Error ? err.message : 'unknown error'}`;
+          return true;
+        });
       }
-
-      // Brand profile — best-effort, for first-run guidance. Only a successful answer with no
-      // profile counts as 'none': a failed or skipped check stays null and says nothing.
-      let brandProfile: 'saved' | 'none' | null = null;
-      if (resolvedProjectId) {
-        try {
-          const { data: brand, error: brandError } = await callEdgeFunction<{
-            success: boolean;
-            profile: Record<string, unknown> | null;
-          }>(
-            'mcp-data',
-            { action: 'brand-profile', projectId: resolvedProjectId },
-            // Guidance only: a slow read must not hold up the status answer.
-            { timeoutMs: BRAND_CHECK_TIMEOUT_MS }
-          );
-          if (!brandError && brand?.success) brandProfile = brand.profile ? 'saved' : 'none';
-        } catch {
-          brandProfile = null;
-        }
-      }
-
-      // The brands this credential holds, so a client can name one on each write.
-      const allowedProjectIds = getCredentialProjectIds();
-      let brands: Array<{ id: string; name: string | null }> | null = null;
-      if (allowedProjectIds) {
-        const userId = await getDefaultUserId().catch(() => null);
-        const projects = userId ? await listAccessibleProjectsWithAccountStatus(userId) : [];
-        const names = new Map(projects.map(p => [p.id, p.name]));
-        brands = allowedProjectIds.map(id => ({ id, name: names.get(id) ?? null }));
-      }
+      const brand = brandResult.status === 'fulfilled' ? brandResult.value : null;
+      const brandProfile =
+        brand?.data?.success && !brand.error
+          ? brand.data.profile && !brand.data.untouched
+            ? 'saved'
+            : 'none'
+          : null;
+      const projects = namesResult.status === 'fulfilled' ? namesResult.value : null;
+      const names = new Map(projects?.map(p => [p.id, p.name]));
+      const brands = allowedProjectIds?.map(id => ({ id, name: names.get(id) ?? null })) ?? null;
 
       // 4. Concrete next steps, most blocking first. Every recommendation is
       // gated on the scopes this connection actually holds, so the readiness
@@ -272,23 +295,27 @@ export function registerAccountStatusTools(server: McpServer): void {
         );
       }
       if (nextSteps.length === 0 || (brands && brands.length > 1 && nextSteps.length === 1)) {
-        const ideas: string[] = [];
-        if (canWrite) {
-          ideas.push('generate_content for a post', 'plan_content_week for a weekly plan');
+        if (profile === 'anthropic-directory') {
+          nextSteps.push('Everything is ready.');
+        } else {
+          const ideas: string[] = [];
+          if (canWrite) {
+            ideas.push('generate_content for a post', 'plan_content_week for a weekly plan');
+          }
+          // fetch_analytics reaches the fetch-analytics EF, which the gateway
+          // gates at mcp:analytics — recommending it on mcp:read alone walks the
+          // user straight into a scope denial.
+          if (hasScope(scopes, 'mcp:analytics')) {
+            ideas.push('fetch_analytics for performance');
+          }
+          if (ideas.length === 0 && hasScope(scopes, 'mcp:read')) {
+            ideas.push('list_recent_posts to see what has been published');
+          }
+          if (ideas.length === 0) {
+            ideas.push('search_tools with available_only=true to see what this connection can call');
+          }
+          nextSteps.push(`Ready. Try ${ideas.join(', ')}.`);
         }
-        // fetch_analytics reaches the fetch-analytics EF, which the gateway
-        // gates at mcp:analytics — recommending it on mcp:read alone walks the
-        // user straight into a scope denial.
-        if (hasScope(scopes, 'mcp:analytics')) {
-          ideas.push('fetch_analytics for performance');
-        }
-        if (ideas.length === 0 && hasScope(scopes, 'mcp:read')) {
-          ideas.push('list_recent_posts to see what has been published');
-        }
-        if (ideas.length === 0) {
-          ideas.push('search_tools with available_only=true to see what this connection can call');
-        }
-        nextSteps.push(`Ready. Try ${ideas.join(', ')}.`);
       }
 
       const payload = {

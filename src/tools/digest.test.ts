@@ -18,6 +18,81 @@ describe('digest tools', () => {
   // generate_performance_digest
   // =========================================================================
   describe('generate_performance_digest', () => {
+    const row = {
+      post_id: 'p',
+      platform: 'Twitter',
+      views: 100,
+      likes: 4,
+      comments: 1,
+      shares: 0,
+      saves: 7,
+      engagement: 12,
+      captured_at: '2026-12-31T00:00:00Z',
+    };
+    const read = async (currentData: unknown[], previousData: unknown[] = []) => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: { success: true, currentData, previousData },
+        error: null,
+      });
+      return JSON.parse(
+        (
+          await server.getHandler('generate_performance_digest')!({
+            period: '7d',
+            response_format: 'json',
+            include_recommendations: true,
+          })
+        ).content[0].text
+      ).data;
+    };
+    it.each([true, false])(
+      'deduplicates X by latest capture before either formula, reversed=%s',
+      async reverse => {
+        const rows = [
+          { ...row, platform: 'X', views: 40, captured_at: '2026-12-30T00:00:00Z' },
+          row,
+        ];
+        const digest = await read(reverse ? rows.reverse() : rows);
+        expect(digest.metrics).toMatchObject({
+          total_views: 100,
+          total_engagement: 5,
+          engagement_including_saves: 12,
+          avg_engagement_rate: 5,
+          platform_breakdown: [{ platform: 'twitter', views: 100 }],
+        });
+        expect(digest.trends.views.change_pct).toBeNull();
+      }
+    );
+    it('reports incomplete counters and no invented rate or advice', async () => {
+      const partial = { ...row, shares: null, saves: 0, engagement: 5 };
+      const digest = await read([partial], [row]);
+      expect(digest.metrics).toMatchObject({
+        total_engagement: 5,
+        avg_engagement_rate: null,
+        missing_metric_counts: { shares: 1, saves: 0 },
+      });
+      expect(digest.trends.engagement.change_pct).toBeNull();
+      expect(digest.recommendations).toEqual([]);
+      expect(
+        (await read([{ ...row, views: null, likes: null, comments: null, shares: null }])).metrics
+      ).toMatchObject({ total_views: null, total_engagement: null, best_performing: null });
+      expect(
+        (await read([{ ...row, likes: 0, comments: 0, shares: 0 }])).metrics.avg_engagement_rate
+      ).toBe(0);
+    });
+    it('never infers a trend from an empty or zero baseline', async () => {
+      for (const baseline of [[], [{ ...row, views: 0 }]]) {
+        const digest = await read([row], baseline);
+        expect(digest.trends.views).toEqual({ direction: null, change_pct: null });
+      }
+      const empty = await read([]);
+      expect(empty.metrics).toMatchObject({
+        total_views: null,
+        total_engagement: null,
+        avg_engagement_rate: null,
+      });
+      expect(empty.recommendations).toEqual([]);
+    });
+
     it('returns digest with metrics and trends', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
@@ -73,9 +148,9 @@ describe('digest tools', () => {
       expect(parsed.data.trends).toBeDefined();
     });
 
-    it('includes recommendations by default', async () => {
+    it('includes recommendations with evidence in both windows', async () => {
       mockCallEdge.mockResolvedValueOnce({
-        data: { success: true, currentData: [], previousData: [] },
+        data: { success: true, currentData: [row], previousData: [row] },
         error: null,
       });
 
@@ -210,6 +285,34 @@ describe('digest tools', () => {
   // detect_anomalies
   // =========================================================================
   describe('detect_anomalies', () => {
+    it('does not infer drops from missing observations or incomplete counters', async () => {
+      const prior = {
+        post_id: 'old',
+        platform: 'Twitter',
+        views: 100,
+        likes: 5,
+        comments: 0,
+        shares: 0,
+        engagement: 5,
+        captured_at: '2026-12-01T00:00:00Z',
+      };
+      for (const currentData of [
+        [],
+        [{ ...prior, platform: 'X', views: null, shares: null, engagement: 0 }],
+      ]) {
+        mockCallEdge.mockResolvedValueOnce({
+          data: { success: true, currentData, previousData: [prior] },
+          error: null,
+        });
+        const reply = await server.getHandler('detect_anomalies')!({
+          days: 14,
+          sensitivity: 'medium',
+          response_format: 'json',
+        });
+        expect(JSON.parse(reply.content[0].text).data.anomalies).toEqual([]);
+      }
+    });
+
     it('says there is nothing to compare when only the current period has posts', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {

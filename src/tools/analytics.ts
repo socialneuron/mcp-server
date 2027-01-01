@@ -14,6 +14,62 @@ import type {
 
 const ANALYTICS_METRICS = ['views', 'likes', 'comments', 'shares'] as const;
 
+// Both tools advertise closed success schemas. SDK clients validate any
+// structuredContent, including errors. Preserve toolError's JSON and place
+// its machine-readable detail on the MCP result, outside that success schema.
+function upstreamError(message: string) {
+  const { structuredContent, ...reply } = toolError('upstream_error', message);
+  return { ...reply, _meta: structuredContent };
+}
+
+const refreshReceipt = z
+  .object({
+    success: z.literal(true),
+    postsProcessed: z.number().int().nonnegative(),
+    cooldown: z.boolean().optional(),
+    results: z.array(
+      z.object({
+        postId: z.string().min(1),
+        platform: z.string().optional(),
+        status: z.enum(['queued', 'skipped', 'error']),
+        reason: z.string().optional(),
+      })
+    ),
+  })
+  .refine(r => r.results.length === r.postsProcessed && (!r.cooldown || !r.postsProcessed));
+
+function canonicalPlatform(platform: string) {
+  const lower = platform.trim().toLowerCase();
+  return lower === 'x' ? 'twitter' : lower;
+}
+
+/** Snapshots are cumulative. Fold aliases before picking one reading per post and network. */
+export function latestSnapshots<
+  T extends { post_id: string; platform: string; captured_at: string; views: number | null },
+>(rows: T[]): T[] {
+  const winners = new Map<string, { row: T; index: number; ts: number }>();
+  rows.forEach((raw, index) => {
+    const platform = canonicalPlatform(raw.platform);
+    const key = raw.post_id + ':' + platform;
+    const ts = Date.parse(raw.captured_at);
+    const row = { ...raw, platform };
+    const existing = winners.get(key);
+    if (
+      !existing ||
+      ts > existing.ts ||
+      (ts === existing.ts && (row.views ?? -1) > (existing.row.views ?? -1))
+    ) {
+      winners.set(key, { row, index, ts });
+    }
+  });
+  return [...winners.values()]
+    .sort((a, b) => b.ts - a.ts || a.index - b.index)
+    .map(entry => entry.row);
+}
+
+type Counters = Record<AnalyticsMetric | 'saves', number | null>;
+type MeasuredPost = AnalyticsPost & { counters?: Counters };
+
 // Sample mode is opt-in. Cap the complete tool result, including the duplicate
 // structured payload. Host storage policies are independent of this size limit.
 const SAMPLE_BYTES = 4096;
@@ -129,6 +185,7 @@ export function registerAnalyticsTools(server: McpServer): void {
           likes: number | null;
           comments: number | null;
           shares: number | null;
+          saves?: number | null;
           captured_at: string;
           posts?: {
             id: string;
@@ -156,30 +213,34 @@ export function registerAnalyticsTools(server: McpServer): void {
       if (sample && (efError || !result?.success || !Array.isArray(result.rows)))
         return sampleUnavailable();
       if (efError) {
-        return {
-          content: [{ type: 'text' as const, text: `Failed to fetch analytics: ${efError}` }],
-          isError: true,
-        };
+        return upstreamError(`Failed to fetch analytics: ${efError}`);
+      }
+      if (
+        !result ||
+        result.success === false ||
+        !Array.isArray(result.rows) ||
+        result.rows.some(
+          row =>
+            !row ||
+            typeof row.post_id !== 'string' ||
+            typeof row.platform !== 'string' ||
+            !Number.isFinite(Date.parse(row.captured_at)) ||
+            [...ANALYTICS_METRICS, 'saves' as const].some(
+              metric => row[metric] != null && !Number.isFinite(row[metric])
+            )
+        )
+      ) {
+        return sample
+          ? sampleUnavailable()
+          : upstreamError('Failed to fetch analytics. No valid snapshot data was returned.');
       }
 
-      // post_analytics stores cumulative snapshots. A post refreshed every day
-      // must not count as a new post or have its lifetime views summed again.
-      const snapshotRows = result?.rows ?? [];
-      const seenSnapshots = new Set<string>();
-      const rows = [...snapshotRows]
-        .sort((a, b) => b.captured_at.localeCompare(a.captured_at))
-        .filter(row => {
-          const key = `${row.post_id}:${row.platform.toLowerCase()}`;
-          if (seenSnapshots.has(key)) return false;
-          seenSnapshots.add(key);
-          return true;
-        })
-        .slice(0, maxPosts);
+      const rows = latestSnapshots(result.rows).slice(0, maxPosts);
 
       // Aggregate
       let totalViews = 0;
       let totalEngagement = 0;
-      const posts: AnalyticsPost[] = [];
+      const posts: MeasuredPost[] = [];
       const missingMetricCounts: Record<AnalyticsMetric, number> = {
         views: 0,
         likes: 0,
@@ -211,6 +272,19 @@ export function registerAnalyticsTools(server: McpServer): void {
           captured_at: row.captured_at,
           published_at: post?.published_at || null,
           missing_metrics: missingMetrics,
+          // Numeric fields are part of the sealed contract. Expose raw nullable
+          // counters alongside them on the expanded (saves-aware) response.
+          ...(!sample && 'saves' in row
+            ? {
+                counters: {
+                  views: row.views ?? null,
+                  likes: row.likes ?? null,
+                  comments: row.comments ?? null,
+                  shares: row.shares ?? null,
+                  saves: row.saves ?? null,
+                },
+              }
+            : {}),
           content_type: post?.content_history?.content_type ?? null,
           model_used: post?.content_history?.model_used ?? null,
         });
@@ -304,50 +378,39 @@ export function registerAnalyticsTools(server: McpServer): void {
       });
 
       if (error) {
-        return {
-          content: [{ type: 'text' as const, text: `Error refreshing analytics: ${error}` }],
-          isError: true,
-        };
+        return upstreamError(`Error refreshing analytics: ${error}`);
       }
-
-      const result = data as {
-        success: boolean;
-        postsProcessed: number;
-        results: Array<{ postId: string; status: string }>;
-      };
-
-      if (!result?.success) {
-        return {
-          content: [{ type: 'text' as const, text: 'Analytics refresh failed.' }],
-          isError: true,
-        };
-      }
-
-      if (
-        typeof result.postsProcessed !== 'number' ||
-        !Number.isFinite(result.postsProcessed) ||
-        !Array.isArray(result.results) ||
-        !result.results.every(
-          r =>
-            r !== null &&
-            typeof r === 'object' &&
-            !Array.isArray(r) &&
-            typeof (r as { status?: unknown }).status === 'string'
-        )
-      ) {
-        return toolError(
-          'upstream_error',
-          'Analytics refresh response was incomplete (missing postsProcessed count or invalid results list).'
+      const receipt = refreshReceipt.safeParse(data);
+      if (!receipt.success) {
+        return upstreamError(
+          'Error refreshing analytics. The queue receipt could not be verified.'
         );
       }
-
-      const queued = (result.results ?? []).filter(r => r.status === 'queued').length;
-      const errored = (result.results ?? []).filter(r => r.status === 'error').length;
-
+      const result = receipt.data;
+      const queued = result.results.filter(r => r.status === 'queued').length;
+      const errored = result.results.filter(r => r.status === 'error').length;
+      const skipped = result.postsProcessed - queued - errored;
+      const reasons = new Map<string, { platform: string; reason: string; count: number }>();
+      for (const row of result.results) {
+        if (row.status !== 'skipped') continue;
+        const platform = canonicalPlatform(row.platform || 'unknown');
+        const reason = row.reason || 'unspecified';
+        const key = platform + ':' + reason;
+        const group = reasons.get(key) ?? { platform, reason, count: 0 };
+        group.count++;
+        reasons.set(key, group);
+      }
+      const skip_reasons = [...reasons.values()];
       const lines = [
-        `Analytics refresh triggered successfully.`,
+        result.cooldown
+          ? 'Analytics refresh is on cooldown.'
+          : queued
+            ? 'Analytics refresh triggered successfully. Jobs are queued, not completed.'
+            : 'No analytics jobs were queued.',
         `  Posts processed: ${result.postsProcessed}`,
         `  Jobs queued: ${queued}`,
+        `  Skipped: ${skipped}`,
+        ...skip_reasons.map(r => `  ${r.platform} · ${r.reason}: ${r.count}`),
       ];
       if (errored > 0) {
         lines.push(`  Errors: ${errored}`);
@@ -365,18 +428,16 @@ export function registerAnalyticsTools(server: McpServer): void {
         ...(projectAutoResolvedNote ? { project_auto_resolved: projectAutoResolvedNote } : {}),
       });
 
-      if (format === 'json') {
-        return {
-          structuredContent,
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify(structuredContent, null, 2),
-            },
-          ],
-        };
-      }
-      return { structuredContent, content: [{ type: 'text' as const, text: lines.join('\n') }] };
+      const details = { skipped, skip_reasons, cooldown: result.cooldown ?? false };
+      const text =
+        format === 'json'
+          ? JSON.stringify(
+              { ...structuredContent, data: { ...structuredContent.data, ...details } },
+              null,
+              2
+            )
+          : lines.join('\n');
+      return { structuredContent, _meta: details, content: [{ type: 'text' as const, text }] };
     }
   );
 }
@@ -387,8 +448,14 @@ function formatAnalytics(
   format: 'text' | 'json',
   projectAutoResolvedNote?: string
 ) {
+  const measuredPosts = summary.posts as MeasuredPost[];
+  const counters = measuredPosts
+    .filter(post => post.counters)
+    .map(({ id, platform, counters }) => ({ id, platform, ...counters }));
+  const metadata = counters.length ? { _meta: { counters } } : {};
   const structuredContent = asEnvelope({
     ...summary,
+    posts: measuredPosts.map(({ counters: _raw, ...post }) => post),
     days,
     ...(projectAutoResolvedNote ? { project_auto_resolved: projectAutoResolvedNote } : {}),
   });
@@ -396,7 +463,17 @@ function formatAnalytics(
   if (format === 'json') {
     return {
       structuredContent,
-      content: [{ type: 'text' as const, text: JSON.stringify(structuredContent, null, 2) }],
+      ...metadata,
+      content: [
+        {
+          type: 'text' as const,
+          text: JSON.stringify(
+            { ...structuredContent, data: { ...structuredContent.data, posts: measuredPosts } },
+            null,
+            2
+          ),
+        },
+      ],
     };
   }
 
@@ -422,7 +499,7 @@ function formatAnalytics(
     lines.push('Top Posts:');
     // Sort by views descending
     const sorted = [...summary.posts].sort((a, b) => b.views - a.views);
-    for (const post of sorted.slice(0, 10)) {
+    for (const post of sorted.slice(0, 10) as MeasuredPost[]) {
       const title = post.title || '(untitled)';
       const missing = post.missing_metrics ?? [];
       const views = missing.includes('views') ? 'unknown' : post.views.toLocaleString();
@@ -433,6 +510,12 @@ function formatAnalytics(
           : `${post.engagement} engagement${missingEngagement > 0 ? ' (partial)' : ''}`;
       let line = `  [${post.platform}] ${title} - ${views} views, ${engagement}`;
       line += `; captured: ${post.captured_at ?? 'unknown'}; published: ${post.published_at ?? 'unknown'}`;
+      if (post.counters)
+        line +=
+          '; ' +
+          Object.entries(post.counters)
+            .map(([name, value]) => name + '=' + (value ?? 'unknown'))
+            .join(', ');
       if (missing.length > 0) line += `; missing: ${missing.join(', ')}`;
       if (post.content_type || post.model_used) {
         const meta = [post.content_type, post.model_used].filter(Boolean).join(', ');
@@ -447,6 +530,7 @@ function formatAnalytics(
 
   return {
     structuredContent,
+    ...metadata,
     content: [{ type: 'text' as const, text: lines.join('\n') }],
   };
 }

@@ -1,7 +1,7 @@
 {
   "name": "@socialneuron/mcp-server",
   "mcpName": "com.socialneuron/mcp-server",
-  "version": "4.1.1",
+  "version": "4.2.0",
   "description": "Official MCP server, REST API & CLI for Social Neuron — create, schedule, and optimize social content across video, image, text, and avatar AI model families on YouTube, TikTok, Instagram, X, and LinkedIn.",
   "type": "module",
   "main": "dist/index.js",
@@ -73,7 +73,7 @@
     "build:sn": "esbuild src/sn.ts --bundle --minify --platform=node --target=es2022 --format=esm --outfile=dist/sn.js --banner:js='#!/usr/bin/env node' --packages=external && chmod +x dist/sn.js",
     "build:lock": "node scripts/build-tools-lock.mjs",
     "install:apps": "npm ci --prefix apps/content-calendar --ignore-scripts --no-audit --no-fund && npm ci --prefix apps/analytics-pulse --ignore-scripts --no-audit --no-fund && npm ci --prefix apps/upload-session --ignore-scripts --no-audit --no-fund && npm ci --prefix apps/media-preview --ignore-scripts --no-audit --no-fund",
-    "build:apps": "npm --prefix apps/content-calendar run typecheck && npm --prefix apps/content-calendar run build && npm --prefix apps/analytics-pulse run typecheck && npm --prefix apps/analytics-pulse run build && npm --prefix apps/upload-session run typecheck && npm --prefix apps/upload-session run build && npm --prefix apps/media-preview run typecheck && npm --prefix apps/media-preview run build && node scripts/copy-app-assets.mjs",
+    "build:apps": "npm --prefix apps/content-calendar run typecheck && npm --prefix apps/content-calendar run build && npm --prefix apps/analytics-pulse run typecheck && npm --prefix apps/analytics-pulse run build && npm --prefix apps/upload-session run typecheck && npm --prefix apps/upload-session run build && npm --prefix apps/media-preview run typecheck && npm --prefix apps/media-preview run build && tsc -p apps/studio/tsconfig.json && node apps/studio/build.mjs && node scripts/copy-app-assets.mjs",
     "build:all": "npm run build:stdio && npm run build && npm run build:sn && npm run build:lock && npm run build:apps",
     "verify:lock": "node scripts/verify-tools-lock.mjs",
     "validate:plugin": "node scripts/validate-plugin.mjs",

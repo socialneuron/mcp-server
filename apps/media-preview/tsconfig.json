@@ -7,6 +7,7 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "outDir": "dist",
+    "rootDir": "..",
     "lib": [
       "ES2022",
       "DOM",
@@ -14,6 +15,7 @@
     ]
   },
   "include": [
-    "src/**/*.ts"
+    "src/**/*.ts",
+    "../shared/*.ts"
   ]
 }

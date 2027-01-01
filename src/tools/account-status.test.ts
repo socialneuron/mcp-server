@@ -59,6 +59,182 @@ describe('get_account_status', () => {
     registerAccountStatusTools(server as any);
   });
 
+  it('overlaps three reads and requests expired connections', async () => {
+    let active = 0,
+      peak = 0;
+    const read = async (_fn: string, body: any) => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      active--;
+      if (body.action === 'credit-balance') return BALANCE_OK;
+      if (body.action === 'connected-accounts')
+        return body.includeAll
+          ? ACCOUNTS_OK
+          : { data: { success: true, accounts: [] }, error: null };
+      return { data: { success: true, profile: {} }, error: null };
+    };
+    for (let i = 0; i < 3; i++) mockCallEdge.mockImplementationOnce(read as never);
+    const start = performance.now();
+    const response = await server.getHandler('get_account_status')!({});
+    expect(performance.now() - start).toBeLessThan(220);
+    expect(peak).toBeGreaterThanOrEqual(2);
+    expect(response.content[0].text).toContain('expired');
+  });
+
+  it('drops revoked bridge row when an active native row exists for the same platform (including directory profile)', async () => {
+    const accounts = {
+      data: {
+        success: true,
+        accounts: [
+          {
+            id: 'acc-bridge',
+            platform: 'instagram',
+            status: 'revoked',
+            username: 'brand',
+            connection_rail: 'composio',
+            created_at: '2026-01-01T00:00:00Z',
+          },
+          {
+            id: 'acc-native',
+            platform: 'instagram',
+            status: 'active',
+            username: 'brand',
+            connection_rail: 'native',
+            created_at: '2026-01-02T00:00:00Z',
+          },
+          {
+            id: 'acc-native-2',
+            platform: 'Instagram',
+            status: 'active',
+            username: 'brand_backup',
+            connection_rail: 'native',
+            created_at: '2026-01-03T00:00:00Z',
+          },
+        ],
+      },
+      error: null,
+    };
+    const profile = { data: { success: true, profile: { id: 'bp-1' } }, error: null };
+    mockCallEdge
+      .mockResolvedValueOnce(BALANCE_OK)
+      .mockResolvedValueOnce(accounts)
+      .mockResolvedValueOnce(profile);
+
+    const response = await server.getHandler('get_account_status')!({ response_format: 'json' });
+    const body = JSON.parse(response.content[0].text as string);
+    expect(body.data.connected_platforms).toHaveLength(2);
+    expect(
+      body.data.connected_platforms.every((p: { status: string }) => p.status === 'active')
+    ).toBe(true);
+    expect(body.data.next_steps[0]).toContain('Ready.');
+    expect(JSON.stringify(body.data.next_steps)).not.toContain('Reconnect');
+
+    const directoryServer = createMockServer();
+    registerAccountStatusTools(directoryServer as any, 'anthropic-directory');
+    mockCallEdge
+      .mockResolvedValueOnce(BALANCE_OK)
+      .mockResolvedValueOnce(accounts)
+      .mockResolvedValueOnce(profile);
+    const dirResponse = await directoryServer.getHandler('get_account_status')!({
+      response_format: 'json',
+    });
+    const dirBody = JSON.parse(dirResponse.content[0].text as string);
+    expect(dirBody.data.connected_platforms).toHaveLength(2);
+    expect(dirBody.data.next_steps).toEqual(['Everything is ready.']);
+  });
+
+  it('drops standalone revoked rows with no active connection', async () => {
+    mockCallEdge
+      .mockResolvedValueOnce(BALANCE_OK)
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          accounts: [
+            {
+              id: 'acc-revoked',
+              platform: 'instagram',
+              status: 'revoked',
+              username: 'brand',
+              created_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        },
+        error: null,
+      })
+      .mockResolvedValueOnce({ data: { success: true, profile: { id: 'bp-1' } }, error: null });
+
+    const response = await server.getHandler('get_account_status')!({ response_format: 'json' });
+    const body = JSON.parse(response.content[0].text as string);
+    expect(body.data.connected_platforms).toEqual([]);
+    expect(JSON.stringify(body.data.next_steps)).not.toMatch(/revoked|Reconnect/i);
+  });
+
+  it('preserves standalone expired rows and asks to reconnect', async () => {
+    mockCallEdge
+      .mockResolvedValueOnce(BALANCE_OK)
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          accounts: [
+            {
+              id: 'acc-exp',
+              platform: 'youtube',
+              status: 'active',
+              effective_status: 'expired',
+              username: null,
+              created_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        },
+        error: null,
+      })
+      .mockResolvedValueOnce({ data: { success: true, profile: { id: 'bp-1' } }, error: null });
+
+    const response = await server.getHandler('get_account_status')!({ response_format: 'json' });
+    const body = JSON.parse(response.content[0].text as string);
+    expect(body.data.connected_platforms).toHaveLength(1);
+    expect(body.data.connected_platforms[0].status).toBe('expired');
+    expect(JSON.stringify(body.data.next_steps)).toContain('Reconnect youtube (status: expired)');
+  });
+
+  it('suppresses stale expired rows when an active row exists on the same canonical platform', async () => {
+    mockCallEdge
+      .mockResolvedValueOnce(BALANCE_OK)
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          accounts: [
+            {
+              id: 'acc-x-exp',
+              platform: 'x',
+              status: 'expired',
+              username: 'old_x',
+              created_at: '2026-01-01T00:00:00Z',
+            },
+            {
+              id: 'acc-tw-act',
+              platform: 'twitter',
+              status: 'active',
+              username: 'new_tw',
+              created_at: '2026-01-02T00:00:00Z',
+            },
+          ],
+        },
+        error: null,
+      })
+      .mockResolvedValueOnce({ data: { success: true, profile: { id: 'bp-1' } }, error: null });
+
+    const response = await server.getHandler('get_account_status')!({ response_format: 'json' });
+    const body = JSON.parse(response.content[0].text as string);
+    expect(body.data.connected_platforms).toHaveLength(1);
+    expect(body.data.connected_platforms[0]).toMatchObject({
+      platform: 'twitter',
+      status: 'active',
+    });
+    expect(body.data.next_steps[0]).toContain('Ready.');
+    expect(JSON.stringify(body.data.next_steps)).not.toContain('Reconnect');
+  });
+
   describe('a credential holding several brands', () => {
     beforeEach(() => {
       vi.mocked(getCredentialProjectIds).mockReturnValue(['brand-a', 'brand-b']);

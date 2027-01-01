@@ -350,7 +350,10 @@ describe('brand tools', () => {
       mockCallEdge
         .mockResolvedValueOnce({ data: { success: true, profileId: 'profile-1' }, error: null })
         .mockResolvedValueOnce({
-          data: { success: true, profile: { version: 4, updated_at: '2026-02-15T00:00:00Z' } },
+          data: {
+            success: true,
+            profile: { id: 'profile-1', project_id: 'proj-1', version: 4, updated_at: '2026-02-15T00:00:00Z' },
+          },
           error: null,
         });
 
@@ -371,9 +374,15 @@ describe('brand tools', () => {
     it('returns null profile_id in JSON and N/A in text when profileId is missing', async () => {
       mockCallEdge
         .mockResolvedValueOnce({ data: { success: true }, error: null })
-        .mockResolvedValueOnce({ data: { success: true, profile: null }, error: null })
+        .mockResolvedValueOnce({
+          data: { success: true, profile: { project_id: 'proj-1' } },
+          error: null,
+        })
         .mockResolvedValueOnce({ data: { success: true }, error: null })
-        .mockResolvedValueOnce({ data: { success: true, profile: null }, error: null });
+        .mockResolvedValueOnce({
+          data: { success: true, profile: { project_id: 'proj-1' } },
+          error: null,
+        });
 
       const handler = server.getHandler('save_brand_profile')!;
       const result = await handler({

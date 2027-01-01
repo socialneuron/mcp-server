@@ -8,6 +8,7 @@ import {
   type Sensitivity,
   type MetricDataPoint,
 } from '../lib/anomaly-detector.js';
+import { latestSnapshots } from './analytics.js';
 import { MCP_VERSION } from '../lib/version.js';
 import type { ResponseEnvelope } from '../types/index.js';
 
@@ -29,9 +30,52 @@ const PLATFORM_ENUM = z.enum([
 interface AnalyticsRow {
   post_id: string;
   platform: string;
-  views: number;
-  engagement: number;
+  views: number | null;
+  likes?: number | null;
+  comments?: number | null;
+  shares?: number | null;
+  saves?: number | null;
+  engagement?: number | null;
   captured_at: string;
+}
+
+function sumKnown(numbers: (number | null | undefined)[]): number | null {
+  const measured = numbers.filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
+  return measured.length ? measured.reduce((a, b) => a + b, 0) : null;
+}
+
+function totals(rows: AnalyticsRow[]) {
+  const counts = { views: 0, likes: 0, comments: 0, shares: 0, saves: 0 };
+  const posts = rows.map(row => {
+    for (const key of Object.keys(counts) as (keyof typeof counts)[]) {
+      if (!Number.isFinite(row[key])) counts[key]++;
+    }
+    // Legacy aggregate-only rows include saves. They cannot establish core engagement.
+    const engagement = sumKnown([row.likes, row.comments, row.shares]);
+    const inclusive = ['likes', 'comments', 'shares', 'saves'].some(key => key in row)
+      ? sumKnown([engagement, row.saves])
+      : row.engagement;
+    return { id: row.post_id, platform: row.platform, views: row.views, engagement, inclusive };
+  });
+  return {
+    total_posts: new Set(rows.map(row => row.post_id)).size,
+    total_views: sumKnown(posts.map(row => row.views)),
+    total_engagement: sumKnown(posts.map(row => row.engagement)),
+    engagement_including_saves: sumKnown(posts.map(row => row.inclusive)),
+    missing_metric_counts: counts,
+    total_views_partial: counts.views > 0,
+    total_engagement_partial: counts.likes + counts.comments + counts.shares > 0,
+  };
+}
+
+function trend(current: number | null, previous: number | null, incomplete: boolean) {
+  if (incomplete || current === null || previous === null || previous === 0)
+    return { direction: null, change_pct: null };
+  const pct = (100 * (current - previous)) / previous;
+  return {
+    direction: pct > 5 ? 'up' : pct < -5 ? 'down' : 'flat',
+    change_pct: Math.round(pct * 10) / 10,
+  };
 }
 
 export function registerDigestTools(server: McpServer): void {
@@ -64,196 +108,103 @@ export function registerDigestTools(server: McpServer): void {
 
         if (efError) throw new Error(efError);
 
-        const currentData = result?.currentData ?? [];
-        const previousData = result?.previousData ?? [];
+        if (
+          !result ||
+          result.success === false ||
+          !Array.isArray(result.currentData) ||
+          !Array.isArray(result.previousData)
+        )
+          throw new Error('Invalid analytics response');
+        const currentData = latestSnapshots(result.currentData);
+        const current = totals(currentData);
+        const previous = totals(latestSnapshots(result.previousData));
+        const {
+          total_views: totalViews,
+          total_engagement: totalEngagement,
+          total_posts: totalPosts,
+        } = current;
+        const rate =
+          totalViews &&
+          totalEngagement !== null &&
+          !current.total_views_partial &&
+          !current.total_engagement_partial
+            ? Math.round((totalEngagement / totalViews) * 10000) / 100
+            : null;
+        const trends = {
+          views: trend(
+            totalViews,
+            previous.total_views,
+            current.total_views_partial || previous.total_views_partial
+          ),
+          engagement: trend(
+            totalEngagement,
+            previous.total_engagement,
+            current.total_engagement_partial || previous.total_engagement_partial
+          ),
+        };
 
-        // Compute metrics
-        const totalViews = currentData.reduce((sum, d) => sum + (d.views ?? 0), 0);
-        const totalEngagement = currentData.reduce((sum, d) => sum + (d.engagement ?? 0), 0);
-
-        const postIds = new Set(currentData.map(d => d.post_id));
-        const totalPosts = postIds.size;
-
-        const avgEngRate = totalViews > 0 ? (totalEngagement / totalViews) * 100 : 0;
-
-        // Best/worst performers
-        const postMetrics = new Map<
-          string,
-          { views: number; engagement: number; platform: string }
-        >();
-        for (const d of currentData) {
-          const existing = postMetrics.get(d.post_id) ?? {
-            views: 0,
-            engagement: 0,
-            // #3307 step 2: lowercase — post_analytics.platform holds mixed
-            // casings; keep one canonical label per post.
-            platform: d.platform.toLowerCase(),
+        const byPlatform = new Map<string, AnalyticsRow[]>();
+        const ranked = [];
+        for (const row of currentData) {
+          const rows = byPlatform.get(row.platform) ?? [];
+          rows.push(row);
+          byPlatform.set(row.platform, rows);
+          if (row.views != null)
+            ranked.push({
+              id: row.post_id,
+              platform: row.platform,
+              title: null,
+              views: row.views,
+              engagement: sumKnown([row.likes, row.comments, row.shares]),
+            });
+        }
+        ranked.sort((a, b) => b.views - a.views);
+        const best = ranked[0] ?? null;
+        const worst = ranked.at(-1) ?? null;
+        const platformBreakdown = [...byPlatform].map(([platform, rows]) => {
+          const stats = totals(rows);
+          return {
+            platform,
+            posts: stats.total_posts,
+            views: stats.total_views,
+            engagement: stats.total_engagement,
+            missing_metric_counts: stats.missing_metric_counts,
           };
-          existing.views += d.views ?? 0;
-          existing.engagement += d.engagement ?? 0;
-          postMetrics.set(d.post_id, existing);
-        }
+        });
 
-        let best: {
-          id: string;
-          platform: string;
-          title: string | null;
-          views: number;
-          engagement: number;
-        } | null = null;
-        let worst: {
-          id: string;
-          platform: string;
-          title: string | null;
-          views: number;
-          engagement: number;
-        } | null = null;
-
-        for (const [id, metrics] of postMetrics) {
-          if (!best || metrics.views > best.views) {
-            best = {
-              id,
-              platform: metrics.platform,
-              title: null,
-              views: metrics.views,
-              engagement: metrics.engagement,
-            };
-          }
-          if (!worst || metrics.views < worst.views) {
-            worst = {
-              id,
-              platform: metrics.platform,
-              title: null,
-              views: metrics.views,
-              engagement: metrics.engagement,
-            };
-          }
-        }
-
-        // Platform breakdown
-        // #3307 step 2: key by lowercase — a raw key split 'Instagram' and
-        // 'instagram' into two breakdown rows and misfired the single-platform
-        // "diversify" recommendation.
-        const platformMap = new Map<string, { posts: number; views: number; engagement: number }>();
-        for (const d of currentData) {
-          const plat = d.platform.toLowerCase();
-          const existing = platformMap.get(plat) ?? { posts: 0, views: 0, engagement: 0 };
-          existing.views += d.views ?? 0;
-          existing.engagement += d.engagement ?? 0;
-          platformMap.set(plat, existing);
-        }
-        const platformPosts = new Map<string, Set<string>>();
-        for (const d of currentData) {
-          const plat = d.platform.toLowerCase();
-          if (!platformPosts.has(plat)) platformPosts.set(plat, new Set());
-          platformPosts.get(plat)!.add(d.post_id);
-        }
-        for (const [platform, postSet] of platformPosts) {
-          const existing = platformMap.get(platform);
-          if (existing) existing.posts = postSet.size;
-        }
-
-        const platformBreakdown = [...platformMap.entries()].map(([platform, m]) => ({
-          platform,
-          ...m,
-        }));
-
-        const periodMap: Record<string, number> = { '7d': 7, '14d': 14, '30d': 30 };
-        const periodDays = periodMap[period] ?? 7;
         const now = new Date();
-        const currentStart = new Date(now);
-        currentStart.setDate(currentStart.getDate() - periodDays);
-
-        // Trends vs previous period
-        const prevViews = previousData.reduce((sum, d) => sum + (d.views ?? 0), 0);
-        const prevEngagement = previousData.reduce((sum, d) => sum + (d.engagement ?? 0), 0);
-
-        const viewsChangePct =
-          prevViews > 0 ? ((totalViews - prevViews) / prevViews) * 100 : totalViews > 0 ? 100 : 0;
-        const engChangePct =
-          prevEngagement > 0
-            ? ((totalEngagement - prevEngagement) / prevEngagement) * 100
-            : totalEngagement > 0
-              ? 100
-              : 0;
-
-        // Recommendations
+        const currentStart = new Date(now.getTime() - parseInt(period, 10) * 86400000);
         const recommendations: string[] = [];
-        if (include_recommendations) {
-          if (viewsChangePct < -10) {
-            recommendations.push('Views declining — experiment with new hooks and posting times.');
-          }
-          if (avgEngRate < 2) {
-            recommendations.push(
-              'Engagement rate below 2% — try more interactive content (questions, polls, CTAs).'
-            );
-          }
-          if (totalPosts < periodDays / 2) {
-            recommendations.push(
-              `Only ${totalPosts} posts in ${periodDays} days — increase posting frequency.`
-            );
-          }
-          if (platformBreakdown.length === 1) {
-            recommendations.push(
-              'Only posting on one platform — diversify to reach new audiences.'
-            );
-          }
-          if (viewsChangePct > 20) {
-            recommendations.push(
-              'Views growing well! Analyze top performers and replicate those patterns.'
-            );
-          }
-          if (engChangePct > 20 && viewsChangePct > 0) {
-            recommendations.push(
-              'Both views and engagement growing — current strategy is working.'
-            );
-          }
-          if (recommendations.length === 0) {
-            recommendations.push(
-              'Performance is stable. Continue current strategy and monitor weekly.'
-            );
-          }
+        if (
+          include_recommendations &&
+          rate !== null &&
+          trends.views.change_pct !== null &&
+          trends.engagement.change_pct !== null
+        ) {
+          if (rate < 2)
+            recommendations.push('Try a question or poll and compare engagement on similar posts.');
+          if (trends.views.change_pct < -10)
+            recommendations.push('Compare the hooks and audiences of the two groups of posts.');
+          if (best)
+            recommendations.push('Review the top post and test its format on a similar topic.');
         }
 
         const digest = {
           period,
           period_start: currentStart.toISOString().split('T')[0],
           period_end: now.toISOString().split('T')[0],
+          measurement_basis: 'latest_cumulative_snapshots_by_capture_window',
+          engagement_formula: 'likes + comments + shares',
           metrics: {
-            total_posts: totalPosts,
-            total_views: totalViews,
-            total_engagement: totalEngagement,
-            avg_engagement_rate: Math.round(avgEngRate * 100) / 100,
+            ...current,
+            avg_engagement_rate: rate,
             best_performing: best,
             worst_performing: worst,
             platform_breakdown: platformBreakdown,
           },
-          trends: {
-            views: {
-              direction:
-                viewsChangePct > 5
-                  ? 'up'
-                  : viewsChangePct < -5
-                    ? 'down'
-                    : ('flat' as 'up' | 'down' | 'flat'),
-              change_pct: Math.round(viewsChangePct * 10) / 10,
-            },
-            engagement: {
-              direction:
-                engChangePct > 5
-                  ? 'up'
-                  : engChangePct < -5
-                    ? 'down'
-                    : ('flat' as 'up' | 'down' | 'flat'),
-              change_pct: Math.round(engChangePct * 10) / 10,
-            },
-          },
+          trends,
           recommendations,
-          winning_patterns: {
-            hook_types: [],
-            content_formats: [],
-            posting_times: [],
-          },
+          winning_patterns: { hook_types: [], content_formats: [], posting_times: [] },
         };
 
         if (format === 'json') {
@@ -268,13 +219,27 @@ export function registerDigestTools(server: McpServer): void {
         lines.push(`Period: ${digest.period_start} to ${digest.period_end}`);
         lines.push('='.repeat(40));
         lines.push(`Posts: ${totalPosts}`);
+        const shown = (value: number | null) =>
+          value === null ? 'unknown' : value.toLocaleString();
+        const comparison = (pct: number | null) =>
+          pct === null ? 'comparison unavailable' : `${pct}% vs previous captures`;
         lines.push(
-          `Views: ${totalViews.toLocaleString()} (${viewsChangePct >= 0 ? '+' : ''}${Math.round(viewsChangePct)}% vs prev period)`
+          'Latest cumulative snapshots by capture date. Comparisons describe different captures, not growth earned in the period.'
         );
+        lines.push(`Views: ${shown(totalViews)} (${comparison(trends.views.change_pct)})`);
         lines.push(
-          `Engagement: ${totalEngagement.toLocaleString()} (${engChangePct >= 0 ? '+' : ''}${Math.round(engChangePct)}% vs prev period)`
+          `Engagement: ${shown(totalEngagement)} (likes + comments + shares, ${comparison(trends.engagement.change_pct)})`
         );
-        lines.push(`Avg Engagement Rate: ${digest.metrics.avg_engagement_rate}%`);
+        lines.push(`Including saves: ${shown(current.engagement_including_saves)}`);
+        lines.push(`Avg Engagement Rate: ${rate === null ? 'unavailable' : rate + '%'}`);
+        if (!totalPosts) lines.push('No measured posts in this window.');
+        if (Object.values(current.missing_metric_counts).some(Boolean))
+          lines.push(
+            'Partial totals. Missing counters: ' +
+              Object.entries(current.missing_metric_counts)
+                .map(([name, count]) => name + '=' + count)
+                .join(', ')
+          );
 
         if (best) {
           lines.push(
@@ -291,7 +256,7 @@ export function registerDigestTools(server: McpServer): void {
           lines.push('\nPlatform Breakdown:');
           for (const p of platformBreakdown) {
             lines.push(
-              `  ${p.platform}: ${p.posts} posts, ${p.views.toLocaleString()} views, ${p.engagement.toLocaleString()} engagement`
+              `  ${p.platform}: ${p.posts} posts, ${shown(p.views)} views, ${shown(p.engagement)} engagement`
             );
           }
         }
@@ -346,36 +311,50 @@ export function registerDigestTools(server: McpServer): void {
 
         if (efError) throw new Error(efError);
 
-        const toMetricData = (data: AnalyticsRow[]): MetricDataPoint[] => {
-          const dayMap = new Map<string, MetricDataPoint>();
-          for (const d of data) {
-            const date = d.captured_at.split('T')[0];
-            // #3307 step 2: lowercase the series key — mixed casings otherwise
-            // split one platform's timeline into two half-volume series and
-            // corrupt anomaly comparison.
-            const plat = d.platform.toLowerCase();
-            const key = `${date}-${plat}`;
-            const existing = dayMap.get(key) ?? {
-              date,
-              platform: plat,
-              views: 0,
-              engagement: 0,
-              posts: 0,
-            };
-            existing.views += d.views ?? 0;
-            existing.engagement += d.engagement ?? 0;
-            existing.posts += 1;
-            dayMap.set(key, existing);
-          }
-          return [...dayMap.values()];
-        };
-
-        const currentMetrics = toMetricData(result?.currentData ?? []);
-        const previousMetrics = toMetricData(result?.previousData ?? []);
-
+        if (
+          !result ||
+          result.success === false ||
+          !Array.isArray(result.currentData) ||
+          !Array.isArray(result.previousData)
+        )
+          throw new Error('Invalid analytics response');
+        // A missing observation is never a fall to zero. Only compare networks
+        // with complete measurements in both periods, using the same formula.
+        const incomplete = new Set<string>();
+        function toMetricData(rows: AnalyticsRow[]): MetricDataPoint[] {
+          return latestSnapshots(rows).flatMap(row => {
+            const raw = ['likes', 'comments', 'shares'].some(key => key in row);
+            const engagement = raw
+              ? row.likes != null && row.comments != null && row.shares != null
+                ? row.likes + row.comments + row.shares
+                : null
+              : row.engagement;
+            if (row.views == null || engagement == null) {
+              incomplete.add(row.platform);
+              return [];
+            }
+            return [
+              {
+                date: row.captured_at.split('T')[0],
+                platform: row.platform,
+                views: row.views,
+                engagement,
+                posts: 1,
+              },
+            ];
+          });
+        }
+        const currentMetrics = toMetricData(result.currentData);
+        const previousMetrics = toMetricData(result.previousData);
+        const currentPlatforms = new Set(currentMetrics.map(r => r.platform));
+        const previousPlatforms = new Set(previousMetrics.map(r => r.platform));
+        const comparable = (row: MetricDataPoint) =>
+          !incomplete.has(row.platform) &&
+          currentPlatforms.has(row.platform) &&
+          previousPlatforms.has(row.platform);
         const anomalies = detectAnomalies(
-          currentMetrics,
-          previousMetrics,
+          currentMetrics.filter(comparable),
+          previousMetrics.filter(comparable),
           sensitivity as Sensitivity
         );
 
@@ -383,7 +362,10 @@ export function registerDigestTools(server: McpServer): void {
           anomalies.length === 0
             ? currentMetrics.length > 0 && hasNoBaseline(previousMetrics)
               ? `Nothing to compare yet: there are posts in the last ${days} days but none in the ${days} days before. Changes are reported once both periods have posts.`
-              : `No significant anomalies detected in the last ${days} days.`
+              : !currentMetrics.some(comparable) &&
+                  (result.currentData.length || result.previousData.length)
+                ? 'Nothing to compare yet: no platform has complete readings in both periods.'
+                : `No significant anomalies detected in the last ${days} days.`
             : `Found ${anomalies.length} anomal${anomalies.length === 1 ? 'y' : 'ies'} in the last ${days} days.`;
 
         const resultPayload = { anomalies, summary };

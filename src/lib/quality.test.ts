@@ -152,3 +152,15 @@ describe('evaluateQuality — Brand Alignment neutral without brand context (#26
     }
   });
 });
+
+it('puts the evidence request in the direct score blockers even above threshold', () => {
+  const result = evaluateQuality({
+    caption:
+      'We cut customer churn by 87% last Monday. We changed one line because customers missed the renewal date. Which line would you change first?',
+    platforms: ['twitter'],
+    threshold: 0,
+  });
+  expect(result.evidenceNeeded).toMatch(/verify.*evidence/i);
+  expect(result.blockers).toContain(result.evidenceNeeded);
+  expect(result.passed).toBe(false);
+});

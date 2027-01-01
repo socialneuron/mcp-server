@@ -1,9 +1,13 @@
 import { noStoreIf, withToolIdempotency } from '../lib/idempotency.js';
+import { carouselPlatformRefusal } from '../lib/carousel-platform.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
 import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
+import { isPollableJobId } from './content.js';
+import { resolveMediaSettings } from '../lib/media-quote-options.js';
+import { toolError } from '../lib/tool-error.js';
 import { sanitizeError } from '../lib/sanitize-error.js';
 import type { GenerateImageResponse } from '../types/index.js';
 import { MCP_VERSION } from '../lib/version.js';
@@ -36,26 +40,6 @@ export function carouselViolationGuidance(
     'If constraints forbid something the topic needs, change the constraints. ' +
     'If a rule is about slide count or text length, change slide_count or shorten the brief.'
   );
-}
-
-// Kie's Flux 2, Seedream, and Imagen 4 contracts do not accept 4:5. flux-max
-// and imagen4-fast are compatibility aliases for Flux Flex and Imagen 4, so
-// they inherit the same constraint. Resolve compatibility before dispatch so a
-// request does not fail and retry with a less suitable ratio.
-const FOUR_FIVE_UNSUPPORTED_IMAGE_MODELS = new Set<string>([
-  'flux-pro',
-  'flux-max',
-  'imagen4',
-  'imagen4-fast',
-  'seedream',
-  'seedream-5.5',
-]);
-
-function resolveCarouselImageAspectRatio(model: string, requestedRatio: string): string {
-  if (requestedRatio === '4:5' && FOUR_FIVE_UNSUPPORTED_IMAGE_MODELS.has(model)) {
-    return '3:4';
-  }
-  return requestedRatio;
 }
 
 // Defense-in-depth word ceiling for text this tool bakes directly into a
@@ -104,6 +88,8 @@ interface ImageJobResult {
   creditsRefunded: number | null;
   billingStatus: string;
   failureReason: string | null;
+  status: string | null;
+  refusedBeforeDispatch: boolean;
 }
 
 interface BrandVisualContext {
@@ -408,6 +394,10 @@ export function registerCarouselTools(server: McpServer): void {
         .describe('Response format. Default: text.'),
     },
     async args =>
+      (!args.topic.trim()
+        ? toolError('validation_error', 'Provide a non-empty carousel topic.')
+        : null) ??
+      carouselPlatformRefusal(args.platform) ??
       withToolIdempotency('create_carousel', args, async () => {
         const {
           topic,
@@ -432,6 +422,9 @@ export function registerCarouselTools(server: McpServer): void {
         // The slide-retry deadline counts from here, the start of the tool call: project
         // resolution and the brand lookup below are part of what the client is waiting for.
         const startedAt = Date.now();
+        if (!topic.trim()) {
+          return toolError('validation_error', 'topic must not be blank.');
+        }
         const format = response_format ?? 'text';
         const templateId = template_id ?? 'hormozi-authority';
         const resolvedStyle =
@@ -447,7 +440,9 @@ export function registerCarouselTools(server: McpServer): void {
         // to centre-crop ~20% of it away into the 4:5 frame. Defaulting to the
         // canvas ratio makes the tool description true and stops the crop.
         const deckRatio = aspect_ratio ?? '4:5';
-        const imageRatio = resolveCarouselImageAspectRatio(image_model, deckRatio);
+        const settings = resolveMediaSettings('carousel', image_model, { aspect_ratio });
+        if ('error' in settings) return toolError('validation_error', settings.error);
+        const imageRatio = settings.aspect_ratio;
         // Computed from the INPUT template_pack_id, not the (not-yet-fetched)
         // carousel response — see COMPOSITE_RAIL_SUPPORTED_PACK_ID comment above.
         //
@@ -475,19 +470,10 @@ export function registerCarouselTools(server: McpServer): void {
         }
         const resolvedProjectId = projectResolution.projectId;
 
-        // ── Fetch brand visual context (if brand_id or project_id provided) ──
-        let brandContext: BrandVisualContext | null = null;
-        const brandProjectId = brand_id || resolvedProjectId;
-        // Project the carousel + every slide image are associated with. This MUST be
-        // threaded explicitly to both the generate-carousel EF and each per-slide
-        // kie-image-generate call. Without it the worker uploads slide images with no
-        // project/org context and the hardened upload-to-r2 EF rejects them
-        // ("A verified project or organization is required for uploads") — this is the
-        // gap that killed 21 flux-pro slide generations on 2026-07-18. brand_id is
-        // visual-context only, so it is deliberately NOT used for association here.
-        if (brandProjectId) {
-          brandContext = await fetchBrandVisualContext(brandProjectId);
+        if (brand_id !== undefined && brand_id !== resolvedProjectId) {
+          return toolError('validation_error', 'brand_id must match the resolved project_id.');
         }
+        const brandContext = await fetchBrandVisualContext(resolvedProjectId);
 
         // ── Budget check: carousel text + all images ──
         const carouselTextCost = 10 + slideCount * 2;
@@ -650,79 +636,88 @@ export function registerCarouselTools(server: McpServer): void {
               : [cappedHeadline, cappedBody].filter(Boolean).join(' ');
 
             try {
-              const { data, error } = await submitWithRateLimitRetry<GenerateImageResponse>(
-                () =>
-                  callEdgeFunction<GenerateImageResponse>(
-                    'kie-image-generate',
-                    {
-                      prompt: imagePrompt,
-                      model: image_model,
-                      aspectRatio: imageRatio,
-                      ...(resolvedProjectId && { projectId: resolvedProjectId }),
-                      // Tags this generation for a server-side post-render OCR
-                      // read-back of the (baked or composited) text. Advisory: the
-                      // server computes and records a verdict; it never blocks this
-                      // call. On the composite rail the gate demotes to a backstop
-                      // — composited text cannot garble, so it should reliably pass.
-                      source: 'mcp_carousel_slide',
-                      ...(intendedText && { intendedText }),
-                      carouselId: carousel.id,
-                      // #3134 Phase 2 — the composite request: exact slide text +
-                      // enough context (kind/pack/position) for the worker's HTML
-                      // render rail to lay it onto the just-generated art-only hero
-                      // photo. Absent entirely on the legacy path.
-                      ...(useCompositeRail && {
-                        compositeSlide: {
-                          headline: slide.headline ?? null,
-                          body: slide.body ?? null,
-                          ctaText: slide.ctaText ?? null,
-                          emphasisWords: slide.emphasisWords ?? [],
-                          kind: deriveSignalSlideKind(slide.slideNumber, carousel.slides.length),
-                          packId: COMPOSITE_RAIL_SUPPORTED_PACK_ID,
-                          slideNumber: slide.slideNumber,
-                          totalSlides: carousel.slides.length,
-                        },
-                      }),
-                    },
-                    { timeoutMs: 30_000 }
-                  ),
-                {
-                  startedAt,
-                  now: Date.now,
-                  sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
-                }
-              );
+              const { data, error, failure } =
+                await submitWithRateLimitRetry<GenerateImageResponse>(
+                  () =>
+                    callEdgeFunction<GenerateImageResponse>(
+                      'kie-image-generate',
+                      {
+                        prompt: imagePrompt,
+                        model: image_model,
+                        aspectRatio: imageRatio,
+                        ...(resolvedProjectId && { projectId: resolvedProjectId }),
+                        // Tags this generation for a server-side post-render OCR
+                        // read-back of the (baked or composited) text. Advisory: the
+                        // server computes and records a verdict; it never blocks this
+                        // call. On the composite rail the gate demotes to a backstop
+                        // — composited text cannot garble, so it should reliably pass.
+                        source: 'mcp_carousel_slide',
+                        ...(intendedText && { intendedText }),
+                        carouselId: carousel.id,
+                        // #3134 Phase 2 — the composite request: exact slide text +
+                        // enough context (kind/pack/position) for the worker's HTML
+                        // render rail to lay it onto the just-generated art-only hero
+                        // photo. Absent entirely on the legacy path.
+                        ...(useCompositeRail && {
+                          compositeSlide: {
+                            headline: slide.headline ?? null,
+                            body: slide.body ?? null,
+                            ctaText: slide.ctaText ?? null,
+                            emphasisWords: slide.emphasisWords ?? [],
+                            kind: deriveSignalSlideKind(slide.slideNumber, carousel.slides.length),
+                            packId: COMPOSITE_RAIL_SUPPORTED_PACK_ID,
+                            slideNumber: slide.slideNumber,
+                            totalSlides: carousel.slides.length,
+                          },
+                        }),
+                      },
+                      { timeoutMs: 30_000 }
+                    ),
+                  {
+                    startedAt,
+                    now: Date.now,
+                    sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+                  }
+                );
 
-              if (error || (!data?.taskId && !data?.asyncJobId)) {
-                return {
-                  slideNumber: slide.slideNumber,
-                  jobId: null,
-                  model: image_model,
-                  error: error ?? 'No job ID returned',
-                  creditsReserved: data?.credits_reserved ?? null,
-                  creditsCharged: data?.credits_charged ?? null,
-                  creditsRefunded: data?.credits_refunded ?? null,
-                  billingStatus: data?.billing_status ?? 'unknown',
-                  failureReason: data?.failure_reason ?? null,
-                };
-              }
-
-              const jobId = data.asyncJobId ?? data.taskId ?? null;
-              if (jobId) {
-                addCreditsUsed(perImageCost);
+              const id = data?.asyncJobId ?? data?.taskId;
+              const jobId = isPollableJobId(id) ? id : null;
+              const status = typeof data?.status === 'string' ? data.status.toLowerCase() : null;
+              const accepted =
+                !error &&
+                !failure &&
+                jobId &&
+                status &&
+                ['pending', 'processing', 'queued', 'completed'].includes(status) &&
+                !['failed_no_charge', 'refunded'].includes(data?.billing_status ?? '');
+              // A receipt may include an ID even for a rejected or refunded job.
+              // Keep that evidence separate from the list of jobs to poll.
+              const charged =
+                data?.credits_charged ??
+                (accepted && !data?.billing_status ? data?.creditsDeducted : undefined) ??
+                null;
+              if (accepted) {
+                addCreditsUsed(Math.max(charged ?? 0, data?.credits_reserved ?? 0) || perImageCost);
                 addAssetsGenerated(1);
               }
 
               return {
                 slideNumber: slide.slideNumber,
                 jobId,
+                status,
                 model: image_model,
-                error: null,
-                creditsReserved: 0,
-                creditsCharged: data.creditsDeducted ?? perImageCost,
-                creditsRefunded: 0,
-                billingStatus: 'charged',
-                failureReason: null,
+                error: accepted
+                  ? null
+                  : error ||
+                    data?.failure_reason ||
+                    (jobId ? 'Image job not accepted' : 'No pollable job ID returned'),
+                creditsReserved: data?.credits_reserved ?? null,
+                creditsCharged: charged,
+                creditsRefunded: data?.credits_refunded ?? null,
+                billingStatus:
+                  data?.billing_status ?? (charged && charged > 0 ? 'charged' : 'unknown'),
+                failureReason: data?.failure_reason ?? null,
+                refusedBeforeDispatch: !data && isGatewayToolRateLimit(failure),
               };
             } catch (err: unknown) {
               return {
@@ -730,6 +725,8 @@ export function registerCarouselTools(server: McpServer): void {
                 jobId: null,
                 model: image_model,
                 error: sanitizeError(err),
+                status: null,
+                refusedBeforeDispatch: false,
                 creditsReserved: null,
                 creditsCharged: null,
                 creditsRefunded: null,
@@ -740,15 +737,35 @@ export function registerCarouselTools(server: McpServer): void {
           })
         );
 
-        const successfulJobs = imageJobs.filter(j => j.jobId !== null);
-        const failedJobs = imageJobs.filter(j => j.jobId === null);
-        // Every image job failed: return the result, but let a retry with the
-        // same request_id run again rather than replay this failure.
-        const allImagesFailed = imageJobs.length > 0 && successfulJobs.length === 0;
+        // One job cannot prove that two distinct slides were accepted.
+        const seen = new Set<string>();
+        for (const job of imageJobs) {
+          if (job.error || !job.jobId) continue;
+          if (seen.has(job.jobId)) job.error = 'Duplicate job ID returned for another slide';
+          seen.add(job.jobId);
+        }
+        const successfulJobs = imageJobs.filter(j => !j.error);
+        const failedJobs = imageJobs.filter(j => j.error);
+        const started = successfulJobs.length;
+        const allStarted = started > 0 && started === imageJobs.length;
+        const status = allStarted ? 'started' : started ? 'partial' : 'failed';
+        // Never evict a paid or uncertain outcome. The gateway's labelled tool
+        // refusal is the one case known to precede reservation and dispatch.
+        const safeToRetry =
+          textCredits === 0 &&
+          imageJobs.length > 0 &&
+          imageJobs.every(job => job.refusedBeforeDispatch);
+        const billing = (job: ImageJobResult) => ({
+          credits_reserved: job.creditsReserved,
+          credits_charged: job.creditsCharged,
+          credits_refunded: job.creditsRefunded,
+          billing_status: job.billingStatus,
+          failure_reason: job.failureReason,
+        });
 
         // ── Build response ──
         if (format === 'json') {
-          return noStoreIf(allImagesFailed, {
+          return noStoreIf(safeToRetry, {
             content: [
               {
                 type: 'text' as const,
@@ -757,6 +774,8 @@ export function registerCarouselTools(server: McpServer): void {
                     _meta: { version: MCP_VERSION, timestamp: new Date().toISOString() },
                     data: {
                       carouselId: carousel.id,
+                      status,
+                      imagesStarted: started,
                       templateId,
                       templatePackId: template_pack_id ?? null,
                       style: resolvedStyle,
@@ -764,16 +783,20 @@ export function registerCarouselTools(server: McpServer): void {
                       // What the server's text check did, e.g. how many lines it rewrote to fit
                       // the baked-text word limit. Null when the server sent none.
                       ruleCheck: carousel.rule_check ?? null,
-                      slides: carousel.slides.map(s => {
-                        const job = imageJobs.find(j => j.slideNumber === s.slideNumber);
+                      slides: carousel.slides.map((s, index) => {
+                        const job = imageJobs[index];
                         return {
                           ...s,
-                          imageJobId: job?.jobId ?? null,
+                          imageJobId: job.error ? null : job.jobId,
+                          imageStatus: job.status,
+                          ...billing(job),
                           imageError: job?.error ?? null,
                           imageBillingStatus: job?.billingStatus ?? 'unknown',
                         };
                       }),
                       imageModel: image_model,
+                      deckAspectRatio: deckRatio,
+                      imageAspectRatio: imageRatio,
                       brandApplied: brandContext
                         ? {
                             brandName: brandContext.brandName,
@@ -786,11 +809,9 @@ export function registerCarouselTools(server: McpServer): void {
                       failedSlides: failedJobs.map(j => ({
                         slideNumber: j.slideNumber,
                         error: j.error,
-                        credits_reserved: j.creditsReserved,
-                        credits_charged: j.creditsCharged,
-                        credits_refunded: j.creditsRefunded,
-                        billing_status: j.billingStatus,
-                        failure_reason: j.failureReason,
+                        jobId: j.jobId,
+                        status: j.status,
+                        ...billing(j),
                       })),
                       credits: {
                         textGeneration: textCredits,
@@ -820,10 +841,10 @@ export function registerCarouselTools(server: McpServer): void {
 
         // Text format
         const lines: string[] = [
-          `Carousel created: ${carousel.slides.length} slides + ${successfulJobs.length} image jobs started.`,
+          `Carousel ${status}: ${actualSlideCount} slides. ${started}/${actualSlideCount} image jobs started.`,
           `  Carousel ID: ${carousel.id}`,
           `  Template: ${templateId}${template_pack_id ? ` | Pack: ${template_pack_id}` : ''} | Style: ${resolvedStyle}`,
-          `  Image model: ${image_model}`,
+          `  Image model: ${image_model} (artwork ${imageRatio}, deck ${deckRatio})`,
           `  Credits: ~${textCredits + successfulJobs.length * perImageCost} (${textCredits} text + ${successfulJobs.length * perImageCost} images)`,
         ];
         if (brandContext) {
@@ -831,28 +852,35 @@ export function registerCarouselTools(server: McpServer): void {
         }
         lines.push('', 'Slides:');
 
-        for (const slide of carousel.slides) {
-          const job = imageJobs.find(j => j.slideNumber === slide.slideNumber);
-          const status = job?.jobId ? `image: ${job.jobId}` : `image FAILED: ${job?.error}`;
-          lines.push(`  ${slide.slideNumber}. ${slide.headline || '(no headline)'} [${status}]`);
-        }
-
-        if (failedJobs.length > 0) {
-          lines.push('');
+        for (const [index, slide] of carousel.slides.entries()) {
+          const job = imageJobs[index];
+          const outcome = job.error
+            ? `image FAILED: ${job.error}${job.jobId ? ' (ID ' + job.jobId + ')' : ''}`
+            : `image: ${job.jobId}`;
+          lines.push(`  ${slide.slideNumber}. ${slide.headline || '(no headline)'} [${outcome}]`);
           lines.push(
-            `WARNING: ${failedJobs.length}/${imageJobs.length} image generations failed. Use generate_image manually for failed slides.`
+            `     Billing: ${job.billingStatus}, reserved ${job.creditsReserved ?? 'unknown'}, charged ${job.creditsCharged ?? 'unknown'}, refunded ${job.creditsRefunded ?? 'unknown'}`
           );
         }
 
-        const jobIdList = successfulJobs.map(j => j.jobId).join(', ');
-        lines.push('');
-        lines.push('Next steps:');
-        lines.push(`  1. Poll each job: check_status with job_id for each of: ${jobIdList}`);
-        lines.push(
-          '  2. When all complete: schedule_post with job_ids=[...] and media_type=CAROUSEL_ALBUM'
-        );
+        if (!allStarted) {
+          lines.push(
+            '',
+            `WARNING: ${failedJobs.length}/${imageJobs.length} image generations failed or could not be confirmed. Verify missing slides and billing before retrying.`
+          );
+        }
+        if (started) {
+          lines.push(
+            `Poll each confirmed job with check_status: ${successfulJobs.map(j => j.jobId).join(', ')}`
+          );
+        }
+        if (allStarted) {
+          lines.push(
+            'Only after all jobs complete successfully, use schedule_post with job_ids=[...] and media_type=CAROUSEL_ALBUM.'
+          );
+        }
 
-        return noStoreIf(allImagesFailed, {
+        return noStoreIf(safeToRetry, {
           content: [{ type: 'text' as const, text: lines.join('\n') }],
         });
       })

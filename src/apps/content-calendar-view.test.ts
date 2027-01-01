@@ -25,7 +25,7 @@ const fakeExtApps = () => apps.module();
 vi.mock('@modelcontextprotocol/ext-apps', () => fakeExtApps());
 
 const appDir = (name: string) => resolve(process.cwd(), 'apps', name);
-const html = (name: string) => readFileSync(resolve(appDir(name), 'mcp-app.html'), 'utf8');
+const html = (name: string) => readFileSync(resolve(appDir(name), 'mcp-app.v1.html'), 'utf8');
 
 function loadPage(name: string) {
   const parsed = new DOMParser().parseFromString(html(name), 'text/html');
@@ -58,7 +58,7 @@ const payload = (status = 'scheduled', scopes = ['mcp:read', 'mcp:distribute']) 
 async function openCalendar(result = payload()) {
   vi.resetModules();
   loadPage('content-calendar');
-  await import('../../apps/content-calendar/src/mcp-app.js');
+  await import('../../apps/content-calendar/src/mcp-app.v1.js');
   const app = apps.latest;
   app.ontoolresult(result);
   (document.querySelector('.post-card') as HTMLElement).click();

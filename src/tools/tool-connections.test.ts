@@ -678,7 +678,7 @@ describe('Module: analytics', () => {
     mockCallEdge.mockResolvedValueOnce({
       data: {
         success: true,
-        postsProcessed: 5,
+        postsProcessed: 2,
         results: [
           { postId: 'p1', status: 'queued' },
           { postId: 'p2', status: 'queued' },
@@ -688,7 +688,7 @@ describe('Module: analytics', () => {
     });
     const result = await server.getHandler('refresh_platform_analytics')!({});
     expect(result.content[0].text).toContain('Analytics refresh triggered');
-    expect(result.content[0].text).toContain('Posts processed: 5');
+    expect(result.content[0].text).toContain('Posts processed: 2');
     expect(mockCallEdge.mock.calls[0][0]).toBe('fetch-analytics');
   });
 

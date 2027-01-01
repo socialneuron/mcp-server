@@ -27,54 +27,28 @@ export function registerYouTubeAnalyticsTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'fetch_youtube_analytics',
-    'Fetch YouTube channel analytics. Supports channel overview, daily breakdown, ' +
-      'video-specific metrics, and top-performing videos. Requires a connected YouTube account.',
+    'Read connected YouTube channel, daily, video or top-video metrics.',
     {
-      action: z
-        .enum(['channel', 'daily', 'video', 'topVideos'])
-        .describe(
-          'Type of analytics to fetch: "channel" for overview, "daily" for day-by-day, ' +
-            '"video" for a specific video, "topVideos" for best performers.'
-        ),
+      action: z.enum(['channel', 'daily', 'video', 'topVideos']).describe('Report type.'),
       start_date: z
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
-        .describe('Start date in YYYY-MM-DD format.'),
+        .describe('YYYY-MM-DD.'),
       end_date: z
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
-        .describe('End date in YYYY-MM-DD format.'),
-      video_id: z
-        .string()
-        .optional()
-        .describe('YouTube video ID. Required when action is "video".'),
-      max_results: z
-        .number()
-        .min(1)
-        .max(50)
-        .optional()
-        .describe('Max videos to return for "topVideos" action. Defaults to 10.'),
+        .describe('YYYY-MM-DD.'),
+      video_id: z.string().optional().describe('Required for video.'),
+      max_results: z.number().min(1).max(50).optional().describe('topVideos default 10.'),
       connected_account_id: z
         .string()
         .uuid()
         .optional()
         .describe(
-          'Exact YouTube connected-account ID from list_connected_accounts. Optional when exactly ' +
-            'one active YouTube account is bound to the resolved project — auto-resolved. ' +
-            'Required (with a clear list of candidates) when the project has multiple ' +
-            'YouTube accounts.'
+          'From list_connected_accounts. Required unless one active account matches project and platform.'
         ),
-      project_id: z
-        .string()
-        .uuid()
-        .optional()
-        .describe(
-          'Exact brand/project ID. Defaults only when the authenticated user has one project.'
-        ),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Optional response format. Defaults to text.'),
+      project_id: z.string().uuid().optional().describe('Omit only for a sole project.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({
       action,

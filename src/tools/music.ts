@@ -38,6 +38,8 @@ function asEnvelope<T>(data: T): ResponseEnvelope<T> {
 }
 
 const MUSIC_MODEL_ENUM = ['suno-v3.5', 'suno-v4', 'suno-v4.5', 'suno-v4.5plus', 'suno-v5'] as const;
+/** Matches SONG_RIGHTS_NOTE in the app. */
+export const SONG_RIGHTS_NOTE = "Songs aren't cleared for business use.";
 const MUSIC_CREDIT_RANGE = formatCreditRange(MUSIC_CREDIT_ESTIMATES);
 
 export function registerMusicTools(server: McpServer): void {
@@ -49,50 +51,26 @@ export function registerMusicTools(server: McpServer): void {
         .string()
         .uuid()
         .optional()
-        .describe(
-          'Optional retry key. Reuse only for the identical request; retries are not currently deduplicated.'
-        ),
+        .describe('Identical retries only. No deduplication.'),
       prompt: z
         .string()
         .min(1)
         .max(3000)
-        .describe(
-          'Describe the track: mood, genre, instruments, tempo, and use. The description including appended style must fit within 3000 characters. Example: "Upbeat lo-fi hip hop with warm keys and soft vinyl crackle, 90 bpm, for a product demo." Without lyrics, Suno composes the whole song from this description.'
-        ),
-      model: z
-        .enum(MUSIC_MODEL_ENUM)
-        .describe(
-          'REQUIRED. Suno model version — must exactly match one of the enum values (case-sensitive). Newer versions cost more credits.'
-        ),
+        .describe('Mood, genre, instruments and tempo. Include style in the 3000-character limit.'),
+      model: z.enum(MUSIC_MODEL_ENUM).describe('Exact Suno version. Newer models cost more.'),
       lyrics: z
         .string()
         .max(5000)
         .optional()
-        .describe(
-          'Custom lyrics are currently unavailable. Supplying this field is rejected before generation; do not remove requested lyrics and retry without user approval.'
-        ),
+        .describe('Unsupported. Never omit requested lyrics and retry without approval.'),
       style: z
         .string()
         .max(1000)
         .optional()
-        .describe(
-          'Optional style tags appended to the track description, e.g. "synthpop, female vocals, 120 bpm". The combined description must fit within 3000 characters.'
-        ),
-      instrumental: z
-        .boolean()
-        .optional()
-        .describe('Set true for a track with no vocals. Defaults to false.'),
-      project_id: z
-        .string()
-        .optional()
-        .describe(
-          'Project ID to associate the track with. Required when more than one project is ' +
-            'accessible; omitted values auto-resolve only when exactly one project is accessible.'
-        ),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Optional response format. Defaults to text.'),
+        .describe('Tags appended to prompt, 3000 characters combined.'),
+      instrumental: z.boolean().optional().describe('No vocals. Default false.'),
+      project_id: z.string().optional().describe('Required unless only one project is accessible.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async args =>
       withToolIdempotency('generate_music', args, async () => {

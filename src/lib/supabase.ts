@@ -244,7 +244,7 @@ export async function getDefaultUserId(): Promise<string> {
  *      AsyncLocalStorage. Safe for multi-user HTTP mode.
  *   2. Authenticated project scope (stdio mode) — same server-side value,
  *      captured once at initializeAuth() time.
- *   3. SOCIALNEURON_PROJECT_ID env var (explicit operator scope)
+ *   3. SOCIALNEURON_PROJECT_ID env var (stdio only)
  *   4. The user's sole accessible project — resolved over WHICHEVER transport
  *      this client has: the direct-DB client when a service-role key is
  *      configured (hosted/internal), or the `mcp-data` Edge Function via the
@@ -287,28 +287,32 @@ function recordResolvedDefault(projectId: string | null): string | null {
 }
 
 async function resolveDefaultProjectIdUncached(): Promise<string | null> {
+  const request = requestContext.getStore();
   // A set is a server-side grant. With several brands nothing may guess one;
   // only a stdio user's explicit selector inside the set can choose. A
   // process-level value must never choose for an HTTP request.
   const allowed = getCredentialProjectIds();
   if (allowed) {
     if (allowed.length === 1) return allowed[0];
-    if (requestContext.getStore()) return null;
+    if (request) return null;
     const selector = process.env.SOCIALNEURON_PROJECT_ID;
     return selector && allowed.includes(selector) ? selector : null;
   }
 
+  // Without a request or an explicit credential grant, a hosted server
+  // cannot resolve a brand from a process default.
+  if (isHttpServer() && !request) return null;
   const requestProjectId = getRequestProjectId();
   if (requestProjectId) return requestProjectId;
 
-  if (authenticatedProjectId) return authenticatedProjectId;
-
-  const userId = await getDefaultUserId().catch(() => null);
-
-  const envProjectId = process.env.SOCIALNEURON_PROJECT_ID;
-  if (envProjectId) {
-    return envProjectId;
+  // A shared HTTP process may also have a stdio credential or operator
+  // selector. Neither is evidence of this caller's active brand.
+  if (!request) {
+    if (authenticatedProjectId) return authenticatedProjectId;
+    const envProjectId = process.env.SOCIALNEURON_PROJECT_ID;
+    if (envProjectId) return envProjectId;
   }
+  const userId = request ? request.userId : await getDefaultUserId().catch(() => null);
 
   // Auto-resolution is safe only when there is exactly one accessible brand.
   // Never turn an omitted project into a "most recent" guess: downstream

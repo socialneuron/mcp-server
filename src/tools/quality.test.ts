@@ -56,6 +56,68 @@ describe('quality_check', () => {
     expect(schema[field].safeParse(value(limit + 1)).success).toBe(false);
   });
 
+  it.each([
+    ['We cut customer churn by 87% last Monday.', undefined],
+    ['Guaranteed 70% increase.', undefined],
+    ['We changed one line.', '100% success'],
+    ['We changed one line.', 'We reduced costs by 32.5 percent'],
+    ['We changed one line.', '3x more conversions'],
+    ['We gained 1,200 followers in a week.', undefined],
+    ['We saved £10,000 last month.', undefined],
+    ['We changed one line.', 'Monthly revenue doubled'],
+    ['We changed one line.', '10x your sales'],
+    ['We changed one line.', '10x your engagement'],
+    ['Revenue up $20k.', undefined],
+    ['Save 10 hours a week.', undefined],
+  ])(
+    'blocks claims independently of score in single and plan checks: %s / %s',
+    async (opening, title) => {
+      const caption =
+        opening +
+        ' We changed one line because customers missed the renewal date. Which line would you change first?';
+      const single = await server.getHandler('quality_check')({
+        caption,
+        title,
+        platforms: ['twitter'],
+        threshold: 0,
+        response_format: 'json',
+      });
+      const { data } = JSON.parse(single.content[0].text);
+      expect(data.total).toBeGreaterThanOrEqual(26);
+      expect(data.passed).toBe(false);
+      expect(data.blockers.join(' ')).toMatch(/verify.*evidence/i);
+      const plan = await server.getHandler('quality_check_plan')({
+        plan: { posts: [{ id: 'p', caption, title, platform: 'twitter' }] },
+        threshold: 0,
+        response_format: 'text',
+      });
+      expect(plan.content[0].text).toContain('0/1 passed');
+      expect(plan.content[0].text).toMatch(/verify.*evidence/i);
+      expect(plan.content[0].text).not.toContain('Revise ');
+      const control = await server.getHandler('quality_check')({
+        caption:
+          'We moved the meeting from 2 pm to 3 pm on Monday because 12 people missed the train. Which time works for you?',
+        platforms: ['twitter'],
+        response_format: 'json',
+      });
+      expect(JSON.parse(control.content[0].text).data.passed).toBe(true);
+    }
+  );
+
+  it('allows posting frequency and product composition in a high-scoring post', async () => {
+    const result = await server.getHandler('quality_check')({
+      title: '100% cotton',
+      caption:
+        'To grow your audience, post 3x a week. We moved the shoot to Monday because 12 people missed the train. Which time works for you?',
+      platforms: ['twitter'],
+      response_format: 'json',
+    });
+    const { data } = JSON.parse(result.content[0].text);
+    expect(data.evidenceNeeded).toBeUndefined();
+    expect(data.blockers).toEqual([]);
+    expect(data.passed).toBe(true);
+  });
+
   it('passes high-quality content', async () => {
     const handler = server.getHandler('quality_check');
     const result = await handler({

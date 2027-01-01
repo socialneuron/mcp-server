@@ -1,10 +1,19 @@
-import { appUiMetadata } from './ui-metadata.js';
+import { appFolders, studioResourceUri } from './studio.js';
+import { appUiMetadata, type AppUiOptions } from './ui-metadata.js';
+import { PREVIEW_ORIGIN, privateImagesEnabled } from '../lib/private-image.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MEDIA_PREVIEW_URI = 'ui://media-preview/v1/mcp-app.html';
+// Hosts cache the HTML and its CSP by resource URI. A private-image session
+// must never reuse the R2-only card (or vice versa on rollback).
+export function mediaPreviewUri(origin: string | undefined) {
+  return studioResourceUri(
+    origin && privateImagesEnabled() ? 'ui://media-preview/v2/mcp-app.html' : MEDIA_PREVIEW_URI
+  );
+}
 const mimeType = 'text/html;profile=mcp-app';
 /** Exact deployment-owned origin; never infer a CSP allowlist from a tool result. */
 export function readMediaPreviewResourceOrigin(): string | undefined {
@@ -32,30 +41,56 @@ if (process.env.MCP_MEDIA_PREVIEW_APP_ENABLED === 'true' && !readMediaPreviewRes
   );
 }
 
-export function registerMediaPreviewApp(server: McpServer): void {
+export function registerMediaPreviewApp(server: McpServer, options?: AppUiOptions): void {
+  registerStudioResource(server, 'media-preview', options);
+}
+
+/** Generation only reads status and, on explicit request, previews the finished media.
+ * Give it its own cache identity but the same restricted image policy as Media Preview. */
+export function registerGenerationProgressApp(server: McpServer, options?: AppUiOptions): string {
+  return registerStudioResource(server, 'generation-progress', options);
+}
+
+function registerStudioResource(
+  server: McpServer,
+  view: 'media-preview' | 'generation-progress',
+  options?: AppUiOptions
+): string {
   const origin = readMediaPreviewResourceOrigin();
-  const resourceMeta = appUiMetadata({
-    resourceDomains: origin ? [origin] : [],
-    connectDomains: [],
-    frameDomains: [],
-  });
+  const mediaUri = mediaPreviewUri(origin);
+  const progress = view === 'generation-progress';
+  const privateSession = !!origin && privateImagesEnabled();
+  const uri = progress
+    ? 'ui://generation-progress/' + (privateSession ? 'v2' : 'v1') + '/mcp-app.html'
+    : mediaUri;
+  const resourceMeta = appUiMetadata(
+    {
+      resourceDomains: origin ? [origin, ...(privateSession ? [PREVIEW_ORIGIN] : [])] : [],
+      connectDomains: [],
+      frameDomains: [],
+    },
+    options
+  );
   server.registerResource(
-    MEDIA_PREVIEW_URI,
-    MEDIA_PREVIEW_URI,
+    uri,
+    uri,
     {
       mimeType,
-      description: 'Preview a requested existing image and renew its temporary access link.',
+      description: progress
+        ? 'Follow a generation job and preview its finished media.'
+        : 'Preview an image and renew its temporary access link.',
       _meta: resourceMeta,
     },
     async () => {
       const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-      const candidates = [
-        path.join(moduleDir, 'apps/media-preview/mcp-app.html'),
-        path.resolve(moduleDir, '../../dist/apps/media-preview/mcp-app.html'),
-        path.resolve(process.cwd(), 'dist/apps/media-preview/mcp-app.html'),
-      ];
-      let text =
-        '<!doctype html><html lang="en"><body><h1>Image preview unavailable</h1><p>Use the existing-image link returned in chat. A fresh link does not prove this host can display the image.</p></body></html>';
+      const candidates = (progress ? ['studio'] : appFolders('media-preview')).flatMap(app => [
+        path.join(moduleDir, `apps/${app}/mcp-app.html`),
+        path.resolve(moduleDir, `../../dist/apps/${app}/mcp-app.html`),
+        path.resolve(process.cwd(), `dist/apps/${app}/mcp-app.html`),
+      ]);
+      let text = progress
+        ? '<!doctype html><html lang="en"><body><h1>Check the job in chat</h1><p>Ask for the status of the existing job. Do not restart it.</p></body></html>'
+        : '<!doctype html><html lang="en"><body><h1>Image preview unavailable</h1><p>Use the image link returned in chat. A fresh link does not prove this host can display the image.</p></body></html>';
       for (const candidate of candidates) {
         try {
           text = await readFile(candidate, 'utf8');
@@ -64,7 +99,8 @@ export function registerMediaPreviewApp(server: McpServer): void {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') break;
         }
       }
-      return { contents: [{ uri: MEDIA_PREVIEW_URI, mimeType, text, _meta: resourceMeta }] };
+      return { contents: [{ uri, mimeType, text, _meta: resourceMeta }] };
     }
   );
+  return uri;
 }

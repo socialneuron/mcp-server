@@ -61,6 +61,8 @@ import { sanitizeError } from './lib/sanitize-error.js';
 import { classifyBodyParserError } from './lib/bodyParserError.js';
 import { buildWwwAuthenticateHeader } from './lib/www-authenticate.js';
 import { buildDiscoveryCatalog } from './lib/discovery-catalog.js';
+import { isCalendarPulseV2Enabled } from './apps/calendar-pulse-flag.js';
+import { clientAcceptsUiDomain, requireAppUiDomain } from './apps/ui-metadata.js';
 import { createToolProfileMiddleware, TOOL_PROFILE_HEADER } from './lib/request-tool-profile.js';
 import {
   PROJECT_INDEPENDENT_TOOLS,
@@ -106,6 +108,7 @@ const MCP_SERVER_URL = process.env.MCP_SERVER_URL ?? `http://localhost:${PORT}/m
 const APP_BASE_URL = process.env.APP_BASE_URL ?? 'https://www.socialneuron.com';
 const NODE_ENV = process.env.NODE_ENV ?? 'development';
 const TOOL_PROFILE = resolveToolProfile(process.env.MCP_TOOL_PROFILE);
+requireAppUiDomain();
 const GIT_COMMIT_SHA = (process.env.RAILWAY_GIT_COMMIT_SHA ?? 'unknown').slice(0, 8);
 const TRUSTED_BROWSER_MCP_CLIENTS = [
   'https://claude.ai',
@@ -884,7 +887,10 @@ app.get('/.well-known/mcp/server-card.json', (_req, res) => {
     toolCount: publicTools.length,
     tools: publicTools.map(t => ({
       name: t.name,
-      description: t.description,
+      description:
+        isCalendarPulseV2Enabled() && t.name === 'open_content_calendar'
+          ? 'Open a project-scoped week calendar inside MCP App-capable hosts; other hosts get one text line per post. Read-only: reschedule and new-post requests are drafted into chat for approval.'
+          : t.description,
       module: t.module,
       scope: t.scope,
     })),
@@ -937,13 +943,18 @@ app.get('/.well-known/mcp/server-card.json', (_req, res) => {
       // rendered by Apps-capable hosts (claude.ai, ChatGPT, VS Code, …).
       // Opened via the open_content_calendar / open_analytics_pulse tools.
       {
-        uri: 'ui://content-calendar/v1/mcp-app.html',
+        uri: isCalendarPulseV2Enabled()
+          ? 'ui://content-calendar/v2/mcp-app.html'
+          : 'ui://content-calendar/v1/mcp-app.html',
         name: 'content-calendar-app',
-        description:
-          'Interactive Content Calendar MCP App: view the posting schedule, find open slots, and reschedule posts in place.',
+        description: isCalendarPulseV2Enabled()
+          ? 'Interactive Content Calendar MCP App: view the posting schedule and draft reschedule or new-post requests into chat for approval. Read-only.'
+          : 'Interactive Content Calendar MCP App: view the posting schedule, find open slots, and reschedule posts in place.',
       },
       {
-        uri: 'ui://analytics-pulse/v1/mcp-app.html',
+        uri: isCalendarPulseV2Enabled()
+          ? 'ui://analytics-pulse/v2/mcp-app.html'
+          : 'ui://analytics-pulse/v1/mcp-app.html',
         name: 'analytics-pulse-app',
         description:
           'Interactive Analytics Pulse MCP App: recent post performance overview with platform and time-window filters.',
@@ -1414,15 +1425,24 @@ app.post('/mcp', async (req: AuthenticatedRequest, res) => {
         {
           // Connect-time guidance injected by hosts at initialize. Hosted HTTP
           // registers the MCP Apps, so this variant advertises them.
-          instructions: buildServerInstructions({ appsAvailable: true }),
+          instructions: buildServerInstructions({
+            appsAvailable: true,
+            toolProfile: res.locals.toolProfile as ToolProfile,
+          }),
         }
       );
 
       // Apply scope enforcement using per-request scopes
       applyScopeEnforcement(server, () => getRequestScopes() ?? auth.scopes);
+      const clientInfo = (req.body as { params?: { clientInfo?: { name?: unknown } } } | undefined)
+        ?.params?.clientInfo;
       registerAllTools(server, {
         skipScreenshots: true,
         toolProfile: res.locals.toolProfile as ToolProfile,
+        uiDomain: clientAcceptsUiDomain('main', {
+          name: clientInfo?.name,
+          userAgent: req.get('user-agent'),
+        }),
       });
       registerPrompts(server);
       registerResources(server);

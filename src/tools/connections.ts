@@ -73,28 +73,11 @@ export function registerConnectionTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'start_platform_connection',
-    'Begin connecting a social platform (Instagram, TikTok, YouTube, etc.). Returns a single-use ' +
-      'deep link the user opens in a browser to complete the one-time OAuth handshake on ' +
-      'socialneuron.com. This is NOT another OAuth in Claude — platform connections require a ' +
-      'browser session because the social platforms (Meta, Google, TikTok) only accept callbacks ' +
-      'on socialneuron.com. `wait_for_connection` detects when the user has approved on the ' +
-      'platform. The result states when the link expires; mint a new one only after that. ' +
-      '`list_connected_accounts` shows whether the platform is already connected.',
+    'Create a single-use browser link to connect a platform on socialneuron.com. Check wait_for_connection. Replace the link only after expiry.',
     {
-      platform: z
-        .enum(PLATFORM_ENUM)
-        .describe('Platform to connect. Lower-case: instagram, tiktok, youtube, etc.'),
-      project_id: z
-        .string()
-        .uuid()
-        .optional()
-        .describe(
-          'Brand/project ID to bind the new social account to. Required when the account has multiple brands.'
-        ),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Response format. Default: text.'),
+      platform: z.enum(PLATFORM_ENUM).describe('Lowercase platform.'),
+      project_id: z.string().uuid().optional().describe('Required for multiple brands.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({ platform, project_id, response_format }) => {
       const format = response_format ?? 'text';
@@ -233,35 +216,22 @@ export function registerConnectionTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'wait_for_connection',
-    'Poll until a platform connection becomes active, while the user completes the browser ' +
-      'OAuth flow started by `start_platform_connection`. Returns when the account row appears ' +
-      'with status=active, or when the timeout elapses. Default timeout 50s, max 600s; ' +
-      'if it times out while the user is still connecting, call it again.',
+    'Wait for browser authorisation after start_platform_connection. Retry polling on timeout.',
     {
       platform: z.enum(PLATFORM_ENUM).describe('Platform to wait for.'),
       project_id: z
         .string()
         .uuid()
         .optional()
-        .describe(
-          'Brand/project ID to scope the connection poll. Use the same project_id passed to start_platform_connection.'
-        ),
+        .describe('Same project as start_platform_connection.'),
       timeout_s: z
         .number()
         .min(5)
         .max(600)
         .optional()
         .describe(`How long to wait, in seconds. Default ${DEFAULT_WAIT_SECONDS}.`),
-      poll_interval_s: z
-        .number()
-        .min(2)
-        .max(30)
-        .optional()
-        .describe('Poll interval in seconds. Default 5.'),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Response format. Default: text.'),
+      poll_interval_s: z.number().min(2).max(30).optional().describe('Default 5 seconds.'),
+      response_format: z.enum(['text', 'json']).optional().describe('Default text.'),
     },
     async ({ platform, project_id, timeout_s, poll_interval_s, response_format }, extra) => {
       const format = response_format ?? 'text';

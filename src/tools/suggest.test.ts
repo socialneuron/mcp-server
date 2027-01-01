@@ -15,6 +15,36 @@ describe('suggest tools', () => {
   });
 
   describe('suggest_next_content', () => {
+    it('ignores stale, expired and future evidence even when confidence is high', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2027-01-01T12:00:00Z'));
+        for (const [generated_at, expires_at] of [
+          ['2026-07-22T12:00:00Z', null],
+          ['2026-12-31T12:00:00Z', '2027-01-01T12:00:00Z'],
+          ['2027-01-02T12:00:00Z', null],
+          ['2026-12-02T11:59:59Z', null],
+        ]) {
+          const insights = Array(12).fill({
+            insight_type: 'top_hooks',
+            insight_data: { hooks: ['stale winner'] },
+            confidence_score: 0.9,
+            generated_at,
+            expires_at,
+          });
+          mockCallEdge.mockResolvedValueOnce({ data: { success: true, insights }, error: null });
+          const text = (await server.getHandler('suggest_next_content')!({ count: 2 })).content[0]
+            .text;
+          expect(text).toContain('weak');
+          expect(text).toContain(generated_at);
+          expect(text).toMatch(/fresh evidence/i);
+          expect(text).not.toMatch(/Confidence:|90%|stale winner|strong/);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('returns suggestions with data quality assessment', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
@@ -27,7 +57,7 @@ describe('suggest tools', () => {
                 platform: 'tiktok',
               },
               confidence_score: 0.8,
-              generated_at: '2026-03-18T10:00:00Z',
+              generated_at: new Date().toISOString(),
             },
           ],
           recentContent: [
@@ -62,7 +92,7 @@ describe('suggest tools', () => {
                 platform: 'instagram',
               },
               confidence_score: 0.9,
-              generated_at: '2026-07-23T10:00:00Z',
+              generated_at: new Date().toISOString(),
             },
           ],
           recentContent: [],
@@ -98,7 +128,7 @@ describe('suggest tools', () => {
                 platform: 'instagram',
               },
               confidence_score: 0.9,
-              generated_at: '2026-07-24T10:00:00Z',
+              generated_at: new Date().toISOString(),
             },
           ],
           recentContent: [],
@@ -150,7 +180,7 @@ describe('suggest tools', () => {
         insight_type: 'top_hooks',
         insight_data: { hooks: [`Hook ${i}`] },
         confidence_score: 0.7,
-        generated_at: '2026-03-18T10:00:00Z',
+        generated_at: new Date().toISOString(),
       }));
 
       mockCallEdge.mockResolvedValueOnce({

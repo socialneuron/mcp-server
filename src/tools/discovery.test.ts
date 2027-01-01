@@ -49,6 +49,30 @@ describe('search_tools', () => {
     expect(parsed.tools[0]).toHaveProperty('description');
   });
 
+  it('reserves expanded selection guidance for targeted summaries and full listings', async () => {
+    const search = server.getHandler('search_tools')!;
+    for (const options of [
+      { detail: 'summary' },
+      { query: 'generate_image', detail: 'summary' },
+      { detail: 'full' },
+    ]) {
+      const result = await search(options);
+      const tool = JSON.parse(result.content[0].text).tools.find(
+        (t: { name: string }) => t.name === 'generate_image'
+      );
+      expect(tool.name).toBe('generate_image');
+      if (options.query || options.detail === 'full') {
+        expect(tool).toMatchObject({
+          task_intent: expect.any(String),
+          use_when: expect.any(String),
+          avoid_when: expect.any(String),
+        });
+      } else {
+        expect(tool).not.toHaveProperty('use_when');
+      }
+    }
+  });
+
   it('filters by module', async () => {
     const result = await server.getHandler('search_tools')!({ module: 'comments' });
     const parsed = JSON.parse(result.content[0].text);

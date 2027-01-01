@@ -2,6 +2,30 @@
 
 All notable changes to `@socialneuron/mcp-server` will be documented in this file.
 
+## 4.2.0 - 2027-01-01
+
+### Added
+
+- Studio MCP Apps suite (`apps/studio`) with calendar, results, generation progress, and picture views, shared host bridge utilities, and versioned `v1`/`v2` bundles for Content Calendar and Analytics Pulse (preserving embedded `THIRD-PARTY-LICENSES.txt` notices).
+- Opt-in server flags for Studio views (`MCP_STUDIO_VIEWS_ENABLED`), versioned Studio URIs (`MCP_STUDIO_VERSIONED_RESOURCES_ENABLED`), Pulse metric coverage (`MCP_STUDIO_PULSE_COVERAGE_ENABLED`), Calendar/Pulse V2 read-only proposal mode (`MCP_CALENDAR_PULSE_V2_ENABLED`), fail-closed hosted UI domain enforcement (`MCP_APPS_RELEASE_MODE`), and OpenAI onboarding V2 instructions (`MCP_OPENAI_ONBOARDING_V2_ENABLED`).
+- Structured `task_intent`, `use_when`, and `avoid_when` selection guidance across the catalog with intent-aware clause, abstention, and focus ranking in `search_tools`, plus `securitySchemes` metadata on the `openai-review` tool profile.
+- Shared `media-quote-options` capability validator enforcing model-specific resolution, aspect-ratio, keyframe, reference-image, and audio contracts before dispatch across `generate_video`, `generate_image`, and `create_carousel`.
+- Song rights notice export (`SONG_RIGHTS_NOTE`) surfaced by `execute_recipe` previews whenever a recipe includes a `generate_music` step.
+- Five Studio UI test suites running under `happy-dom` (164 tests) with zero new dependencies.
+
+### Changed
+
+- Hardened `fetch_analytics`, `refresh_platform_analytics`, `generate_performance_digest`, `suggest_next_content`, and `check_pipeline_readiness` for strict receipt validation, `x`/`twitter` alias deduplication, separate saves counters, explicit unknown-vs-zero reporting, and 30-day insight freshness.
+- Parallelized `get_account_status` reads and filtered revoked/superseded inactive rows when an active connection exists on the same platform (returning `Everything is ready.` on `anthropic-directory` when ready).
+- Required human evidence review for unverified measurable claims and guarantees across title and caption in `quality_check` and `quality_check_plan` (`evaluateDraftQuality`).
+- Enforced project-bound readback on `save_brand_profile`, blank-topic and unsupported-platform rejection on `create_carousel` / `generate_carousel` before dispatch, and structured polling/error guidance on `check_status`.
+- Trimmed compact tool descriptions and broad `search_tools` summary output while keeping schema fields, defaults, constraints, enums, and annotations intact.
+
+### Fixed
+
+- Preserved Content Calendar `v1` interactive hardening and fail-closed `hidingRefused` redaction on Calendar and Pulse views.
+- Fixed `apps/studio` keyboard focus restoration selectors for cross-DOM compatibility (`:not(:disabled)`).
+
 ## 4.1.1 - 2027-01-01
 
 > Note: `4.1.0` was tagged on GitHub without publishing to npm because a hardcoded `2027-01-01T00:00:00Z` fixture in `token-verifier.test.ts` expired at UTC midnight. `4.1.1` is the first npm release carrying the `4.1.0` model additions together with the fixes and changes below.

@@ -91,9 +91,7 @@ export function registerRemotionTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'list_compositions',
-    'List all available Remotion video compositions defined in Social Neuron. ' +
-      'Returns composition IDs, dimensions, duration, and descriptions. Use ' +
-      'this to discover which compositions exist.',
+    'List Remotion template IDs, dimensions and durations.',
     {},
     async () => {
       const lines: string[] = [`${CLOUD_COMPOSITIONS.length} Remotion compositions available:`, ''];
@@ -119,52 +117,21 @@ export function registerRemotionTools(server: McpServer): void {
   // ---------------------------------------------------------------------------
   server.tool(
     'render_template_video',
-    'Render a Remotion template video in the cloud. Creates an async render job ' +
-      'that is processed by the production worker, uploaded to R2, and tracked ' +
-      'via async_jobs. Returns a job ID that can be polled with check_status. ' +
-      'Costs credits based on video duration (3 base + 0.1/sec). ' +
-      'Use list_compositions to see available template IDs. ' +
-      'Pass project_id to keep the render (and its R2 storage path / brand context) ' +
-      'scoped to the correct project. Omission auto-resolves only when exactly one ' +
-      'project is accessible; zero-project and multi-project accounts fail closed before spend.',
+    'Render a cloud template for 3 credits plus 0.1/sec. Get IDs from list_compositions. Poll the returned job ID with check_status.',
     {
       request_id: z
         .string()
         .uuid()
         .optional()
-        .describe(
-          'Optional retry key. Reuse only for the identical request; retries are not currently deduplicated.'
-        ),
-      composition_id: z
-        .string()
-        .describe(
-          'Remotion composition ID. Examples: "DataVizDashboard", "ReviewsTestimonial", ' +
-            '"CaptionedClip". Use list_compositions to see all available IDs.'
-        ),
-      input_props: z
-        .string()
-        .describe(
-          'JSON string of input props for the composition. Each composition has different ' +
-            'required props. For DataVizDashboard: {title, kpis, barData, donutData, lineData}. ' +
-            'For ReviewsTestimonial: {businessName, overallRating, totalReviews, reviews}.'
-        ),
-      aspect_ratio: z
-        .enum(['9:16', '1:1', '16:9'])
-        .optional()
-        .describe('Output aspect ratio. Defaults to "9:16" (vertical).'),
+        .describe('Identical retries only. No deduplication.'),
+      composition_id: z.string().describe('ID from list_compositions.'),
+      input_props: z.string().describe('JSON string of the selected template’s required props.'),
+      aspect_ratio: z.enum(['9:16', '1:1', '16:9']).optional().describe('Default 9:16.'),
       project_id: z
         .string()
         .optional()
-        .describe(
-          'Project ID to associate the render with its brand and durable media. ' +
-            'Required when more than one project is accessible. ' +
-            'Ownership is verified server-side — an inaccessible project_id is rejected ' +
-            'with a 403, never silently reassigned to a different project.'
-        ),
-      response_format: z
-        .enum(['text', 'json'])
-        .optional()
-        .describe('Response format. Use json for a stable job_id handoff.'),
+        .describe('Required for multiple projects. Inaccessible IDs return 403.'),
+      response_format: z.enum(['text', 'json']).optional().describe('JSON includes stable job_id.'),
     },
     async args =>
       withToolIdempotency('render_template_video', args, async () => {

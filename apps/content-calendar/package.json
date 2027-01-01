@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "INPUT=mcp-app.html vite build",
+    "build": "npm run build:v1 && npm run build:v2",
+    "build:v1": "INPUT=mcp-app.v1.html OUT_DIR=dist/v1 vite build",
+    "build:v2": "INPUT=mcp-app.html OUT_DIR=dist/v2 vite build",
     "dev": "vite",
     "typecheck": "tsc --noEmit"
   },

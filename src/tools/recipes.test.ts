@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockServer } from '../test-setup.js';
 import { registerRecipeTools } from './recipes.js';
+import { SONG_RIGHTS_NOTE } from './music.js';
 import { recipePreviewFingerprint } from '../lib/recipe-preview.js';
 import { classifyToolError } from '../lib/tool-error.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
@@ -535,6 +536,29 @@ describe('execute_recipe preview and explicit execution contract', () => {
       slug: 'weekly-ig',
       project_id: PROJECT_ID,
     });
+  });
+
+  it('says songs are not cleared for business only when the recipe makes one', async () => {
+    const preview = async (steps: unknown[], response_format: string) => {
+      const { recipe } = NON_DISTRIBUTING_DETAILS.data;
+      mockCallEdge.mockResolvedValueOnce({ data: { recipe: { ...recipe, steps } }, error: null });
+      const result = await server.getHandler('execute_recipe')!({
+        slug: 'weekly-ig',
+        project_id: PROJECT_ID,
+        inputs: {},
+        response_format,
+      });
+      return result.content[0].text as string;
+    };
+    const song = [{ id: 'song', type: 'generate_music', name: 'Make the song' }];
+    const words = [{ id: 'idea', type: 'ideate', name: 'Find an idea' }];
+
+    expect(await preview(song, 'text')).toContain(SONG_RIGHTS_NOTE);
+    expect(JSON.parse(await preview(song, 'json')).data.effects.song_rights_note).toBe(
+      SONG_RIGHTS_NOTE
+    );
+    expect(await preview(words, 'text')).not.toContain(SONG_RIGHTS_NOTE);
+    expect(await preview(words, 'json')).not.toContain(SONG_RIGHTS_NOTE);
   });
 
   it('shows distribution effects and approval gates in a text preview without distribution scope', async () => {

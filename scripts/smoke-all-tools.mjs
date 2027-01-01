@@ -95,6 +95,36 @@ const SAMPLE_POST = {
   metrics: { views: 100, likes: 10, comments: 2, shares: 1, engagement_rate: 0.13 },
 };
 
+const SAMPLE_ANALYTICS_ROW = {
+  id: '00000000-0000-4000-8000-00000000000d',
+  post_id: POST_ID,
+  platform: 'youtube',
+  views: 100,
+  likes: 10,
+  comments: 2,
+  shares: 1,
+  saves: 0,
+  captured_at: NOW,
+  posts: {
+    id: POST_ID,
+    title: 'Smoke test post',
+    platform: 'youtube',
+    published_at: NOW,
+    content_id: POST_ID,
+    content_history: null,
+  },
+};
+
+const SAMPLE_PREVIOUS_ANALYTICS_ROW = {
+  ...SAMPLE_ANALYTICS_ROW,
+  id: '00000000-0000-4000-8000-00000000000e',
+  views: 80,
+  likes: 8,
+  comments: 1,
+  shares: 1,
+  captured_at: new Date(Date.now() - 10 * 86_400_000).toISOString(),
+};
+
 const SAMPLE_PLAN_POST = {
   post_id: POST_ID,
   id: POST_ID,
@@ -370,6 +400,15 @@ const EF_RESPONSES = {
       case 'recent-posts':
       case 'posts':
         return { ...base, posts: [SAMPLE_POST], total: 1 };
+      case 'analytics':
+        return { ...base, rows: [SAMPLE_ANALYTICS_ROW] };
+      case 'performance-digest':
+      case 'detect-anomalies':
+        return {
+          ...base,
+          currentData: [SAMPLE_ANALYTICS_ROW],
+          previousData: [SAMPLE_PREVIOUS_ANALYTICS_ROW],
+        };
       case 'job-status':
         return { ...base, job: SAMPLE_JOB };
       case 'ideation-context':
