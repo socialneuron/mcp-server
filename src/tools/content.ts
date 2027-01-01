@@ -497,8 +497,8 @@ export function registerContentTools(server: McpServer): void {
               text: [
                 `Video generation started successfully.`,
                 `  Job ID: ${jobId}`,
-                `  Model: ${data.model}`,
-                `  Credits used: ${data.creditsDeducted}`,
+                `  Model: ${data.model ?? model}`,
+                `  Credits used: ${typeof data.creditsDeducted === 'number' && Number.isFinite(data.creditsDeducted) ? data.creditsDeducted : 'unavailable'}`,
                 `  Estimated time: ~${estimated} seconds`,
                 ``,
                 `Use check_status with job_id="${jobId}" to poll for the result.`,
@@ -706,7 +706,7 @@ export function registerContentTools(server: McpServer): void {
               text: [
                 `Image generation started successfully.`,
                 `  Job ID: ${jobId}`,
-                `  Model: ${data.model}`,
+                `  Model: ${data.model ?? model}`,
                 ``,
                 `Use check_status with job_id="${jobId}" to poll for the result.`,
               ].join('\n'),

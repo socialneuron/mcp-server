@@ -43,7 +43,7 @@ function envelope(data: z.ZodTypeAny) {
 
 // ── brand.ts ─────────────────────────────────────────────────────────
 
-const BrandProfileShape = z.object({
+export const BrandProfileShape = z.object({
   brandName: z.string(),
   description: z.string(),
   colors: z.object({

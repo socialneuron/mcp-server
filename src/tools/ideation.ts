@@ -300,7 +300,7 @@ export function registerIdeationTools(server: McpServer, profile: ToolProfile = 
 
       // Format trends into readable text
       const lines: string[] = [
-        `Found ${data.trends.length} trends from ${data.source} (${data.cached ? 'cached' : 'fresh'}):`,
+        `Found ${data.trends.length} trends from ${data.source ?? source ?? 'all sources'} (${data.cached ? 'cached' : 'fresh'}):`,
         '',
       ];
 

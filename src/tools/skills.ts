@@ -420,11 +420,18 @@ export function registerSkillsTools(server: McpServer, profile: ToolProfile = 'f
       }
 
       const platform = skill.platform ? ` · ${skill.platform}` : '';
+      const versionLabel = skill.version != null ? `version ${skill.version}` : '';
+      const metaLine = [
+        skill.locked ? '🔒 not enabled for this account' : '',
+        versionLabel,
+        skill.recipe_slug ? `recipe: ${skill.recipe_slug}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
       const header = [
         `${skill.slug} (${skill.kind}${platform})`,
         '='.repeat(40),
-        `${skill.locked ? '🔒 not enabled for this account · ' : ''}version ${skill.version}` +
-          (skill.recipe_slug ? ` · recipe: ${skill.recipe_slug}` : ''),
+        ...(metaLine ? [metaLine] : []),
         '',
       ].join('\n');
 
@@ -433,7 +440,7 @@ export function registerSkillsTools(server: McpServer, profile: ToolProfile = 'f
         : '';
 
       return {
-        content: [{ type: 'text' as const, text: `${header}${skill.body}${compiled}` }],
+        content: [{ type: 'text' as const, text: `${header}${skill.body ?? ''}${compiled}` }],
       };
     }
   );

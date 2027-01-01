@@ -443,4 +443,19 @@ describe('get_account_status', () => {
     );
     expect(text).not.toMatch(/add credits|buy|purchase|upgrade|pricing|trial/i);
   });
+
+  it('avoids printing undefined when credit balance fields are missing', async () => {
+    mockCallEdge
+      .mockResolvedValueOnce({
+        data: { success: true },
+        error: null,
+      })
+      .mockResolvedValueOnce(ACCOUNTS_OK);
+
+    const result = await server.getHandler('get_account_status')!({});
+    const text = result.content[0].text as string;
+
+    expect(text).toContain('Credits: unavailable');
+    expect(text).not.toMatch(/\b(undefined|NaN)\b/);
+  });
 });

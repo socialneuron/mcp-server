@@ -32,6 +32,7 @@ import { createServer } from 'node:http';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildSync } from 'esbuild';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -186,7 +187,7 @@ const BRAND_PROFILE_ROW = {
   brand_name: 'Smokebrand',
   brand_context: BRAND_CONTEXT,
   profile_data: {
-    colorPalette: ['#14B8A6', '#0F766E', '#F59E0B'],
+    colorPalette: { primary: '#14B8A6', secondary: '#0F766E', accent: '#F59E0B' },
     typography: { heading: 'Inter', body: 'Inter' },
     voice: { tone: ['confident'], style: ['direct'], keywords: ['bold'] },
     vocabulary: { preferred: ['bold', 'creator'], banned: ['synergy'] },
@@ -237,13 +238,30 @@ const SAMPLE_APPROVAL = {
 const SAMPLE_RECIPE = {
   slug: 'weekly-ig',
   id: 'weekly-ig',
+  version: '1',
+  project_id: PROJECT_ID,
   name: 'Weekly IG Calendar',
   description: 'Plan a week of Instagram content',
-  steps: [{ name: 'plan', type: 'tool', tool: 'plan_content_week', description: 'Generate the plan' }],
+  requires_approval: true,
+  approval_policy: null,
+  graduation_config: null,
+  max_retries: 2,
+  pillar_slug: null,
+  default_inputs: {},
+  steps: [
+    {
+      id: 'step-1',
+      name: 'plan',
+      type: 'generate',
+      tool: 'plan_content_week',
+      description: 'Generate the plan',
+    },
+  ],
   inputs_schema: [
     { key: 'topic', label: 'Topic', required: true, type: 'string', description: 'Topic to plan around' },
   ],
   estimated_credits: 50,
+  estimated_duration_seconds: 120,
   estimated_seconds: 120,
   category: 'planning',
   is_featured: true,
@@ -510,6 +528,55 @@ const EF_RESPONSES = {
           ...base,
           suggestions: [{ topic: 'Behind the scenes', reason: 'High engagement', score: 0.8 }],
         };
+      case 'generation-options': {
+        const modality = body?.modality === 'video' ? 'video' : 'image';
+        const baseOptions = {
+          modality,
+          generatedAt: NOW,
+          bindingQuote: false,
+          generationScope: 'mcp:write',
+          accessVerified: false,
+          providerAvailabilityVerified: false,
+          limitations: ['Mocked smoke-harness estimate only; no live provider check.'],
+        };
+        if (modality === 'video') {
+          const id = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : 'grok-imagine';
+          return {
+            ...base,
+            options: {
+              ...baseOptions,
+              models: [
+                {
+                  id,
+                  credits: 50,
+                  costType: 'dynamic',
+                  defaultSeconds: 5,
+                  minSeconds: 3,
+                  maxSeconds: 10,
+                  resolutions: ['720p', '1080p'],
+                  audioMode: 'optional',
+                  maxReferenceImages: 1,
+                  supportsKeyframes: false,
+                },
+              ],
+            },
+          };
+        }
+        const id = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : 'nano-banana-2';
+        return {
+          ...base,
+          options: {
+            ...baseOptions,
+            models: [
+              {
+                id,
+                credits: 20,
+                costType: 'per_image',
+              },
+            ],
+          },
+        };
+      }
       default:
         return {
           ...base,
@@ -555,6 +622,29 @@ const EF_RESPONSES = {
     progress: 100,
     resultUrl: 'https://media.example.com/video.mp4',
     jobId: JOB_ID,
+  }),
+  'kie-music-generate': body => ({
+    success: true,
+    taskId: 'kie-music-1',
+    asyncJobId: JOB_ID,
+    model: typeof body?.model === 'string' ? body.model : 'suno-v3.5',
+    estimatedTime: 60,
+    creditsDeducted: 30,
+  }),
+  'kie-tts-generate': () => ({
+    success: true,
+    status: 'processing',
+    taskId: 'kie-tts-1',
+    jobId: JOB_ID,
+  }),
+  'kie-tts-status': () => ({
+    success: true,
+    status: 'completed',
+    resultUrl: 'https://media.example.com/audio.mp3',
+    durationSeconds: 12,
+    requestedVoice: 'Rachel',
+    deliveredVoice: 'Rachel',
+    fallbackReason: null,
   }),
   'elevenlabs-tts': () => ({
     success: true,
@@ -615,7 +705,14 @@ const EF_RESPONSES = {
   'brand-extract': () => ({ ...BRAND_CONTEXT, logoUrl: 'https://example.com/logo.png' }),
 
   // --- analytics / insights -------------------------------------------------
-  'fetch-analytics': () => ({ success: true, posts: [SAMPLE_POST], metrics: SAMPLE_POST.metrics, total: 1 }),
+  'fetch-analytics': () => ({
+    success: true,
+    posts: [SAMPLE_POST],
+    metrics: SAMPLE_POST.metrics,
+    total: 1,
+    postsProcessed: 1,
+    results: [{ postId: POST_ID, status: 'queued' }],
+  }),
   'refresh-analytics': () => ({ success: true, queued: 1, jobs: [{ id: JOB_ID, platform: 'youtube' }] }),
   'youtube-analytics': () => ({
     success: true,
@@ -639,7 +736,8 @@ const EF_RESPONSES = {
     postId: POST_ID,
     post_id: POST_ID,
     scheduled_at: NOW,
-    results: [{ platform: 'youtube', status: 'scheduled', post_id: POST_ID }],
+    scheduledAt: NOW,
+    results: { youtube: { success: true, jobId: JOB_ID, postId: POST_ID } },
   }),
   'schedule-content-plan': () => ({
     success: true,
@@ -1226,6 +1324,7 @@ const TOOL_ARGS = {
   get_recipe_run_status: { run_id: RUN_ID },
   get_skill: { slug: 'tiktok-content' },
   run_skill: { skill_id: 'skill-brand-locked-viral-hook-reel' },
+  preview_skill: { skill_id: 'skill-brand-locked-viral-hook-reel' },
 
   // storyboard
   create_storyboard: { topic: PARAM_VALUES.topic, scene_count: 2 },
@@ -1417,9 +1516,26 @@ function inspectResult(toolName, rpc, expectErrorOk) {
 // Main
 // ---------------------------------------------------------------------------
 
+async function loadHiddenFailingTools() {
+  const bundle = buildSync({
+    entryPoints: [resolve(ROOT, 'src/lib/tool-profile.ts')],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'node',
+    target: 'es2022',
+    packages: 'external',
+  });
+  const mod = await import(
+    `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
+  );
+  return mod.HIDDEN_FAILING_TOOLS instanceof Set ? mod.HIDDEN_FAILING_TOOLS : new Set();
+}
+
 async function main() {
   const lock = JSON.parse(readFileSync(resolve(ROOT, 'tools.lock.json'), 'utf8'));
   const lockNames = new Set(Object.keys(lock.tools));
+  const hiddenExcluded = await loadHiddenFailingTools();
 
   const backend = await startMockBackend();
   const { port } = backend.address();
@@ -1466,12 +1582,16 @@ async function main() {
   const tools = listed.result.tools ?? [];
   const runtimeNames = new Set(tools.map(t => t.name));
 
-  // Surface verification vs lock (stdio profile: hosted-only apps absent)
+  // Surface verification vs lock (stdio profile: hosted-only apps + hidden tools absent)
   const HOSTED_ONLY = new Set(['open_content_calendar', 'open_analytics_pulse']);
-  const missing = [...lockNames].filter(n => !runtimeNames.has(n) && !HOSTED_ONLY.has(n));
+  const missing = [...lockNames].filter(
+    n => !runtimeNames.has(n) && !HOSTED_ONLY.has(n) && !hiddenExcluded.has(n)
+  );
   const unexpected = [...runtimeNames].filter(n => !lockNames.has(n));
 
-  console.log(`tools/list returned ${tools.length} tools (lock: ${lockNames.size}, hosted-only excluded: ${HOSTED_ONLY.size})`);
+  console.log(
+    `tools/list returned ${tools.length} tools (lock: ${lockNames.size}, hosted-only excluded: ${HOSTED_ONLY.size}, hidden excluded: ${hiddenExcluded.size})`
+  );
   if (missing.length) console.log(`MISSING vs lock: ${missing.join(', ')}`);
   if (unexpected.length) console.log(`UNEXPECTED vs lock: ${unexpected.join(', ')}`);
 
@@ -1555,6 +1675,8 @@ async function main() {
     server_version: init.result?.serverInfo?.version ?? '(unknown)',
     tool_count_listed: tools.length,
     lock_count: lockNames.size,
+    hosted_only_excluded: HOSTED_ONLY.size,
+    hidden_excluded: hiddenExcluded.size,
     surface_missing_vs_lock: missing,
     surface_unexpected_vs_lock: unexpected,
     classifications: byClass,
@@ -1585,7 +1707,11 @@ async function main() {
     console.log(`Markdown report → ${MD_OUT}`);
   }
 
-  process.exit(failures.length > 0 ? 1 : 0);
+  process.exit(
+    failures.length > 0 || sloppy.length > 0 || missing.length > 0 || unexpected.length > 0
+      ? 1
+      : 0
+  );
 }
 
 function renderMarkdown(summary) {

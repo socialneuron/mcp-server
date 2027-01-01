@@ -149,6 +149,7 @@ scripts/check-dep-age.mjs
 scripts/check-public-mcp-leak.mjs
 scripts/copy-app-assets.mjs
 scripts/detect-dependency-surface.mjs
+scripts/eval-mcp-discovery.mjs
 scripts/eval-plugin-readiness.mjs
 scripts/lib/enumerate-runtime-tools.mjs
 scripts/lint-lockfile.mjs
@@ -260,6 +261,7 @@ src/lib/dependency-contracts.test.ts
 src/lib/disclosure-pack-contract.test.ts
 src/lib/discovery-catalog.test.ts
 src/lib/discovery-catalog.ts
+src/lib/discovery-eval.test.ts
 src/lib/edge-function.deadline.test.ts
 src/lib/edge-function.test.ts
 src/lib/edge-function.ts

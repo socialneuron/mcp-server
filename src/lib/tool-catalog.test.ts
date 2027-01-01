@@ -8,6 +8,7 @@ import {
   getToolSummaries,
 } from './tool-catalog.js';
 import { TOOL_SCOPES } from '../auth/scopes.js';
+import { HIDDEN_FAILING_TOOLS } from './tool-profile.js';
 
 describe('tool-catalog', () => {
   it('has entries for all tools in TOOL_SCOPES', () => {
@@ -147,5 +148,126 @@ describe('tool-catalog', () => {
     for (const s of summaries) {
       expect(Object.keys(s).sort()).toEqual(['description', 'name']);
     }
+  });
+});
+
+describe('searchTools hardening regressions', () => {
+  it.each(['constructor', 'constructors', '__proto__', 'toString', 'post constructor'])(
+    'does not throw on prototype-key query %j',
+    query => {
+      const results = searchTools(query);
+      expect(Array.isArray(results)).toBe(true);
+    }
+  );
+
+  it.each([
+    'cancel_async_job',
+    'cancel_scheduled_post',
+    'delete_carousel',
+    'delete_comment',
+    'delete_content_plan',
+    'delete_autopilot_config',
+    'reschedule_post',
+  ])('ranks punctuated destructive tool name %s? first', name => {
+    const results = searchTools(`${name}?`);
+    expect(results[0]?.name).toBe(name);
+  });
+
+  it('ranks cancel_async_job ahead of generate_video for "cancel video"', () => {
+    const names = searchTools('cancel video').map(t => t.name);
+    expect(names[0]).toBe('cancel_async_job');
+  });
+
+  it('returns both schedule_post and reschedule_post for multi-tool lookup', () => {
+    const names = searchTools('schedule_post reschedule_post').map(t => t.name);
+    expect(names).toContain('schedule_post');
+    expect(names).toContain('reschedule_post');
+  });
+
+  it('does not let soft destructive verbs hijack generation queries', () => {
+    const publicCandidates = TOOL_CATALOG.filter(
+      t => !t.internal && !t.hiddenFromPublicCount && !t.localOnly
+    );
+    expect(searchTools('Remove image background', publicCandidates)[0]?.name).toBe(
+      'generate_image'
+    );
+    expect(searchTools('Remove photo background', publicCandidates)[0]?.name).toBe(
+      'generate_image'
+    );
+    expect(searchTools('Make a stop motion video', publicCandidates)[0]?.name).toBe(
+      'generate_video'
+    );
+    expect(searchTools('Make a stop motion video')[0]?.name).not.toBe('cancel_async_job');
+    expect(
+      searchTools('Stop motion animation', publicCandidates).map(t => t.name)
+    ).not.toContain('cancel_async_job');
+  });
+
+  it('keeps genuine soft-verb destructive queries ranking their target first', () => {
+    const publicCandidates = TOOL_CATALOG.filter(
+      t => !t.internal && !t.hiddenFromPublicCount && !t.localOnly
+    );
+    expect(searchTools('remove an unwanted carousel', publicCandidates)[0]?.name).toBe(
+      'delete_carousel'
+    );
+    expect(searchTools('stop a queued render', publicCandidates)[0]?.name).toBe(
+      'cancel_async_job'
+    );
+    expect(searchTools('change the time of my Tuesday post', publicCandidates)[0]?.name).toBe(
+      'reschedule_post'
+    );
+  });
+
+  it('returns empty results for a single identifier query when only description mentions exist', () => {
+    const readOnly = TOOL_CATALOG.filter(t => t.scope === 'mcp:read');
+    expect(readOnly.some(t => t.name === 'open_content_calendar')).toBe(true);
+    expect(searchTools('reschedule_post?', readOnly)).toEqual([]);
+    expect(searchTools('what is reschedule_post?', readOnly)).toEqual([]);
+  });
+
+  it('finds every public non-hidden HTTP tool for "what is <tool_name>?" queries', () => {
+    const candidates = TOOL_CATALOG.filter(
+      t =>
+        !t.internal &&
+        !t.hiddenFromPublicCount &&
+        !t.localOnly &&
+        !HIDDEN_FAILING_TOOLS.has(t.name)
+    );
+    expect(candidates).toHaveLength(91);
+    const misses = candidates
+      .filter(tool => searchTools(`what is ${tool.name}?`, candidates)[0]?.name !== tool.name)
+      .map(tool => tool.name);
+    expect(misses).toEqual([]);
+  });
+
+  it('keeps reschedule_post out of top 3 for "change my brand voice"', () => {
+    const top3 = searchTools('change my brand voice')
+      .slice(0, 3)
+      .map(t => t.name);
+    expect(top3[0]).toBe('update_platform_voice');
+    expect(top3).not.toContain('reschedule_post');
+  });
+
+  it('invalidates the index cache when a custom candidate entry is mutated in place', () => {
+    const candidate = {
+      name: 'custom_widget',
+      description: 'alpha token description',
+      module: 'custom',
+      scope: 'mcp:read',
+    };
+    expect(searchTools('alpha', [candidate]).map(t => t.name)).toEqual(['custom_widget']);
+    candidate.description = 'omega token description';
+    expect(searchTools('alpha', [candidate])).toEqual([]);
+    expect(searchTools('omega', [candidate]).map(t => t.name)).toEqual(['custom_widget']);
+  });
+
+  it('trims leading and trailing punctuation linearly without quadratic regex backtracking', () => {
+    expect(searchTools('???cancel_async_job!!!')[0]?.name).toBe('cancel_async_job');
+    const adversarial = `a${'!'.repeat(50_000)}a`;
+    const start = performance.now();
+    const result = searchTools(adversarial);
+    const elapsedMs = performance.now() - start;
+    expect(result).toEqual([]);
+    expect(elapsedMs).toBeLessThan(250);
   });
 });

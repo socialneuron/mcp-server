@@ -859,6 +859,233 @@ describe('distribution tools', () => {
       expect(mockCallEdge.mock.calls.some(call => call[0] === 'schedule-post')).toBe(false);
     });
 
+    it.each([
+      ['bare success object', { success: true }],
+      ['missing boolean success', { scheduledAt: '2027-06-01T12:00:00Z', results: { YouTube: { success: true } } }],
+      ['array results', { success: true, scheduledAt: '2027-06-01T12:00:00Z', results: [] }],
+      [
+        'blank scheduledAt',
+        {
+          success: true,
+          scheduledAt: '   ',
+          results: { Instagram: { success: true, jobId: 'pub-1', postId: 'post-1' } },
+        },
+      ],
+      ['null platform entry', { success: true, scheduledAt: '2027-06-01T12:00:00Z', results: { YouTube: null } }],
+      ['platform entry missing success', { success: true, scheduledAt: '2027-06-01T12:00:00Z', results: { YouTube: {} } }],
+      [
+        'wrong jobId type',
+        { success: true, scheduledAt: '2027-06-01T12:00:00Z', results: { YouTube: { success: true, jobId: 123 } } },
+      ],
+      [
+        'incomplete aiDisclosure',
+        { success: true, scheduledAt: '2027-06-01T12:00:00Z', results: { YouTube: { success: true, aiDisclosure: {} } } },
+      ],
+      [
+        'missing native_flag_value',
+        {
+          success: true,
+          scheduledAt: '2027-06-01T12:00:00Z',
+          results: {
+            YouTube: {
+              success: true,
+              aiDisclosure: {
+                platform_flags: {
+                  platform: 'youtube',
+                  native_flag_name: 'containsSyntheticMedia',
+                  caption_disclosure_added: true,
+                },
+                c2pa_status: 'embedded',
+              },
+            },
+          },
+        },
+      ],
+      [
+        'object native_flag_value',
+        {
+          success: true,
+          scheduledAt: '2027-06-01T12:00:00Z',
+          results: {
+            YouTube: {
+              success: true,
+              aiDisclosure: {
+                platform_flags: {
+                  platform: 'youtube',
+                  native_flag_name: 'containsSyntheticMedia',
+                  native_flag_value: {},
+                  caption_disclosure_added: true,
+                },
+                c2pa_status: 'embedded',
+              },
+            },
+          },
+        },
+      ],
+      [
+        'string caption_disclosure_added',
+        {
+          success: true,
+          scheduledAt: '2027-06-01T12:00:00Z',
+          results: {
+            YouTube: {
+              success: true,
+              aiDisclosure: {
+                platform_flags: {
+                  platform: 'youtube',
+                  native_flag_name: null,
+                  native_flag_value: null,
+                  caption_disclosure_added: 'false',
+                },
+                c2pa_status: 'skipped',
+              },
+            },
+          },
+        },
+      ],
+      [
+        'invalid caption_label_decision',
+        {
+          success: true,
+          scheduledAt: '2027-06-01T12:00:00Z',
+          results: {
+            YouTube: {
+              success: true,
+              aiDisclosure: {
+                platform_flags: {
+                  platform: 'youtube',
+                  native_flag_name: null,
+                  native_flag_value: null,
+                  caption_disclosure_added: false,
+                  caption_label_decision: 'bogus',
+                },
+                c2pa_status: 'skipped',
+              },
+            },
+          },
+        },
+      ],
+      [
+        'missing c2pa_status',
+        {
+          success: true,
+          scheduledAt: '2027-06-01T12:00:00Z',
+          results: {
+            YouTube: {
+              success: true,
+              aiDisclosure: {
+                platform_flags: {
+                  platform: 'youtube',
+                  native_flag_name: null,
+                  native_flag_value: null,
+                  caption_disclosure_added: false,
+                },
+              },
+            },
+          },
+        },
+      ],
+      [
+        'undefined native_flag_name',
+        {
+          success: true,
+          scheduledAt: '2027-06-01T12:00:00Z',
+          results: {
+            YouTube: {
+              success: true,
+              aiDisclosure: {
+                platform_flags: {
+                  platform: 'youtube',
+                  native_flag_value: null,
+                  caption_disclosure_added: false,
+                },
+                c2pa_status: 'skipped',
+              },
+            },
+          },
+        },
+      ],
+    ])('returns upstream_error for incomplete schedule-post response (%s)', async (_label, payload) => {
+      mockCallEdge
+        .mockResolvedValueOnce({
+          data: {
+            accounts: [
+              {
+                id: 'acct-ig',
+                platform: 'Instagram',
+                project_id: '11111111-1111-4111-8111-111111111111',
+                status: 'active',
+              },
+            ],
+          },
+          error: null,
+        })
+        .mockResolvedValueOnce({ data: payload, error: null });
+
+      const result = await server.getHandler('schedule_post')!({
+        media_url: 'https://example.com/post.png',
+        caption: 'Incomplete upstream response',
+        platforms: ['instagram'],
+        project_id: '11111111-1111-4111-8111-111111111111',
+        auto_rehost: false,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent?.error?.error_type).toBe('upstream_error');
+      expect(result.content[0].text).toContain('upstream_error');
+      expect(result.content[0].text).toContain('list_recent_posts');
+      expect(result.content[0].text).not.toMatch(/\b(undefined|NaN)\b/);
+    });
+
+    it('renders clean unavailable ID note when a valid success receipt omits jobId and postId', async () => {
+      mockCallEdge
+        .mockResolvedValueOnce(mockPreflightAccounts(['YouTube']))
+        .mockResolvedValueOnce({
+          data: {
+            success: true,
+            scheduledAt: '2027-03-01T12:00:00Z',
+            results: { YouTube: { success: true } },
+          },
+          error: null,
+        });
+
+      const result = await server.getHandler('schedule_post')!({
+        media_url: 'https://example.com/v.mp4',
+        caption: 'Cap',
+        platforms: ['youtube'],
+        auto_rehost: false,
+      });
+
+      expect(result.isError).toBe(false);
+      expect(result.content[0].text).toContain('YouTube: OK (receipt IDs unavailable)');
+      expect(result.content[0].text).not.toMatch(/\b(undefined|NaN)\b/);
+    });
+
+    it('preserves per-platform failures when success is false and scheduledAt is omitted', async () => {
+      mockCallEdge
+        .mockResolvedValueOnce(mockPreflightAccounts(['TikTok']))
+        .mockResolvedValueOnce({
+          data: {
+            success: false,
+            results: { TikTok: { success: false, error: 'Token expired' } },
+          },
+          error: null,
+        });
+
+      const result = await server.getHandler('schedule_post')!({
+        media_url: 'https://example.com/v.mp4',
+        caption: 'Cap',
+        platforms: ['tiktok'],
+        auto_rehost: false,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+      expect(result.content[0].text).toContain('Scheduled for: not scheduled');
+      expect(result.content[0].text).toContain('TikTok: FAILED - Token expired');
+      expect(result.content[0].text).not.toMatch(/\b(undefined|NaN)\b/);
+    });
+
     it('rejects unassigned accounts even when the backend returns them for a project query', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {

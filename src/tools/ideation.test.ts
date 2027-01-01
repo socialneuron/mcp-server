@@ -296,6 +296,23 @@ describe('ideation tools', () => {
       expect(text).toContain('Best Productivity Tools');
       expect(text).toContain('250,000 views');
     });
+
+    it('avoids printing undefined when source is omitted from trend response', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          trends: [{ title: 'Trending topic', views: 100000 }],
+          cached: false,
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('fetch_trends')!;
+      const result = await handler({ source: 'youtube' });
+      const text = result.content[0].text as string;
+
+      expect(result.isError).toBeFalsy();
+      expect(text).not.toMatch(/\b(undefined|NaN)\b/);
+    });
   });
 
   // =========================================================================

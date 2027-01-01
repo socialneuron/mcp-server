@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getDefaultUserId, resolveProjectStrict } from '../lib/supabase.js';
 import { callEdgeFunction } from '../lib/edge-function.js';
 import { checkRateLimit } from '../lib/rate-limit.js';
+import { toolError } from '../lib/tool-error.js';
 import { MCP_VERSION } from '../lib/version.js';
 import type {
   AnalyticsSummary,
@@ -320,6 +321,24 @@ export function registerAnalyticsTools(server: McpServer): void {
           content: [{ type: 'text' as const, text: 'Analytics refresh failed.' }],
           isError: true,
         };
+      }
+
+      if (
+        typeof result.postsProcessed !== 'number' ||
+        !Number.isFinite(result.postsProcessed) ||
+        !Array.isArray(result.results) ||
+        !result.results.every(
+          r =>
+            r !== null &&
+            typeof r === 'object' &&
+            !Array.isArray(r) &&
+            typeof (r as { status?: unknown }).status === 'string'
+        )
+      ) {
+        return toolError(
+          'upstream_error',
+          'Analytics refresh response was incomplete (missing postsProcessed count or invalid results list).'
+        );
       }
 
       const queued = (result.results ?? []).filter(r => r.status === 'queued').length;
