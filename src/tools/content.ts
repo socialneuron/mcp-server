@@ -10,7 +10,7 @@ import {
   resolveProjectStrict,
 } from '../lib/supabase.js';
 import { sanitizeDbError } from '../lib/sanitize-error.js';
-import { toolError, stripInternalRefs, withNextStep } from '../lib/tool-error.js';
+import { toolError, stripInternalRefs } from '../lib/tool-error.js';
 import type {
   GenerateVideoResponse,
   GenerateImageResponse,
@@ -738,15 +738,9 @@ export function registerContentTools(server: McpServer): void {
     async ({ job_id, response_format }) => {
       const format = response_format ?? 'text';
       if (!/^[a-zA-Z0-9_.:-]{1,160}$/.test(job_id)) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'Invalid job_id format.',
-            },
-          ],
-          isError: true,
-        };
+        return toolError('validation_error', 'Invalid job_id format.', {
+          recover_with: ['Copy the job_id from the generation result.'],
+        });
       }
 
       // Route through mcp-data EF (works with API key via gateway — no service role key needed)
@@ -773,18 +767,11 @@ export function registerContentTools(server: McpServer): void {
       }
 
       if (!job) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: withNextStep(
-                `No job found with ID "${job_id}". The ID may be incorrect or the job has expired`,
-                'use the job_id returned by the generate_image, generate_video, generate_voiceover or create_carousel call that started the job. If that call is gone, start the generation again.'
-              ),
-            },
+        return toolError('not_found', 'No job found for this ID on this connection.', {
+          recover_with: [
+            'Verify the original job_id and project before requesting another generation.',
           ],
-          isError: true,
-        };
+        });
       }
 
       // Project discovery (F1, 2026-07-15): when the caller's own project

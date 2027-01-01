@@ -9,7 +9,7 @@
  * for the handful of tools that differ from their scope's default behavior.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { TOOL_SCOPES } from '../auth/scopes.js';
+import { SCOPE_EXEMPT_TOOLS, TOOL_SCOPES } from '../auth/scopes.js';
 import { logStartupInfo } from './startup-log.js';
 import type { ToolProfile } from './tool-profile.js';
 
@@ -190,7 +190,7 @@ export interface ToolSecurityScheme {
 
 export function buildToolSecuritySchemes(toolName: string): ToolSecurityScheme[] {
   const scope = TOOL_SCOPES[toolName];
-  return scope ? [{ type: 'oauth2', scopes: [scope] }] : [];
+  return scope ? [{ type: 'oauth2', scopes: SCOPE_EXEMPT_TOOLS.has(toolName) ? [] : [scope] }] : [];
 }
 
 /** Build the complete annotations map for all registered tools. */
@@ -269,7 +269,6 @@ export function applyAnnotations(server: McpServer, profile: ToolProfile = 'full
           idempotentHint: ann.idempotentHint,
           openWorldHint: ann.openWorldHint,
         },
-        securitySchemes: buildToolSecuritySchemes(toolName),
       });
       applied++;
     }

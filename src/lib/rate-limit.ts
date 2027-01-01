@@ -82,9 +82,12 @@ export function rateLimitCategoryForTool(toolName: string | undefined): string {
   return 'read';
 }
 
+export const MAX_LIMITER_BUCKETS = 10_000;
+
 export class RateLimiter {
   private tokens: number;
   private lastRefill: number;
+  private touchedSinceMove = false;
   private readonly maxTokens: number;
   private readonly refillRate: number; // tokens per second
 
@@ -117,16 +120,38 @@ export class RateLimiter {
     return Math.ceil((1 - this.tokens) / this.refillRate);
   }
 
+  // A replacement starts full. Reclaim only when that is already true,
+  // even if a future category takes longer than five minutes to refill.
+  canDiscard(now: number): boolean {
+    const idle = now - this.lastRefill;
+    return idle >= 300_000 && this.tokens + (idle / 1000) * this.refillRate >= this.maxTokens;
+  }
+
+  /** True when a caller retained this instance and touched it since last LRU move. */
+  wasUsedSinceMove(): boolean {
+    return this.touchedSinceMove;
+  }
+
+  markMoved(): void {
+    this.touchedSinceMove = false;
+  }
+
   private refill(): void {
     const now = Date.now();
     const elapsed = (now - this.lastRefill) / 1000;
     this.tokens = Math.min(this.maxTokens, this.tokens + elapsed * this.refillRate);
     this.lastRefill = now;
+    this.touchedSinceMove = true;
   }
 }
 
-// Singleton map keyed by category name
+// Singleton map keyed by category name (kept in approximate LRU order)
 const limiters = new Map<string, RateLimiter>();
+
+/** Current number of active in-memory limiter buckets. */
+export function getActiveRateLimiterCount(): number {
+  return limiters.size;
+}
 
 /**
  * Get (or create) the rate limiter for a given bucket.
@@ -141,13 +166,54 @@ const limiters = new Map<string, RateLimiter>();
  * (20/min), 'screenshot' (10/min), 'read' (60/min). Unknown → 'read'.
  */
 export function getRateLimiter(bucketKey: string, category?: string): RateLimiter {
+  const now = Date.now();
+  // Snapshot up to 16 head keys so rotating retained active buckets cannot
+  // stall eviction of idle buckets behind them or loop over re-inserted keys.
+  const headKeys: string[] = [];
+  for (const key of limiters.keys()) {
+    headKeys.push(key);
+    if (headKeys.length === 16) break;
+  }
+  let removed = 0;
+  for (const key of headKeys) {
+    const bucket = limiters.get(key);
+    if (!bucket) continue;
+    if (bucket.canDiscard(now)) {
+      limiters.delete(key);
+      removed++;
+      if (removed === 8) break;
+    } else if (bucket.wasUsedSinceMove()) {
+      bucket.markMoved();
+      limiters.delete(key);
+      limiters.set(key, bucket);
+    }
+  }
+
   let limiter = limiters.get(bucketKey);
   if (!limiter) {
+    if (limiters.size >= MAX_LIMITER_BUCKETS) {
+      const sweepKeys: string[] = [];
+      for (const key of limiters.keys()) {
+        sweepKeys.push(key);
+        if (sweepKeys.length === 64) break;
+      }
+      for (const key of sweepKeys) {
+        const bucket = limiters.get(key);
+        if (bucket?.canDiscard(now)) limiters.delete(key);
+      }
+      if (limiters.size >= MAX_LIMITER_BUCKETS) {
+        const oldest = limiters.keys().next().value;
+        if (oldest !== undefined) limiters.delete(oldest);
+      }
+    }
     const resolved = category ?? bucketKey;
     const config = CATEGORY_CONFIGS[resolved] ?? CATEGORY_CONFIGS.read;
     limiter = new RateLimiter(config);
-    limiters.set(bucketKey, limiter);
+  } else {
+    limiters.delete(bucketKey);
+    limiter.markMoved();
   }
+  limiters.set(bucketKey, limiter);
   return limiter;
 }
 
@@ -160,8 +226,11 @@ export function checkRateLimit(category: string, key?: string): RateLimitCheckRe
   const bucketKey = key ? `${category}:${key}` : category;
   const limiter = getRateLimiter(bucketKey, category);
   const allowed = limiter.consume();
+  const retryAfter = allowed ? 0 : limiter.retryAfter();
+  // getRateLimiter already placed this bucket at the LRU tail for this request.
+  limiter.markMoved();
   return {
     allowed,
-    retryAfter: allowed ? 0 : limiter.retryAfter(),
+    retryAfter,
   };
 }

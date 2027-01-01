@@ -1,11 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import {
-  TOOL_CATALOG,
-  getToolsByModule,
-  getToolsByScope,
-  searchTools,
-} from '../lib/tool-catalog.js';
+import { TOOL_CATALOG, searchTools } from '../lib/tool-catalog.js';
 import { isToolAllowedByProfile, type ToolProfile } from '../lib/tool-profile.js';
 import { toolError } from '../lib/tool-error.js';
 import { hasScope } from '../auth/scopes.js';
@@ -281,14 +276,15 @@ export function registerDiscoveryTools(
       const isAvailable = (tool: ToolEntry) =>
         !hasKnownScopes || hasScope(currentScopes, tool.scope);
 
-      let results: ToolEntry[] = [...TOOL_CATALOG];
-
-      if (query) {
-        results = searchTools(query);
-      }
-      // Internal operations tools, and tools hidden from the public marketing
-      // count, are runtime-registered but not discoverable via search.
-      results = results.filter(visible).map(t => ({
+      // Filter before ranking so inaccessible or unrelated matches cannot use up the cap.
+      const eligible = TOOL_CATALOG.filter(
+        tool =>
+          visible(tool) &&
+          (!module || tool.module === module) &&
+          (!scope || tool.scope === scope) &&
+          (!available_only || isAvailable(tool))
+      );
+      const results = (query ? searchTools(query, eligible) : eligible).map(t => ({
         ...t,
         ...(t.next_tools
           ? {
@@ -298,17 +294,6 @@ export function registerDiscoveryTools(
             }
           : {}),
       }));
-      if (module) {
-        const moduleTools = getToolsByModule(module);
-        results = results.filter(t => moduleTools.some(mt => mt.name === t.name));
-      }
-      if (scope) {
-        const scopeTools = getToolsByScope(scope);
-        results = results.filter(t => scopeTools.some(st => st.name === t.name));
-      }
-      if (available_only) {
-        results = results.filter(isAvailable);
-      }
 
       const unavailableCount = hasKnownScopes ? results.filter(t => !isAvailable(t)).length : 0;
 
@@ -343,17 +328,13 @@ export function registerDiscoveryTools(
         content: [
           {
             type: 'text' as const,
-            text: JSON.stringify(
-              {
-                toolCount: results.length,
-                ...(hasKnownScopes
-                  ? { scopes: { available: currentScopes, unavailable_matches: unavailableCount } }
-                  : {}),
-                tools: output,
-              },
-              null,
-              detail === 'full' ? 2 : 0
-            ),
+            text: JSON.stringify({
+              toolCount: results.length,
+              ...(hasKnownScopes
+                ? { scopes: { available: currentScopes, unavailable_matches: unavailableCount } }
+                : {}),
+              tools: output,
+            }),
           },
         ],
       };

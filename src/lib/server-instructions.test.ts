@@ -40,6 +40,8 @@ describe('buildServerInstructions', () => {
       expect(text).toContain('generate_content');
       expect(text).toContain('schedule_post');
       expect(text).toContain('check_status');
+      expect(text).toContain('only for a returned job id');
+      expect(text).not.toMatch(/generate_carousel.*check_status/);
       expect(text).toContain('start_platform_connection');
       expect(text).toContain('socialneuron://docs/getting-started');
     }
