@@ -260,4 +260,14 @@ describe('searchTools hardening regressions', () => {
     expect(searchTools('alpha', [candidate])).toEqual([]);
     expect(searchTools('omega', [candidate]).map(t => t.name)).toEqual(['custom_widget']);
   });
+
+  it('trims leading and trailing punctuation linearly without quadratic regex backtracking', () => {
+    expect(searchTools('???cancel_async_job!!!')[0]?.name).toBe('cancel_async_job');
+    const adversarial = `a${'!'.repeat(50_000)}a`;
+    const start = performance.now();
+    const result = searchTools(adversarial);
+    const elapsedMs = performance.now() - start;
+    expect(result).toEqual([]);
+    expect(elapsedMs).toBeLessThan(250);
+  });
 });

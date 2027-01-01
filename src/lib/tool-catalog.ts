@@ -1130,6 +1130,26 @@ function scoreTermAgainstTool(
   return { score, matchedName };
 }
 
+function isQueryIdentifierChar(code: number): boolean {
+  return (
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 95 // _
+  );
+}
+
+function trimNonIdentifierChars(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && !isQueryIdentifierChar(value.charCodeAt(start))) {
+    start++;
+  }
+  while (end > start && !isQueryIdentifierChar(value.charCodeAt(end - 1))) {
+    end--;
+  }
+  return value.slice(start, end);
+}
+
 /**
  * Search across tool name, module, intent metadata, and description.
  *
@@ -1145,7 +1165,7 @@ export function searchTools(
 ): ToolEntry[] {
   const q = query.toLowerCase().trim();
   if (!q) return [];
-  const qClean = q.replace(/^[^a-z0-9_]+|[^a-z0-9_]+$/g, '');
+  const qClean = trimNonIdentifierChars(q);
 
   const tokens = [...new Set(tokenizeQuery(query))];
   if (tokens.length === 0) {
