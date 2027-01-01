@@ -154,4 +154,69 @@ describe('backend result failure privacy', () => {
     expect(JSON.stringify(result)).not.toContain('synthetic diagnostic');
     expect(JSON.stringify(result)).not.toContain('internal.example.invalid');
   });
+
+  it('reports unavailable count instead of fabricating zero when created and items are missing', async () => {
+    vi.clearAllMocks();
+    const server = createMockServer();
+    registerPlanApprovalTools(server as any);
+    mockCallEdge
+      .mockResolvedValueOnce({
+        data: { success: true },
+        error: null,
+      } as any)
+      .mockResolvedValueOnce({
+        data: { success: true },
+        error: null,
+      } as any);
+    const args = {
+      plan_id: '11111111-1111-4111-8111-111111111111',
+      project_id: '22222222-2222-4222-8222-222222222222',
+      posts: [{ id: 'synthetic-post' }],
+    };
+    const textResult = await server.getHandler('create_plan_approvals')!({
+      ...args,
+      response_format: 'text',
+    });
+    expect(textResult.isError).toBe(false);
+    expect(textResult.content[0].text as string).toContain('(count unavailable)');
+    expect(textResult.content[0].text as string).not.toMatch(/\b(undefined|NaN)\b/);
+    expect(textResult.content[0].text as string).not.toContain('0 approval item');
+
+    const jsonResult = await server.getHandler('create_plan_approvals')!({
+      ...args,
+      response_format: 'json',
+    });
+    const parsed = JSON.parse(jsonResult.content[0].text as string);
+    expect(parsed.data.created).toBeNull();
+  });
+
+  it('preserves genuine zero created count in text and JSON', async () => {
+    vi.clearAllMocks();
+    const server = createMockServer();
+    registerPlanApprovalTools(server as any);
+    mockCallEdge
+      .mockResolvedValueOnce({ data: { success: true, created: 0 }, error: null } as any)
+      .mockResolvedValueOnce({
+        data: { success: true, created: 0 },
+        error: null,
+      } as any);
+    const args = {
+      plan_id: '11111111-1111-4111-8111-111111111111',
+      project_id: '22222222-2222-4222-8222-222222222222',
+      posts: [{ id: 'synthetic-post' }],
+    };
+    const textResult = await server.getHandler('create_plan_approvals')!({
+      ...args,
+      response_format: 'text',
+    });
+    expect(textResult.isError).toBe(false);
+    expect(textResult.content[0].text as string).toContain('Created/updated 0 approval item(s)');
+
+    const jsonResult = await server.getHandler('create_plan_approvals')!({
+      ...args,
+      response_format: 'json',
+    });
+    const parsed = JSON.parse(jsonResult.content[0].text as string);
+    expect(parsed.data.created).toBe(0);
+  });
 });

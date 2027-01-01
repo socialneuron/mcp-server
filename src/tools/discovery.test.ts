@@ -139,6 +139,51 @@ describe('search_tools', () => {
     expect(parsed.toolCount).toBeGreaterThanOrEqual(1);
     expect(parsed.toolCount).toBeLessThan(7);
   });
+
+  it.each(['delete_comment', 'cancel_scheduled_post?'])(
+    'returns empty results for out-of-scope destructive identifier %s with available_only',
+    async query => {
+      const result = await requestContext.run(
+        {
+          userId: 'user-1',
+          scopes: ['mcp:read', 'mcp:write'],
+          token: 'test-token',
+          creditsUsed: 0,
+          assetsGenerated: 0,
+        },
+        () =>
+          server.getHandler('search_tools')!({
+            query,
+            available_only: true,
+            detail: 'name',
+          })
+      );
+      const parsed = JSON.parse(result.content[0].text);
+      expect(parsed.tools).toEqual([]);
+    }
+  );
+
+  it('returns empty results for reschedule_post? under HTTP read-only scope', async () => {
+    const httpServer = createMockServer();
+    registerDiscoveryTools(httpServer as any, 'full', { isHttpMode: true });
+    const result = await requestContext.run(
+      {
+        userId: 'user-1',
+        scopes: ['mcp:read'],
+        token: 'test-token',
+        creditsUsed: 0,
+        assetsGenerated: 0,
+      },
+      () =>
+        httpServer.getHandler('search_tools')!({
+          query: 'reschedule_post?',
+          available_only: true,
+          detail: 'name',
+        })
+    );
+    const parsed = JSON.parse(result.content[0].text);
+    expect(parsed.tools).toEqual([]);
+  });
 });
 
 it('hides excluded tools in OpenAI secondary discovery and rejects their knowledge IDs', async () => {

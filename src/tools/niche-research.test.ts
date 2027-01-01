@@ -202,4 +202,28 @@ describe('get_niche_inspiration: one refused record does not blank the call', ()
       }
     }
   );
+
+  it('avoids printing undefined when sparse winner rows omit source_platform or qa_score', async () => {
+    const server = createMockServer();
+    registerNicheResearchTools(server as never);
+    vi.mocked(callEdgeFunction).mockResolvedValueOnce({
+      data: {
+        success: true,
+        winners: [
+          {
+            id: 'sparse-1',
+            title: 'Winning short',
+            is_viral: false,
+            scanned_at: '2026-11-13T00:00:00Z',
+          },
+        ],
+        filters: {},
+        count: 1,
+      },
+      error: null,
+    });
+    const result = await server.getHandler('get_niche_inspiration')!({ response_format: 'text' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text as string).not.toMatch(/\b(undefined|NaN)\b/);
+  });
 });

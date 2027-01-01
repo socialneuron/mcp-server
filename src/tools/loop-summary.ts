@@ -77,8 +77,8 @@ export function registerLoopSummaryTools(server: McpServer): void {
 
       const payload = {
         brandStatus: data.brandStatus ?? { hasProfile: false },
-        recentContent: data.recentContent ?? [],
-        currentInsights: data.currentInsights ?? [],
+        recentContent: Array.isArray(data.recentContent) ? data.recentContent : null,
+        currentInsights: Array.isArray(data.currentInsights) ? data.currentInsights : null,
         recommendedNextAction: data.recommendedNextAction ?? 'Unknown',
       };
 
@@ -96,8 +96,8 @@ export function registerLoopSummaryTools(server: McpServer): void {
               `Loop Summary\n` +
               `Project: ${projectId}\n` +
               `Brand Profile: ${payload.brandStatus.hasProfile ? 'ready' : 'missing'}\n` +
-              `Recent Content Items: ${payload.recentContent.length}\n` +
-              `Current Insights: ${payload.currentInsights.length}\n` +
+              `Recent Content Items: ${payload.recentContent !== null ? payload.recentContent.length : 'unavailable'}\n` +
+              `Current Insights: ${payload.currentInsights !== null ? payload.currentInsights.length : 'unavailable'}\n` +
               `Next Action: ${payload.recommendedNextAction}`,
           },
         ],

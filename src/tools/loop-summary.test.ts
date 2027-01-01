@@ -54,4 +54,63 @@ describe('loop summary tools', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('Loop summary failed');
   });
+
+  it('reports unavailable instead of fabricating zero when recentContent or currentInsights are non-arrays', async () => {
+    mockCallEdge
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          recentContent: {},
+          currentInsights: {},
+        },
+        error: null,
+      })
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          recentContent: {},
+          currentInsights: {},
+        },
+        error: null,
+      });
+
+    const handler = server.getHandler('get_loop_summary')!;
+    const result = await handler({});
+    const text = result.content[0].text as string;
+
+    expect(result.isError).toBeFalsy();
+    expect(text).toContain('Recent Content Items: unavailable');
+    expect(text).toContain('Current Insights: unavailable');
+    expect(text).not.toMatch(/\b(undefined|NaN)\b/);
+
+    const jsonResult = await handler({ response_format: 'json' });
+    const parsed = JSON.parse(jsonResult.content[0].text as string);
+    expect(parsed.data.recentContent).toBeNull();
+    expect(parsed.data.currentInsights).toBeNull();
+  });
+
+  it('preserves genuine empty arrays as count 0 in text and [] in JSON', async () => {
+    mockCallEdge
+      .mockResolvedValueOnce({
+        data: { success: true, recentContent: [], currentInsights: [] },
+        error: null,
+      })
+      .mockResolvedValueOnce({
+        data: { success: true, recentContent: [], currentInsights: [] },
+        error: null,
+      });
+
+    const handler = server.getHandler('get_loop_summary')!;
+    const result = await handler({});
+    const text = result.content[0].text as string;
+
+    expect(result.isError).toBeFalsy();
+    expect(text).toContain('Recent Content Items: 0');
+    expect(text).toContain('Current Insights: 0');
+
+    const jsonResult = await handler({ response_format: 'json' });
+    const parsed = JSON.parse(jsonResult.content[0].text as string);
+    expect(parsed.data.recentContent).toEqual([]);
+    expect(parsed.data.currentInsights).toEqual([]);
+  });
 });

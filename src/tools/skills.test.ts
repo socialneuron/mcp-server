@@ -195,6 +195,30 @@ describe('registerSkillsTools', () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('boom');
     });
+
+    it('avoids printing undefined when skill version is omitted', async () => {
+      const { version: _omitted, ...withoutVersion } = DETAIL;
+      mockCallEdge.mockResolvedValueOnce({ data: { skill: withoutVersion }, error: null });
+      const result = await server.getHandler('get_skill')!({ slug: 'tiktok-content' });
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text as string).not.toMatch(/\b(undefined|NaN)\b/);
+    });
+
+    it('renders a single separator when locked, version is omitted, and recipe_slug is present', async () => {
+      const { version: _omitted, ...withoutVersion } = DETAIL;
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          skill: { ...withoutVersion, locked: true, recipe_slug: 'weekly-reel' },
+        },
+        error: null,
+      });
+      const result = await server.getHandler('get_skill')!({ slug: 'tiktok-content' });
+      const text = result.content[0].text as string;
+      expect(result.isError).toBeFalsy();
+      expect(text).toContain('not enabled for this account · recipe: weekly-reel');
+      expect(text).not.toContain('·  ·');
+      expect(text).not.toMatch(/\b(undefined|NaN)\b/);
+    });
   });
 
   describe('run_skill', () => {

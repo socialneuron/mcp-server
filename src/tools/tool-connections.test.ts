@@ -720,6 +720,7 @@ describe('Module: brand', () => {
         colors: { primary: '#000', secondary: '#fff', accent: '#f00' },
         voice: { tone: 'professional', style: 'concise', keywords: ['growth'] },
         audience: { primary: 'founders', painPoints: ['scaling'] },
+        logoUrl: null,
       },
       error: null,
     });

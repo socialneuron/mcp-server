@@ -199,17 +199,21 @@ export function registerNicheResearchTools(server: McpServer): void {
         EVIDENCE_LIMITATIONS,
         '',
         `Found ${winners.length} inspiration record${winners.length === 1 ? '' : 's'} ` +
-          `(platform=${platform ?? 'all'}, days=${days}, min_qa=${min_qa_score}).`,
+          `(platform=${platform ?? 'all'}, days=${days ?? 30}, min_qa=${min_qa_score ?? 0.5}).`,
         ...(withheldLine ? [withheldLine] : []),
         '',
       ];
 
       winners.forEach((w, idx) => {
         const viralFlag = w.is_viral ? ' (stored viral flag; not independently verified)' : '';
-        const qa = w.qa_score !== null ? ` qa=${w.qa_score}` : '';
-        const vph = w.velocity_vph ? ` vph=${Math.round(w.velocity_vph)}` : '';
+        const qa =
+          typeof w.qa_score === 'number' && Number.isFinite(w.qa_score) ? ` qa=${w.qa_score}` : '';
+        const vph =
+          typeof w.velocity_vph === 'number' && Number.isFinite(w.velocity_vph) && w.velocity_vph
+            ? ` vph=${Math.round(w.velocity_vph)}`
+            : '';
         lines.push(
-          `${idx + 1}. [${w.source_platform}]${viralFlag}${qa}${vph} — ${w.creator_name ?? 'unknown'}`
+          `${idx + 1}. [${w.source_platform ?? 'unknown'}]${viralFlag}${qa}${vph} — ${w.creator_name ?? 'unknown'}`
         );
         if (w.hook_text)
           lines.push(`   Inferred hook suggestion (not a transcript): "${w.hook_text}"`);

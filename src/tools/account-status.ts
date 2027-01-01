@@ -330,12 +330,20 @@ export function registerAccountStatusTools(server: McpServer): void {
           `Brands: ${brands.map(b => (b.name ? `${b.name} (${b.id})` : b.id)).join(', ')}`
         );
       }
+      const creditBalanceText =
+        typeof balance.balance === 'number' && Number.isFinite(balance.balance)
+          ? String(balance.balance)
+          : 'unavailable';
+      const monthlyUsedText =
+        typeof balance.monthlyUsed === 'number' && Number.isFinite(balance.monthlyUsed)
+          ? String(balance.monthlyUsed)
+          : 'unavailable';
       lines.push(
-        `Credits: ${balance.balance}` +
+        `Credits: ${creditBalanceText}` +
           (typeof balance.monthlyLimit === 'number' && balance.monthlyLimit < 0
-            ? ` (used ${balance.monthlyUsed} / unlimited)`
-            : balance.monthlyLimit
-              ? ` (used ${balance.monthlyUsed} / ${balance.monthlyLimit})`
+            ? ` (used ${monthlyUsedText} / unlimited)`
+            : typeof balance.monthlyLimit === 'number' && balance.monthlyLimit > 0
+              ? ` (used ${monthlyUsedText} / ${balance.monthlyLimit})`
               : '')
       );
       if (platforms) {

@@ -329,6 +329,25 @@ describe('content tools', () => {
       expect(text).toContain('Estimated time: ~60 seconds');
     });
 
+    it('falls back cleanly when response omits model and creditsDeducted', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          asyncJobId: 'async-sparse',
+          taskId: 'task-sparse',
+          status: 'queued',
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('generate_video')!;
+      const result = await handler({ prompt: 'test', model: 'veo3-fast' });
+      const text = result.content[0].text as string;
+
+      expect(result.isError).toBeFalsy();
+      expect(text).toContain('Model: veo3-fast');
+      expect(text).not.toMatch(/\b(undefined|NaN)\b/);
+    });
+
     it('returns isError when edge function errors', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: null,
@@ -767,6 +786,25 @@ describe('content tools', () => {
       expect(result.isError).toBeUndefined();
       expect(result.content[0].text).toContain('Job ID: img-42');
       expect(result.content[0].text).toContain('Model: flux-pro');
+    });
+
+    it('falls back cleanly when response omits model', async () => {
+      mockCallEdge.mockResolvedValueOnce({
+        data: {
+          asyncJobId: 'img-sparse',
+          taskId: null,
+          status: 'queued',
+        },
+        error: null,
+      });
+
+      const handler = server.getHandler('generate_image')!;
+      const result = await handler({ prompt: 'test', model: 'flux-pro' });
+      const text = result.content[0].text as string;
+
+      expect(result.isError).toBeFalsy();
+      expect(text).toContain('Model: flux-pro');
+      expect(text).not.toMatch(/\b(undefined|NaN)\b/);
     });
 
     it('returns isError on failure', async () => {

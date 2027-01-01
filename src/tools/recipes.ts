@@ -311,8 +311,8 @@ export function registerRecipeTools(server: McpServer): void {
               recipe.description,
               '',
               `**Category:** ${recipe.category}`,
-              `**Estimated credits:** ~${recipe.estimated_credits}`,
-              `**Estimated time:** ${recipe.estimated_duration_seconds === null ? 'unavailable' : `~${Math.round(recipe.estimated_duration_seconds / 60)} minutes`}`,
+              `**Estimated credits:** ${typeof recipe.estimated_credits === 'number' && Number.isFinite(recipe.estimated_credits) ? `~${recipe.estimated_credits}` : 'unavailable'}`,
+              `**Estimated time:** ${typeof recipe.estimated_duration_seconds === 'number' && Number.isFinite(recipe.estimated_duration_seconds) ? `~${Math.round(recipe.estimated_duration_seconds / 60)} minutes` : 'unavailable'}`,
               ...(typeof recipe.success_rate === 'number'
                 ? [
                     `**Success rate:** ${recipe.success_rate}% (${recipe.success_rate_window ?? '30d'})`,
@@ -693,9 +693,11 @@ export function registerRecipeTools(server: McpServer): void {
             text: [
               `**Recipe Run:** ${run.id}`,
               `**Status:** ${statusEmoji}`,
-              `**Progress:** ${run.progress}%`,
+              typeof run.progress === 'number' && Number.isFinite(run.progress)
+                ? `**Progress:** ${run.progress}%`
+                : '',
               run.current_step ? `**Current step:** ${run.current_step}` : '',
-              `**Credits used:** ${run.credits_used}`,
+              `**Credits used:** ${typeof run.credits_used === 'number' && Number.isFinite(run.credits_used) ? run.credits_used : 'unavailable'}`,
               run.completed_at ? `**Completed:** ${run.completed_at}` : '',
               run.outputs
                 ? `\n**Outputs:**\n\`\`\`json\n${JSON.stringify(run.outputs, null, 2)}\n\`\`\``

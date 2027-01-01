@@ -105,7 +105,12 @@ export function registerPlanApprovalTools(server: McpServer): void {
 
       const payload = {
         plan_id,
-        created: result.created,
+        created:
+          typeof result.created === 'number' && Number.isFinite(result.created)
+            ? result.created
+            : Array.isArray(result.items)
+              ? result.items.length
+              : null,
         items: result.items,
       };
 
@@ -120,7 +125,10 @@ export function registerPlanApprovalTools(server: McpServer): void {
         content: [
           {
             type: 'text' as const,
-            text: `Created/updated ${payload.created} approval item(s) for plan ${plan_id}.`,
+            text:
+              payload.created !== null
+                ? `Created/updated ${payload.created} approval item(s) for plan ${plan_id}.`
+                : `Created/updated approval items for plan ${plan_id} (count unavailable).`,
           },
         ],
         isError: false,

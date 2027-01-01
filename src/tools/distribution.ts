@@ -2328,13 +2328,66 @@ export function registerDistributionTools(server: McpServer): void {
         };
       }
 
+      const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+        value !== null && typeof value === 'object' && !Array.isArray(value);
+      const isValidScheduleEntry = (entry: unknown): boolean => {
+        if (!isPlainObject(entry) || typeof entry.success !== 'boolean') return false;
+        if (entry.jobId !== undefined && typeof entry.jobId !== 'string') return false;
+        if (entry.postId !== undefined && typeof entry.postId !== 'string') return false;
+        if (entry.error !== undefined && typeof entry.error !== 'string') return false;
+        if (entry.aiDisclosure !== undefined) {
+          if (!isPlainObject(entry.aiDisclosure)) return false;
+          if (!isPlainObject(entry.aiDisclosure.platform_flags)) return false;
+          if (
+            typeof entry.aiDisclosure.c2pa_status !== 'string' ||
+            entry.aiDisclosure.c2pa_status.trim().length === 0
+          ) {
+            return false;
+          }
+          const flags = entry.aiDisclosure.platform_flags;
+          if (flags.native_flag_name !== null && typeof flags.native_flag_name !== 'string') {
+            return false;
+          }
+          if (flags.native_flag_value !== null && typeof flags.native_flag_value !== 'boolean') {
+            return false;
+          }
+          if (typeof flags.caption_disclosure_added !== 'boolean') {
+            return false;
+          }
+          if (
+            flags.caption_label_decision !== undefined &&
+            flags.caption_label_decision !== null &&
+            (typeof flags.caption_label_decision !== 'string' ||
+              !['caption-applied', 'suppressed-native-covers', 'delegated-to-user'].includes(
+                flags.caption_label_decision
+              ))
+          ) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const hasValidScheduledAt =
+        typeof data.scheduledAt === 'string' && data.scheduledAt.trim().length > 0;
+      const isValidStructure =
+        typeof data.success === 'boolean' &&
+        isPlainObject(data.results) &&
+        Object.values(data.results).every(isValidScheduleEntry);
+
+      if (!isValidStructure || (data.success && !hasValidScheduledAt)) {
+        return toolError(
+          'upstream_error',
+          'Post scheduling response was incomplete or malformed. Check list_recent_posts before retrying — the post may already have been scheduled server-side; retrying with identical inputs collapses duplicates via the idempotency key.'
+        );
+      }
+
       const responseData = projectAutoResolvedNote
         ? { ...data, project_auto_resolved: projectAutoResolvedNote }
         : data;
 
       const lines: string[] = [
         data.success ? 'Post scheduled successfully.' : 'Post scheduling had errors.',
-        `Scheduled for: ${data.scheduledAt}`,
+        `Scheduled for: ${hasValidScheduledAt ? data.scheduledAt : 'not scheduled'}`,
       ];
       if (projectAutoResolvedNote) {
         lines.push('', `Note: ${projectAutoResolvedNote}`);
@@ -2349,7 +2402,15 @@ export function registerDistributionTools(server: McpServer): void {
 
       for (const [platform, result] of Object.entries(data.results)) {
         if (result.success) {
-          lines.push(`  ${platform}: OK (jobId=${result.jobId}, postId=${result.postId})`);
+          const idParts = [
+            result.jobId ? `jobId=${result.jobId}` : '',
+            result.postId ? `postId=${result.postId}` : '',
+          ].filter(Boolean);
+          lines.push(
+            idParts.length > 0
+              ? `  ${platform}: OK (${idParts.join(', ')})`
+              : `  ${platform}: OK (receipt IDs unavailable)`
+          );
           // Disclosure receipt (pilot feedback 2026-07-28): spell out where the
           // AI disclosure went so `aiDisclosureAdded: false` is never mistaken
           // for "no disclosure happened".
@@ -2375,29 +2436,30 @@ export function registerDistributionTools(server: McpServer): void {
                     ? 'caption label appended'
                     : 'caption label not appended (already present, opted out, or covered by the native flag)';
             lines.push(
-              `    AI disclosure: ${nativePart}; ${captionPart}; c2pa=${receipt.c2pa_status}`
+              `    AI disclosure: ${nativePart}; ${captionPart}; c2pa=${receipt.c2pa_status ?? 'unknown'}`
             );
           }
         } else {
-          lines.push(`  ${platform}: FAILED - ${result.error}`);
+          lines.push(`  ${platform}: FAILED - ${result.error || 'Unknown error'}`);
         }
       }
 
+      const structuredContent = hasValidScheduledAt ? asEnvelope(responseData) : undefined;
       if (format === 'json') {
-        const structuredContent = asEnvelope(responseData);
+        const envelope = asEnvelope(responseData);
         return {
-          structuredContent,
+          ...(structuredContent ? { structuredContent } : {}),
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify(structuredContent, null, 2),
+              text: JSON.stringify(envelope, null, 2),
             },
           ],
           isError: !data.success,
         };
       }
       return {
-        structuredContent: asEnvelope(responseData),
+        ...(structuredContent ? { structuredContent } : {}),
         content: [{ type: 'text' as const, text: lines.join('\n') }],
         isError: !data.success,
       };

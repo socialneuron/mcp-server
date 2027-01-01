@@ -576,6 +576,32 @@ describe('analytics tools', () => {
       expect(result.content[0].text).toContain('Error refreshing analytics');
     });
 
+    it.each([
+      ['bare success object', { success: true }],
+      ['non-finite postsProcessed', { success: true, postsProcessed: Number.NaN, results: [] }],
+      ['missing results with processed posts', { success: true, postsProcessed: 2 }],
+      ['non-array results', { success: true, postsProcessed: 2, results: 'bad' }],
+      ['null item in results', { success: true, postsProcessed: 1, results: [null] }],
+      ['missing status in result item', { success: true, postsProcessed: 1, results: [{ postId: 'p1' }] }],
+    ])('returns upstream_error without fabricating zero for %s', async (_label, payload) => {
+      mockCallEdge.mockResolvedValueOnce({ data: payload, error: null });
+
+      const handler = server.getHandler('refresh_platform_analytics')!;
+      const result = await handler({});
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toEqual({
+        error: {
+          error_type: 'upstream_error',
+          message:
+            'Analytics refresh response was incomplete (missing postsProcessed count or invalid results list).',
+        },
+      });
+      expect(result.content[0].text).toContain('upstream_error');
+      expect(result.content[0].text).not.toMatch(/\b(undefined|NaN)\b/);
+      expect(result.content[0].text).not.toContain('Posts processed: 0');
+    });
+
     it('returns JSON envelope when response_format=json', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {

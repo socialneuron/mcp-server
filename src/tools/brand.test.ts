@@ -128,6 +128,59 @@ describe('brand tools', () => {
       expect(result.content[0].text).toContain('Failed to fetch URL: connection refused');
     });
 
+    it.each([
+      ['bare success object', { success: true }],
+      ['missing description', { brandName: 'Acme', colors: {}, voice: {}, audience: {} }],
+      ['array colors', { brandName: 'Acme', description: 'desc', colors: [], voice: {}, audience: {} }],
+      [
+        'empty colors object',
+        {
+          brandName: 'Acme',
+          description: 'desc',
+          colors: {},
+          voice: { tone: 'direct', style: 'short', keywords: [] },
+          audience: { primary: 'creators', painPoints: [] },
+          logoUrl: null,
+        },
+      ],
+      [
+        'missing logoUrl key',
+        {
+          brandName: 'Acme',
+          description: 'desc',
+          colors: { primary: '#111', secondary: '#222', accent: '#333' },
+          voice: { tone: 'direct', style: 'short', keywords: [] },
+          audience: { primary: 'creators', painPoints: [] },
+        },
+      ],
+      [
+        'malformed voice keywords',
+        {
+          brandName: 'Acme',
+          description: 'desc',
+          colors: { primary: '#111', secondary: '#222', accent: '#333' },
+          voice: { tone: 'direct', style: 'short', keywords: [123] },
+          audience: { primary: 'creators', painPoints: [] },
+          logoUrl: null,
+        },
+      ],
+    ])('returns upstream_error without undefined or invalid structuredContent for %s', async (_label, payload) => {
+      mockCallEdge.mockResolvedValueOnce({ data: payload, error: null });
+
+      const handler = server.getHandler('extract_brand')!;
+      const result = await handler({ url: 'https://example.com' });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toEqual({
+        error: {
+          error_type: 'upstream_error',
+          message: 'Brand extraction failed: upstream returned an incomplete brand profile.',
+        },
+      });
+      expect(result.content[0].text).toContain('incomplete brand profile');
+      expect(result.content[0].text).not.toMatch(/\b(undefined|NaN)\b/);
+    });
+
     it('returns JSON envelope when response_format=json', async () => {
       mockCallEdge.mockResolvedValueOnce({
         data: {
@@ -197,9 +250,9 @@ describe('brand tools', () => {
         data: {
           brandName: 'HandleBrand',
           description: 'resolved via platform prefix',
-          colors: {},
-          voice: {},
-          audience: {},
+          colors: { primary: '#111', secondary: '#222', accent: '#333' },
+          voice: { tone: 'direct', style: 'short', keywords: ['bold'] },
+          audience: { primary: 'creators', painPoints: ['time'] },
           logoUrl: null,
         },
         error: null,
@@ -313,6 +366,32 @@ describe('brand tools', () => {
         'mcp-data',
         expect.objectContaining({ action: 'save-brand-profile' })
       );
+    });
+
+    it('returns null profile_id in JSON and N/A in text when profileId is missing', async () => {
+      mockCallEdge
+        .mockResolvedValueOnce({ data: { success: true }, error: null })
+        .mockResolvedValueOnce({ data: { success: true, profile: null }, error: null })
+        .mockResolvedValueOnce({ data: { success: true }, error: null })
+        .mockResolvedValueOnce({ data: { success: true, profile: null }, error: null });
+
+      const handler = server.getHandler('save_brand_profile')!;
+      const result = await handler({
+        brand_context: { name: 'Acme' },
+        response_format: 'text',
+      });
+      const text = result.content[0].text as string;
+
+      expect(result.isError).toBeFalsy();
+      expect(text).toContain('Profile ID: N/A');
+      expect(text).not.toMatch(/\b(undefined|NaN)\b/);
+
+      const jsonResult = await handler({
+        brand_context: { name: 'Acme' },
+        response_format: 'json',
+      });
+      const parsed = JSON.parse(jsonResult.content[0].text as string);
+      expect(parsed.data.profile_id).toBeNull();
     });
   });
 

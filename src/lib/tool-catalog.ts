@@ -859,11 +859,212 @@ const SEARCH_STOPWORDS = new Set([
   'should',
   'would',
   'could',
+  'many',
+  'much',
+  'have',
+  'has',
+  'am',
+  'yet',
+  'about',
+  'some',
+  'there',
+  'their',
+  'them',
+  'then',
+  'will',
+  'or',
+  'if',
+  'but',
+  'just',
+  'new',
+  'existing',
   // NOT stopwords, deliberately: 'week' and 'day' are real catalog
   // vocabulary (plan_content_week, get_best_posting_times). Dropping them
   // made "content for the week" rank plan_content_week only by alphabetical
   // tie-break among every content-matching tool.
 ]);
+
+const STEM_PRESERVE = new Set([
+  'status',
+  'analytics',
+  'metrics',
+  'series',
+  'news',
+  'bytes',
+  'canvas',
+  'reels',
+  'plus',
+  'less',
+  'pass',
+  'focus',
+  'process',
+  'address',
+  'access',
+  'progress',
+  'success',
+  'class',
+  'business',
+  'express',
+]);
+
+/** Lightweight deterministic stemmer for common English inflections. */
+function stemToken(raw: string): string {
+  const token = raw.toLowerCase();
+  if (token.length <= 3 || STEM_PRESERVE.has(token)) return token;
+  if (token.endsWith('ies') && token.length > 4) return `${token.slice(0, -3)}y`;
+  let stem = token;
+  if (stem.endsWith('ing') && stem.length > 5) {
+    stem = stem.slice(0, -3);
+    if (stem.length >= 3 && stem[stem.length - 1] === stem[stem.length - 2]) {
+      stem = stem.slice(0, -1);
+    }
+  } else if (stem.endsWith('ed') && stem.length > 4) {
+    stem = stem.slice(0, -2);
+    if (stem.length >= 3 && stem[stem.length - 1] === stem[stem.length - 2]) {
+      stem = stem.slice(0, -1);
+    }
+  } else if (stem.endsWith('es') && stem.length > 4 && /(ch|sh|x|z|s)es$/.test(stem)) {
+    stem = stem.slice(0, -2);
+  } else if (stem.endsWith('s') && !stem.endsWith('ss') && stem.length > 3) {
+    stem = stem.slice(0, -1);
+  }
+  if (stem.endsWith('al') && stem.length > 6) {
+    stem = stem.slice(0, -2);
+  }
+  if (stem.endsWith('e') && stem.length > 4) {
+    stem = stem.slice(0, -1);
+  }
+  return stem;
+}
+
+const DOMAIN_SYNONYMS = new Map<string, readonly string[]>([
+  ['picture', ['image']],
+  ['photo', ['image']],
+  ['graphic', ['image']],
+  ['thumbnail', ['image']],
+  ['artwork', ['image']],
+  ['pic', ['image']],
+  ['clip', ['video']],
+  ['movie', ['video']],
+  ['footage', ['video']],
+  ['song', ['music']],
+  ['track', ['music']],
+  ['jingle', ['music']],
+  ['beat', ['music']],
+  ['melody', ['music']],
+  ['narration', ['voiceover']],
+  ['narrate', ['voiceover']],
+  ['tts', ['voiceover']],
+  ['speech', ['voiceover']],
+  ['spoken', ['voiceover']],
+  ['done', ['status']],
+  ['ready', ['status', 'readiness']],
+  ['finished', ['status']],
+  ['complete', ['status']],
+  ['progress', ['status']],
+  ['poll', ['status']],
+  ['left', ['balance', 'credit']],
+  ['remaining', ['balance', 'credit']],
+  ['cost', ['estimate', 'credit']],
+  ['price', ['estimate', 'credit']],
+  ['pricing', ['estimate', 'credit']],
+  ['views', ['analytics', 'performance', 'insights']],
+  ['likes', ['analytics', 'performance', 'insights']],
+  ['engagement', ['analytics', 'performance', 'insights']],
+  ['metrics', ['analytics', 'performance', 'insights']],
+  ['stats', ['analytics', 'performance', 'insights']],
+  ['performance', ['analytics', 'insights']],
+  ['linked', ['connected', 'account']],
+  ['connection', ['connected', 'account']],
+  ['setup', ['account', 'readiness']],
+  ['move', ['reschedule']],
+  ['postpone', ['reschedule']],
+  ['shift', ['reschedule']],
+  ['change', ['reschedule']],
+  ['unschedule', ['cancel', 'delete']],
+  ['stop', ['cancel']],
+  ['abort', ['cancel']],
+  ['undo', ['cancel']],
+  ['remove', ['delete', 'cancel']],
+  ['repurpose', ['extract', 'adapt']],
+  ['article', ['extract', 'url']],
+  ['blog', ['extract', 'url']],
+  ['webpage', ['extract', 'url']],
+  ['download', ['media', 'url']],
+  ['link', ['url', 'connected']],
+  ['slide', ['carousel']],
+  ['deck', ['carousel']],
+  ['swipe', ['carousel']],
+  ['create', ['generate', 'create']],
+  ['generate', ['create', 'generate']],
+  ['playbook', ['skill']],
+  ['guide', ['skill']],
+  ['template', ['recipe', 'skill']],
+]);
+
+const DESTRUCTIVE_OR_MUTATING_PREFIXES = ['cancel_', 'delete_', 'reschedule_', 'remove_'];
+const CANCEL_INTENT_WORDS = new Set(['cancel', 'unschedule', 'stop', 'abort', 'undo']);
+const DELETE_INTENT_WORDS = new Set(['delete', 'remove']);
+const RESCHEDULE_INTENT_WORDS = new Set(['reschedule', 'move', 'postpone', 'shift', 'change']);
+const EXPLICIT_CANCEL_WORDS = new Set(['cancel', 'unschedule']);
+const EXPLICIT_DELETE_WORDS = new Set(['delete']);
+const EXPLICIT_RESCHEDULE_WORDS = new Set(['reschedule']);
+const SOFT_DESTRUCTIVE_VERBS = new Set([
+  'remove',
+  'stop',
+  'abort',
+  'undo',
+  'move',
+  'postpone',
+  'shift',
+  'change',
+]);
+
+interface TokenizedField {
+  raw: Set<string>;
+  stemmed: Set<string>;
+}
+
+interface IndexedTool {
+  name: string;
+  description: string;
+  segmentList: string[];
+  nameSegments: Set<string>;
+  nameStems: Set<string>;
+  moduleTokens: TokenizedField;
+  intentTokens: TokenizedField;
+  descTokens: TokenizedField;
+}
+
+const toolIndexCache = new WeakMap<ToolEntry, { key: string; indexed: IndexedTool }>();
+
+function getIndexedTool(tool: ToolEntry): IndexedTool {
+  const key = `${tool.name}\0${tool.module}\0${tool.description}\0${tool.task_intent ?? ''}\0${tool.use_when ?? ''}`;
+  const cached = toolIndexCache.get(tool);
+  if (cached && cached.key === key) return cached.indexed;
+  const name = tool.name.toLowerCase();
+  const description = tool.description.toLowerCase();
+  const segmentList = name.split('_').filter(Boolean);
+  const nameSegments = new Set(segmentList);
+  const nameStems = new Set(segmentList.map(stemToken));
+  const moduleTokens = tokenizeField(tool.module.replace(/[-_]/g, ' '));
+  // Intentionally exclude avoid_when so alternative-tool names never boost a wrong match.
+  const intentText = [tool.task_intent ?? '', tool.use_when ?? ''].join(' ');
+  const intentTokens = tokenizeField(intentText);
+  const descTokens = tokenizeField(description);
+  const indexed: IndexedTool = {
+    name,
+    description,
+    segmentList,
+    nameSegments,
+    nameStems,
+    moduleTokens,
+    intentTokens,
+    descTokens,
+  };
+  toolIndexCache.set(tool, { key, indexed });
+  return indexed;
+}
 
 /**
  * Max tools returned from the tokenized (natural-language) search path.
@@ -881,15 +1082,62 @@ function tokenizeQuery(query: string): string[] {
     .filter(token => token.length >= 2 && !SEARCH_STOPWORDS.has(token));
 }
 
+function tokenizeField(text: string): TokenizedField {
+  const words = text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .map(word => word.trim())
+    .filter(word => word.length >= 2);
+  return {
+    raw: new Set(words),
+    stemmed: new Set(words.map(stemToken)),
+  };
+}
+
+function scoreTermAgainstTool(
+  term: string,
+  stem: string,
+  indexed: IndexedTool
+): { score: number; matchedName: boolean } {
+  let score = 0;
+  let matchedName = false;
+  if (indexed.nameSegments.has(term)) {
+    score += 5;
+    matchedName = true;
+  } else if (indexed.nameStems.has(stem)) {
+    score += 4.5;
+    matchedName = true;
+  } else if (term.length >= 4 && indexed.name.includes(term)) {
+    score += 1.5;
+    matchedName = true;
+  }
+
+  if (indexed.moduleTokens.raw.has(term) || indexed.moduleTokens.stemmed.has(stem)) {
+    score += 2;
+  }
+  // Treat task_intent/use_when as the same tier as description (not additive)
+  // because only a subset of tools populate those optional fields.
+  if (
+    indexed.descTokens.raw.has(term) ||
+    indexed.descTokens.stemmed.has(stem) ||
+    indexed.intentTokens.raw.has(term) ||
+    indexed.intentTokens.stemmed.has(stem)
+  ) {
+    score += 1.5;
+  } else if (term.length >= 4 && indexed.description.includes(term)) {
+    score += 0.5;
+  }
+  return { score, matchedName };
+}
+
 /**
- * Search across tool name and description.
+ * Search across tool name, module, intent metadata, and description.
  *
- * Tokenizes the query and ranks each tool by how many distinct query terms it
- * matches (name matches weighted above description matches), so natural-language
- * queries like "make a week of instagram content and schedule it" still surface
- * the relevant tools instead of returning nothing — the old behavior was a single
- * literal whole-string substring match, which returned 0 tools for any phrase
- * longer than a tool name/description contained verbatim (#2608).
+ * Uses lazy per-tool indexing, lightweight stemming, structured field
+ * weighting (excluding `avoid_when` so anti-signals never promote the wrong
+ * tool), prototype-safe domain synonym expansion at reduced weight,
+ * verb-intent alignment, and a penalty on unrequested destructive or
+ * rescheduling siblings.
  */
 export function searchTools(
   query: string,
@@ -897,6 +1145,7 @@ export function searchTools(
 ): ToolEntry[] {
   const q = query.toLowerCase().trim();
   if (!q) return [];
+  const qClean = q.replace(/^[^a-z0-9_]+|[^a-z0-9_]+$/g, '');
 
   const tokens = [...new Set(tokenizeQuery(query))];
   if (tokens.length === 0) {
@@ -911,23 +1160,179 @@ export function searchTools(
     );
   }
 
+  const tokenSet = new Set(tokens);
+  const intentWords = [
+    ...new Set(
+      tokens
+        .flatMap(t => t.split(/[_-]+/))
+        .map(w => w.trim())
+        .filter(w => w.length >= 2 && !SEARCH_STOPWORDS.has(w))
+    ),
+  ];
+  const intentStems = intentWords.map(stemToken);
+  const terms = tokens;
+  const termStems = terms.map(stemToken);
+  const rawWords = new Set(q.split(/[^a-z0-9]+/).filter(Boolean));
+  const hasTimingQuestion = rawWords.has('when');
+
+  const cancelIntent =
+    intentWords.some(w => CANCEL_INTENT_WORDS.has(w)) ||
+    intentStems.some(s => CANCEL_INTENT_WORDS.has(s));
+  const deleteIntent =
+    intentWords.some(w => DELETE_INTENT_WORDS.has(w)) ||
+    intentStems.some(s => DELETE_INTENT_WORDS.has(s));
+  const rescheduleIntent =
+    intentWords.some(w => RESCHEDULE_INTENT_WORDS.has(w)) ||
+    intentStems.some(s => RESCHEDULE_INTENT_WORDS.has(s));
+  const hasDestructiveIntent = cancelIntent || deleteIntent || rescheduleIntent;
+
+  const isSingleIdentifierQuery = terms.length === 1 && terms[0].includes('_');
+  if (isSingleIdentifierQuery) {
+    const identifier = terms[0];
+    return candidates
+      .filter(t => t.name.toLowerCase().includes(identifier))
+      .sort((a, b) => {
+        const an = a.name.toLowerCase();
+        const bn = b.name.toLowerCase();
+        return (
+          Number(bn === identifier) - Number(an === identifier) ||
+          an.length - bn.length ||
+          an.localeCompare(bn)
+        );
+      })
+      .slice(0, SEARCH_RESULT_LIMIT);
+  }
+  const explicitCancel =
+    terms.some(w => EXPLICIT_CANCEL_WORDS.has(w)) ||
+    termStems.some(s => EXPLICIT_CANCEL_WORDS.has(s));
+  const explicitDelete =
+    terms.some(w => EXPLICIT_DELETE_WORDS.has(w)) ||
+    termStems.some(s => EXPLICIT_DELETE_WORDS.has(s));
+  const explicitReschedule =
+    terms.some(w => EXPLICIT_RESCHEDULE_WORDS.has(w)) ||
+    termStems.some(s => EXPLICIT_RESCHEDULE_WORDS.has(s));
+
   const scored = candidates
     .map(t => {
-      const name = t.name.toLowerCase();
-      const description = t.description.toLowerCase();
+      const indexed = getIndexedTool(t);
+      const { name, segmentList } = indexed;
+
       let score = 0;
-      for (const token of tokens) {
-        if (name.includes(token)) score += 3;
-        else if (description.includes(token)) score += 1;
+      let matchedQueryTerms = 0;
+      let nonSoftMatchedTerms = 0;
+      const matchedNameSegments = new Set<string>();
+
+      for (let i = 0; i < terms.length; i++) {
+        const token = terms[i];
+        const stem = termStems[i];
+        const direct = scoreTermAgainstTool(token, stem, indexed);
+        let bestScore = direct.score;
+        let matchedName = direct.matchedName;
+        const isSoftVerb = SOFT_DESTRUCTIVE_VERBS.has(token) || SOFT_DESTRUCTIVE_VERBS.has(stem);
+        const synWeight = isSoftVerb ? 0.45 : 0.75;
+
+        const synonyms = DOMAIN_SYNONYMS.get(token) ?? DOMAIN_SYNONYMS.get(stem);
+        if (synonyms) {
+          for (const syn of synonyms) {
+            const synStem = stemToken(syn);
+            const synHit = scoreTermAgainstTool(syn, synStem, indexed);
+            const weighted = synHit.score * synWeight;
+            if (weighted > bestScore) {
+              bestScore = weighted;
+              matchedName = matchedName || synHit.matchedName;
+            }
+          }
+        }
+
+        if (bestScore > 0) {
+          score += bestScore;
+          matchedQueryTerms++;
+          if (!isSoftVerb) {
+            nonSoftMatchedTerms++;
+          }
+          if (matchedName) {
+            for (const seg of segmentList) {
+              const segStem = stemToken(seg);
+              const hitDirect = seg === token || segStem === stem;
+              const hitSyn = synonyms?.some(s => seg === s || segStem === stemToken(s)) ?? false;
+              if (hitDirect || hitSyn) matchedNameSegments.add(seg);
+            }
+          }
+        }
       }
+
+      if (hasTimingQuestion) {
+        const timeHit = scoreTermAgainstTool('time', stemToken('time'), indexed);
+        if (timeHit.score > 0) {
+          score += timeHit.score * 0.85;
+          nonSoftMatchedTerms++;
+          if (timeHit.matchedName) {
+            for (const seg of segmentList) {
+              if (seg === 'time' || stemToken(seg) === stemToken('time')) {
+                matchedNameSegments.add(seg);
+              }
+            }
+          }
+        }
+      }
+
+      const namePrecision =
+        segmentList.length > 0 ? matchedNameSegments.size / segmentList.length : 0;
+      score += namePrecision * 2;
+
+      if (matchedQueryTerms > 1) {
+        score += matchedQueryTerms - 1;
+      }
+      if (
+        matchedQueryTerms > 0 &&
+        !isSingleIdentifierQuery &&
+        ((explicitCancel && name.startsWith('cancel_')) ||
+          (explicitDelete && (name.startsWith('delete_') || name.startsWith('remove_'))) ||
+          (explicitReschedule && name.startsWith('reschedule_')))
+      ) {
+        score += 2.5;
+      }
+
+      const exactTokenMatch = name.includes('_') && tokenSet.has(name);
+      const explicitDestructive = explicitCancel || explicitDelete || explicitReschedule;
+      const isDestructiveTool = DESTRUCTIVE_OR_MUTATING_PREFIXES.some(prefix =>
+        name.startsWith(prefix)
+      );
+      if (
+        isDestructiveTool &&
+        !explicitDestructive &&
+        name !== qClean &&
+        !exactTokenMatch &&
+        nonSoftMatchedTerms === 0
+      ) {
+        return { tool: t, score: 0, matchedQueryTerms: 0, namePrecision: 0 };
+      }
+      if (
+        !hasDestructiveIntent &&
+        name !== qClean &&
+        !exactTokenMatch &&
+        isDestructiveTool
+      ) {
+        score -= 6;
+      }
+
       // A complete name must beat a substring (schedule_post vs reschedule_post).
-      if (name === q) score += 5;
-      else if (name.includes(q)) score += 4;
-      return { tool: t, score };
+      if (name === qClean) score += 20;
+      else if (qClean.length >= 3 && name.includes(qClean)) score += 6;
+      if (exactTokenMatch) score += 12;
+
+      return { tool: t, score, matchedQueryTerms, namePrecision };
     })
     .filter(entry => entry.score > 0);
 
-  scored.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.matchedQueryTerms - a.matchedQueryTerms ||
+      b.namePrecision - a.namePrecision ||
+      a.tool.name.length - b.tool.name.length ||
+      a.tool.name.localeCompare(b.tool.name)
+  );
   // Cap the tokenized path. This is the tool agents call first, and an
   // uncapped natural-language query returns ~a third of the catalog at
   // summary detail (name + full description) — a 3x response-size increase

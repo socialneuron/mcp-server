@@ -236,6 +236,53 @@ describe('recipe tools (P1.3 mcp-data routing)', () => {
     expect(result.content[0].text).toContain('**Success rate:** 0% (30d)');
   });
 
+  it('get_recipe_details omits NaN when estimated_duration_seconds or estimated_credits is missing', async () => {
+    mockCallEdge.mockResolvedValueOnce({
+      data: {
+        recipe: {
+          slug: 'sparse-recipe',
+          name: 'Sparse Recipe',
+          description: 'Sparse fields',
+          category: 'planning',
+          steps: [{ id: 's1', type: 'tool', name: 'Plan' }],
+          inputs_schema: [],
+        },
+      },
+      error: null,
+    });
+    const result = await server.getHandler('get_recipe_details')!({
+      slug: 'sparse-recipe',
+      response_format: 'text',
+    });
+    expect(result.isError).toBeFalsy();
+    const text = result.content[0].text as string;
+    expect(text).toContain('**Estimated time:** unavailable');
+    expect(text).not.toMatch(/\b(undefined|NaN)\b/);
+  });
+
+  it('get_recipe_run_status avoids undefined% when progress is missing', async () => {
+    mockCallEdge.mockResolvedValueOnce({
+      data: {
+        run: {
+          id: 'run-sparse',
+          recipe_id: 'r-1',
+          status: 'completed',
+          credits_used: 50,
+          created_at: '2026-05-29T00:00:00Z',
+          completed_at: '2026-05-29T00:01:00Z',
+          outputs: { plan_id: 'plan-1' },
+        },
+      },
+      error: null,
+    });
+    const result = await server.getHandler('get_recipe_run_status')!({
+      run_id: 'run-sparse',
+      response_format: 'text',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text as string).not.toMatch(/\b(undefined|NaN)\b/);
+  });
+
   it('execute_recipe renders { run_id, status, message }', async () => {
     mockCallEdge.mockResolvedValueOnce(NON_DISTRIBUTING_DETAILS);
     mockCallEdge.mockResolvedValueOnce({

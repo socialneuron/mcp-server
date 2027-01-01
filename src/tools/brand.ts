@@ -5,6 +5,8 @@ import { resolveProjectStrict } from '../lib/supabase.js';
 import { validateUrlForSSRF } from '../lib/ssrf.js';
 import { MCP_VERSION } from '../lib/version.js';
 import { normalizeBrandUrlInput } from '../lib/brandUrlInput.js';
+import { toolError } from '../lib/tool-error.js';
+import { BrandProfileShape } from '../lib/tool-output-schemas.js';
 import type { BrandProfile, ResponseEnvelope } from '../types/index.js';
 
 function asEnvelope<T>(data: T): ResponseEnvelope<T> {
@@ -110,6 +112,14 @@ export function registerBrandTools(server: McpServer): void {
         };
       }
 
+      const parsedProfile = BrandProfileShape.safeParse(data);
+      if (!parsedProfile.success) {
+        return toolError(
+          'upstream_error',
+          'Brand extraction failed: upstream returned an incomplete brand profile.'
+        );
+      }
+
       if ((response_format || 'text') === 'json') {
         const structuredContent = asEnvelope(data);
         return {
@@ -132,11 +142,11 @@ export function registerBrandTools(server: McpServer): void {
         '  Voice:',
         `    Tone: ${data.voice?.tone ?? 'N/A'}`,
         `    Style: ${data.voice?.style ?? 'N/A'}`,
-        `    Keywords: ${data.voice?.keywords?.join(', ') ?? 'N/A'}`,
+        `    Keywords: ${Array.isArray(data.voice?.keywords) ? data.voice.keywords.join(', ') : 'N/A'}`,
         '',
         '  Audience:',
         `    Primary: ${data.audience?.primary ?? 'N/A'}`,
-        `    Pain Points: ${data.audience?.painPoints?.join(', ') ?? 'N/A'}`,
+        `    Pain Points: ${Array.isArray(data.audience?.painPoints) ? data.audience.painPoints.join(', ') : 'N/A'}`,
       ];
 
       if (data.logoUrl) {
@@ -354,7 +364,7 @@ export function registerBrandTools(server: McpServer): void {
 
       const payload = {
         success: true,
-        profile_id: String(profileId),
+        profile_id: profileId != null ? String(profileId) : null,
         version: (savedProfile?.version as number) ?? null,
         updated_at: (savedProfile?.updated_at as string) ?? null,
       };
@@ -369,7 +379,7 @@ export function registerBrandTools(server: McpServer): void {
         content: [
           {
             type: 'text' as const,
-            text: `Brand profile saved.\nProject: ${projectId}\nProfile ID: ${payload.profile_id}\nVersion: ${payload.version ?? 'N/A'}`,
+            text: `Brand profile saved.\nProject: ${projectId}\nProfile ID: ${payload.profile_id ?? 'N/A'}\nVersion: ${payload.version ?? 'N/A'}`,
           },
         ],
       };
